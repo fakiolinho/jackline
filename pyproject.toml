@@ -31,3 +31,20 @@ features = ["pyo3/extension-module"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["name-reservation", "target", "*.md"] # code in prose is formatted by hand
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "RUF"]
+ignore = [
+  "E501",   # the formatter decides line breaks; long strings and URLs are fine
+  "RUF001", # typographic characters (—, ×, ’) are intentional in prose
+  "RUF002",
+  "RUF003",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["jackline"]

@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Literal, Union
+from typing import Any, Literal
 
 __all__ = [
     "ApprovalRequest",
     "Decision",
-    "approve",
-    "deny",
-    "pause",
-    "always",
     "Receipt",
+    "always",
+    "approve",
     "committed",
+    "deny",
     "not_committed",
+    "pause",
     "unknown",
 ]
 
@@ -74,7 +75,7 @@ def _pause_decision() -> Decision:
     return Decision("pause")
 
 
-Approver = Callable[[ApprovalRequest], Union[Decision, Awaitable[Decision]]]
+Approver = Callable[[ApprovalRequest], Decision | Awaitable[Decision]]
 
 
 def pause() -> Approver:

@@ -150,7 +150,13 @@ impl Ledger {
     /// A ledger with a root account.
     pub fn new(root: Limits) -> Self {
         let mut l = Self::default();
-        l.accounts.push(Account { limits: root, reserved: CostVector::default(), spent: CostVector::default(), parent: None, closed: false });
+        l.accounts.push(Account {
+            limits: root,
+            reserved: CostVector::default(),
+            spent: CostVector::default(),
+            parent: None,
+            closed: false,
+        });
         l
     }
 
@@ -186,10 +192,17 @@ impl Ledger {
 
     fn available(&self, id: AccountId, dim: usize) -> Option<u64> {
         let a = &self.accounts[id as usize];
-        a.limits.get(dim).map(|lim| lim.saturating_sub(a.spent.get(dim) + a.reserved.get(dim)))
+        a.limits
+            .get(dim)
+            .map(|lim| lim.saturating_sub(a.spent.get(dim) + a.reserved.get(dim)))
     }
 
-    fn check(&self, paths: &[Vec<AccountId>; 4], amount: &CostVector, force: bool) -> Result<(), LedgerError> {
+    fn check(
+        &self,
+        paths: &[Vec<AccountId>; 4],
+        amount: &CostVector,
+        force: bool,
+    ) -> Result<(), LedgerError> {
         if force {
             return Ok(());
         }
@@ -216,7 +229,12 @@ impl Ledger {
 
     /// Reserve `amount` for an effect charged to account `id`. All or nothing.
     /// With `force`, skip the limit check (used when replaying a recording).
-    pub fn reserve(&mut self, id: AccountId, amount: CostVector, force: bool) -> Result<ReservationId, LedgerError> {
+    pub fn reserve(
+        &mut self,
+        id: AccountId,
+        amount: CostVector,
+        force: bool,
+    ) -> Result<ReservationId, LedgerError> {
         self.open(id)?;
         let paths: [Vec<AccountId>; 4] = std::array::from_fn(|d| self.path(id, d));
         self.check(&paths, &amount, force)?;
@@ -233,8 +251,15 @@ impl Ledger {
 
     /// Replace a reservation with the actual cost. Actual cost is charged in
     /// full even if it exceeds the reservation; that case is reported.
-    pub fn settle(&mut self, rid: ReservationId, actual: CostVector) -> Result<Settlement, LedgerError> {
-        let res = self.reservations.remove(&rid).ok_or(LedgerError::UnknownReservation(rid))?;
+    pub fn settle(
+        &mut self,
+        rid: ReservationId,
+        actual: CostVector,
+    ) -> Result<Settlement, LedgerError> {
+        let res = self
+            .reservations
+            .remove(&rid)
+            .ok_or(LedgerError::UnknownReservation(rid))?;
         for (dim, path) in res.paths.iter().enumerate() {
             for &acc in path {
                 let a = &mut self.accounts[acc as usize];
@@ -242,12 +267,19 @@ impl Ledger {
                 *a.spent.get_mut(dim) += actual.get(dim);
             }
         }
-        Ok(Settlement { overshoot: actual.exceeds(&res.amount) })
+        Ok(Settlement {
+            overshoot: actual.exceeds(&res.amount),
+        })
     }
 
     /// Open a sub-account. Every dimension it limits is carved from its
     /// ancestors up front. With `force`, skip the check (replay).
-    pub fn open_child(&mut self, parent: AccountId, limits: Limits, force: bool) -> Result<AccountId, LedgerError> {
+    pub fn open_child(
+        &mut self,
+        parent: AccountId,
+        limits: Limits,
+        force: bool,
+    ) -> Result<AccountId, LedgerError> {
         self.open(parent)?;
         let carve = limits.as_cost();
         let paths: [Vec<AccountId>; 4] = std::array::from_fn(|d| self.path(parent, d));
@@ -257,7 +289,13 @@ impl Ledger {
                 *self.accounts[acc as usize].reserved.get_mut(dim) += carve.get(dim);
             }
         }
-        self.accounts.push(Account { limits, reserved: CostVector::default(), spent: CostVector::default(), parent: Some(parent), closed: false });
+        self.accounts.push(Account {
+            limits,
+            reserved: CostVector::default(),
+            spent: CostVector::default(),
+            parent: Some(parent),
+            closed: false,
+        });
         Ok((self.accounts.len() - 1) as AccountId)
     }
 
@@ -269,7 +307,9 @@ impl Ledger {
         let parent = acc.parent.ok_or(LedgerError::UnknownAccount(id))?;
         // Close open descendants first, so their carved budgets settle into this account.
         let children: Vec<AccountId> = (0..self.accounts.len() as AccountId)
-            .filter(|&c| self.accounts[c as usize].parent == Some(id) && !self.accounts[c as usize].closed)
+            .filter(|&c| {
+                self.accounts[c as usize].parent == Some(id) && !self.accounts[c as usize].closed
+            })
             .collect();
         for c in children {
             self.close_child(c)?;
@@ -302,17 +342,25 @@ impl Ledger {
     /// Remaining amount per dimension for an account, taking ancestors into
     /// account. `None` means unlimited.
     pub fn remaining(&self, id: AccountId) -> [Option<u64>; 4] {
-        std::array::from_fn(|dim| self.path(id, dim).into_iter().filter_map(|a| self.available(a, dim)).min())
+        std::array::from_fn(|dim| {
+            self.path(id, dim)
+                .into_iter()
+                .filter_map(|a| self.available(a, dim))
+                .min()
+        })
     }
 
     /// Check the ledger invariant. Returns a description of the first violation.
     pub fn check_invariant(&self) -> Result<(), String> {
         for (i, a) in self.accounts.iter().enumerate() {
-            for dim in 0..4 {
+            for (dim, name) in DIMENSIONS.iter().enumerate() {
                 if let Some(limit) = a.limits.get(dim) {
                     let used = a.spent.get(dim) + a.reserved.get(dim);
                     if used > limit && !a.closed {
-                        return Err(format!("account {i} {}: spent+reserved {used} > limit {limit}", DIMENSIONS[dim]));
+                        return Err(format!(
+                            "account {i} {}: spent+reserved {used} > limit {limit}",
+                            name
+                        ));
                     }
                 }
             }
@@ -327,11 +375,17 @@ mod tests {
     use proptest::prelude::*;
 
     fn usd(n: u64) -> CostVector {
-        CostVector { usd_micros: n, ..Default::default() }
+        CostVector {
+            usd_micros: n,
+            ..Default::default()
+        }
     }
 
     fn limit_usd(n: u64) -> Limits {
-        Limits { usd_micros: Some(n), ..Default::default() }
+        Limits {
+            usd_micros: Some(n),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -339,7 +393,14 @@ mod tests {
         let mut l = Ledger::new(limit_usd(100));
         let r = l.reserve(Ledger::ROOT, usd(60), false).unwrap();
         let err = l.reserve(Ledger::ROOT, usd(50), false).unwrap_err();
-        assert!(matches!(err, LedgerError::Exceeded(Exceeded { needed: 50, available: 40, .. })));
+        assert!(matches!(
+            err,
+            LedgerError::Exceeded(Exceeded {
+                needed: 50,
+                available: 40,
+                ..
+            })
+        ));
         // Settling below the reservation frees the difference.
         l.settle(r, usd(10)).unwrap();
         l.reserve(Ledger::ROOT, usd(50), false).unwrap();
@@ -367,9 +428,15 @@ mod tests {
 
     #[test]
     fn unlimited_dimensions_in_a_child_draw_on_the_parent() {
-        let mut l = Ledger::new(Limits { steps: Some(3), ..Default::default() });
+        let mut l = Ledger::new(Limits {
+            steps: Some(3),
+            ..Default::default()
+        });
         let child = l.open_child(Ledger::ROOT, limit_usd(10), false).unwrap();
-        let one_step = CostVector { steps: 1, ..Default::default() };
+        let one_step = CostVector {
+            steps: 1,
+            ..Default::default()
+        };
         for _ in 0..3 {
             let r = l.reserve(child, one_step, false).unwrap();
             l.settle(r, one_step).unwrap();
@@ -409,12 +476,22 @@ mod tests {
     }
 
     fn cost() -> impl Strategy<Value = CostVector> {
-        (0..50u64, 0..50u64, 0..50u64, 0..3u64).prop_map(|(a, b, c, d)| CostVector { usd_micros: a, input_tokens: b, output_tokens: c, steps: d })
+        (0..50u64, 0..50u64, 0..50u64, 0..3u64).prop_map(|(a, b, c, d)| CostVector {
+            usd_micros: a,
+            input_tokens: b,
+            output_tokens: c,
+            steps: d,
+        })
     }
 
     fn limits() -> impl Strategy<Value = Limits> {
         let dim = || prop_oneof![Just(None), (0..200u64).prop_map(Some)];
-        (dim(), dim(), dim(), dim()).prop_map(|(a, b, c, d)| Limits { usd_micros: a, input_tokens: b, output_tokens: c, steps: d })
+        (dim(), dim(), dim(), dim()).prop_map(|(a, b, c, d)| Limits {
+            usd_micros: a,
+            input_tokens: b,
+            output_tokens: c,
+            steps: d,
+        })
     }
 
     fn op() -> impl Strategy<Value = Op> {

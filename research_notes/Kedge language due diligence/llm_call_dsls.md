@@ -42,7 +42,7 @@ None of the projects ships all of Kedge's differentiators today. **BAML** is clo
   - Durable execution is labelled a prototype ("Pause a run on one machine and pick it up on another").
   - Sandboxes are "Proposed" (BEP-063). Feature flags are in design and formal verification in research.
   - The page does not mention MCP or enforced budgets.
-  
+
   — [boundaryml.com/explore](https://www.boundaryml.com/explore)
 - PR #4956, "Durable BAML functions: pause a running program, resume it anywhere", was opened 21 Sep 2026 and is still **open/unmerged** as of 2 Dec 2026. PR #5218, "ahead-of-time Rust backend" (compiler emits Rust), was **closed** without merging. — [PR #4956](https://github.com/BoundaryML/baml/pull/4956), [PR #5218](https://github.com/BoundaryML/baml/pull/5218)
 - Active PR #5751, "Make every recording file self-contained (recording minor 17)", suggests a run-recording format exists. Its scope (debug recordings vs deterministic replay) is unverified. — [GitHub issues list](https://github.com/BoundaryML/baml/issues)
@@ -59,7 +59,7 @@ None of the projects ships all of Kedge's differentiators today. **BAML** is clo
   - Deployment: `jac scale deploy` provisions Kubernetes with Redis and MongoDB.
   - Interop: direct imports of PyPI and npm packages, and C-ABI export of `:pub` functions.
   - `jac mcp` is an MCP server that helps assistants write Jac.
-  
+
   — [Jac README](https://raw.githubusercontent.com/jaseci-labs/jac/main/README.md)
 - Repo `jaseci-labs/jac`: 954 stars, 390 forks, MIT, last push 1 Dec 2026. Releases v0.40.0 (17 Nov, "native `jac` binary"), v0.40.1, v0.40.2 and v0.40.3 (1 Dec 2026) show a weekly cadence. — [GitHub releases](https://github.com/jaseci-labs/jac/releases)
 - PyPI is stale and small: `jaclang` 0.16.7 (19 Jun 2026) had 1,702 downloads last month, and `byllm` 0.6.19 (30 Jun 2026) had 1,127. Inferred: distribution has moved to the native binary installer. — [PyPI byllm](https://pypi.org/project/byllm/), [pypistats](https://pypistats.org/packages/jaclang)
@@ -70,7 +70,7 @@ None of the projects ships all of Kedge's differentiators today. **BAML** is clo
   - It says Jac uses LLVM for "Rust-style borrow checking", has an "eject" to TS/Python/C, and runs walkers that traverse graphs in parallel.
   - It names users GraphClaw, Skooch and Tobu.
   - The talk's evidence was one demo against LangGraph, and the article notes adoption "remains to be seen".
-  
+
   — [The Register](https://www.theregister.com/a/5305110)
 
 **AINL (AI Native Lang, `sbhooley/ainativelang`)**
@@ -81,7 +81,7 @@ None of the projects ships all of Kedge's differentiators today. **BAML** is clo
   - Tracing: JSONL traces (`--trace-jsonl`).
   - Output targets: LangGraph, Temporal and FastAPI.
   - License: Apache-2.0, open-core (enterprise policy packs are paid).
-  
+
   — [PyPI ainativelang](https://pypi.org/project/ainativelang/)
 - Described as an "AI-led co-development project, human-initiated by Steven Hooley". No company is named. — [PyPI 1.3.1](https://pypi.org/project/ainativelang/1.3.1/)
 - Stats: 597 stars, 19 forks, last push 8 Nov 2026. PyPI latest is 1.8.4 (8 Nov 2026), with 666 downloads last month. The last GitHub release is v1.8.0 (27 Apr 2026). Recent versions added Solana and prediction-market adapters. — [GitHub](https://github.com/sbhooley/ainativelang), [pypistats](https://pypistats.org/packages/ainativelang)
@@ -95,7 +95,7 @@ None of the projects ships all of Kedge's differentiators today. **BAML** is clo
   - Programs are compile-time type-checked graphs (generics, unions, null propagation).
   - License: "O'Saasy" (MIT with a SaaS restriction).
   - The author calls it early, "a foundation to build on, not a finished product".
-  
+
   — [Luca Berton blog, 18 Apr 2026](https://lucaberton.com/blog/weft-programming-language-ai-agents-durable-execution/)
 - Repo: 2,026 stars, created 15 Apr 2026, last push 26 Nov 2026. The only release is a rolling "latest" (22 Sep 2026). — [GitHub WeaveMindAI/weft](https://github.com/WeaveMindAI/weft)
 
@@ -123,7 +123,7 @@ None of the projects ships all of Kedge's differentiators today. **BAML** is clo
   - Tools can return images and files.
   - RLM can save and reload conversation History but "does not restore live interpreter variables", so this is not durable execution.
   - LiteLLM and OpenAI become optional in favor of a lightweight "lm15" engine.
-  
+
   — [DSPy 3.5.0 release](https://github.com/stanfordnlp/dspy/releases/tag/3.5.0)
 
 **Typed-LLM libraries (non-language alternative)**
@@ -158,7 +158,7 @@ None of the projects ships all of Kedge's differentiators today. **BAML** is clo
   - Sandboxes (BEP-063, proposed).
   - Feature flags (design) and formal verification (research).
   - An early-access event dated "Thu, Dec 3" (likely 3 Dec 2026, **unverified year**).
-  
+
   — [boundaryml.com/explore](https://www.boundaryml.com/explore), [PR #4956](https://github.com/BoundaryML/baml/pull/4956)
 - BAML community issues show a broad SDK push: Sorbet/Ruby SDK via C bridge (#5033), multiple SDK runtime registrations (#4754), TOON output format (#3990), and Azure Entra ID auth (#3250). — [GitHub issues](https://github.com/BoundaryML/baml/issues)
 - BAML funding: YC W23 seed, amount undisclosed or conflicting. No Series A found. — [YC](https://ycombinator.com/companies/boundary), [neuronfeed](https://neuronfeed.com/funding/601)
@@ -193,7 +193,7 @@ Sentiment evidence was **thin** in this session. Searches surfaced mostly vendor
   - "baml-cli generate supports ES Module" (#1213, 23 comments).
   - JSON schema support for dynamic types (#771, open since Jul 2024).
   - A nightly regression in which `baml check` reported 11 stdlib warnings on any project (#5075, closed).
-  
+
   This points to churn from the fast-moving language rewrite. — [GitHub issues](https://github.com/BoundaryML/baml/issues)
 - Jac: The Register notes that the main evidence is Mars's own demo, and that adoption "remains to be seen". — [The Register](https://www.theregister.com/a/5305110)
 - Weft: the reviewer says library-based approaches are probably the pragmatic choice "until Weft's ecosystem matures". — [Luca Berton](https://lucaberton.com/blog/weft-programming-language-ai-agents-durable-execution/)

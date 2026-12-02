@@ -66,18 +66,44 @@ pub enum Rule {
 impl Rule {
     pub fn describe(&self) -> String {
         match self {
-            Rule::RequiresTrusted { tools, args: None, otherwise } => {
-                format!("requires_trusted({}{})", tools.join(", "), otherwise_text(*otherwise))
+            Rule::RequiresTrusted {
+                tools,
+                args: None,
+                otherwise,
+            } => {
+                format!(
+                    "requires_trusted({}{})",
+                    tools.join(", "),
+                    otherwise_text(*otherwise)
+                )
             }
-            Rule::RequiresTrusted { tools, args: Some(a), otherwise } => {
-                format!("requires_trusted({}, args=[{}]{})", tools.join(", "), a.join(", "), otherwise_text(*otherwise))
+            Rule::RequiresTrusted {
+                tools,
+                args: Some(a),
+                otherwise,
+            } => {
+                format!(
+                    "requires_trusted({}, args=[{}]{})",
+                    tools.join(", "),
+                    a.join(", "),
+                    otherwise_text(*otherwise)
+                )
             }
-            Rule::NoFlow { tags, into, destination_arg } => format!(
+            Rule::NoFlow {
+                tags,
+                into,
+                destination_arg,
+            } => format!(
                 "no_flow(tags={tags}, into=[{}]{})",
                 into.join(", "),
-                destination_arg.as_ref().map(|d| format!(", unless `{d}` is a reader")).unwrap_or_default()
+                destination_arg
+                    .as_ref()
+                    .map(|d| format!(", unless `{d}` is a reader"))
+                    .unwrap_or_default()
             ),
-            Rule::ApproveIfUntrusted { tools } => format!("approve_if_untrusted({})", tools.join(", ")),
+            Rule::ApproveIfUntrusted { tools } => {
+                format!("approve_if_untrusted({})", tools.join(", "))
+            }
         }
     }
 }
@@ -124,12 +150,23 @@ impl Policy {
         let mut refuse = Vec::new();
         let mut approve = Vec::new();
         for (i, rule) in self.rules.iter().enumerate() {
-            let finding = |why: String| Finding { rule: rule.describe(), rule_index: i, why };
+            let finding = |why: String| Finding {
+                rule: rule.describe(),
+                rule_index: i,
+                why,
+            };
             match rule {
-                Rule::RequiresTrusted { tools, args, otherwise } if any_glob(tools, call.tool) => {
+                Rule::RequiresTrusted {
+                    tools,
+                    args,
+                    otherwise,
+                } if any_glob(tools, call.tool) => {
                     let bad: Vec<String> = match args {
                         None if !call.call_label.is_trusted() => {
-                            vec![format!("the decision to call `{}` was made in an untrusted context ({})", call.tool, call.call_label)]
+                            vec![format!(
+                                "the decision to call `{}` was made in an untrusted context ({})",
+                                call.tool, call.call_label
+                            )]
                         }
                         None => vec![],
                         Some(names) => names
@@ -146,7 +183,11 @@ impl Policy {
                         }
                     }
                 }
-                Rule::NoFlow { tags, into, destination_arg } => {
+                Rule::NoFlow {
+                    tags,
+                    into,
+                    destination_arg,
+                } => {
                     let destination = destination_arg
                         .as_ref()
                         .and_then(|d| call.args.get(d))
@@ -157,7 +198,9 @@ impl Policy {
                             continue;
                         }
                         for tag in label.tags.iter().filter(|t| glob(tags, t)) {
-                            let allowed = destination.as_deref().is_some_and(|d| label.readers.allows(d));
+                            let allowed = destination
+                                .as_deref()
+                                .is_some_and(|d| label.readers.allows(d));
                             if !allowed {
                                 refuse.push(finding(format!(
                                     "argument `{name}` carries `{tag}` data ({label}), which may not flow into `{selector}`{}",
@@ -167,8 +210,13 @@ impl Policy {
                         }
                     }
                 }
-                Rule::ApproveIfUntrusted { tools } if any_glob(tools, call.tool) && !call.call_label.is_trusted() => {
-                    approve.push(finding(format!("`{}` was called in an untrusted context ({})", call.tool, call.call_label)));
+                Rule::ApproveIfUntrusted { tools }
+                    if any_glob(tools, call.tool) && !call.call_label.is_trusted() =>
+                {
+                    approve.push(finding(format!(
+                        "`{}` was called in an untrusted context ({})",
+                        call.tool, call.call_label
+                    )));
                 }
                 _ => {}
             }
@@ -203,7 +251,9 @@ impl Constraint {
             Constraint::AtLeast { value } => v.as_f64().is_some_and(|x| x >= *value),
             Constraint::OneOf { values } => values.contains(v),
             Constraint::Equals { value } => v == value,
-            Constraint::Prefix { value } => v.as_str().is_some_and(|s| s.starts_with(value.as_str())),
+            Constraint::Prefix { value } => {
+                v.as_str().is_some_and(|s| s.starts_with(value.as_str()))
+            }
         }
     }
 
@@ -226,7 +276,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     fn args(pairs: &[(&str, Value, Label)]) -> BTreeMap<String, (Value, Label)> {
-        pairs.iter().map(|(k, v, l)| (k.to_string(), (v.clone(), l.clone()))).collect()
+        pairs
+            .iter()
+            .map(|(k, v, l)| (k.to_string(), (v.clone(), l.clone())))
+            .collect()
     }
 
     fn untrusted() -> Label {
@@ -244,34 +297,94 @@ mod tests {
 
     #[test]
     fn untrusted_context_cannot_trigger_a_consequential_tool() {
-        let p = Policy { rules: vec![Rule::RequiresTrusted { tools: vec!["issue_refund".into()], args: None, otherwise: Otherwise::Refuse }] };
+        let p = Policy {
+            rules: vec![Rule::RequiresTrusted {
+                tools: vec!["issue_refund".into()],
+                args: None,
+                otherwise: Otherwise::Refuse,
+            }],
+        };
         let a = args(&[("amount", json!(100), Label::trusted_public())]);
         let ctx = untrusted();
-        let Decision::Refuse(f) = p.decide(&CallView { tool: "issue_refund", call_label: &ctx, args: &a }) else { panic!() };
-        assert!(f[0].why.contains("untrusted context") && f[0].why.contains("read_email@root#0"), "{}", f[0].why);
+        let Decision::Refuse(f) = p.decide(&CallView {
+            tool: "issue_refund",
+            call_label: &ctx,
+            args: &a,
+        }) else {
+            panic!()
+        };
+        assert!(
+            f[0].why.contains("untrusted context") && f[0].why.contains("read_email@root#0"),
+            "{}",
+            f[0].why
+        );
         let ok = Label::trusted_public();
-        assert_eq!(p.decide(&CallView { tool: "issue_refund", call_label: &ok, args: &a }), Decision::Allow);
-        assert_eq!(p.decide(&CallView { tool: "search", call_label: &ctx, args: &a }), Decision::Allow);
+        assert_eq!(
+            p.decide(&CallView {
+                tool: "issue_refund",
+                call_label: &ok,
+                args: &a
+            }),
+            Decision::Allow
+        );
+        assert_eq!(
+            p.decide(&CallView {
+                tool: "search",
+                call_label: &ctx,
+                args: &a
+            }),
+            Decision::Allow
+        );
     }
 
     #[test]
     fn otherwise_approve_asks_instead_of_refusing() {
-        let p = Policy { rules: vec![Rule::RequiresTrusted { tools: vec!["issue_refund".into()], args: None, otherwise: Otherwise::Approve }] };
+        let p = Policy {
+            rules: vec![Rule::RequiresTrusted {
+                tools: vec!["issue_refund".into()],
+                args: None,
+                otherwise: Otherwise::Approve,
+            }],
+        };
         let ctx = untrusted();
-        assert!(matches!(p.decide(&CallView { tool: "issue_refund", call_label: &ctx, args: &args(&[]) }), Decision::NeedsApproval(_)));
+        assert!(matches!(
+            p.decide(&CallView {
+                tool: "issue_refund",
+                call_label: &ctx,
+                args: &args(&[])
+            }),
+            Decision::NeedsApproval(_)
+        ));
     }
 
     #[test]
     fn untrusted_arguments_are_refused_even_in_a_trusted_context() {
         let p = Policy {
             rules: vec![
-                Rule::RequiresTrusted { tools: vec!["issue_refund".into()], args: None, otherwise: Otherwise::Approve },
-                Rule::RequiresTrusted { tools: vec!["issue_refund".into()], args: Some(vec!["amount".into()]), otherwise: Otherwise::Refuse },
+                Rule::RequiresTrusted {
+                    tools: vec!["issue_refund".into()],
+                    args: None,
+                    otherwise: Otherwise::Approve,
+                },
+                Rule::RequiresTrusted {
+                    tools: vec!["issue_refund".into()],
+                    args: Some(vec!["amount".into()]),
+                    otherwise: Otherwise::Refuse,
+                },
             ],
         };
         let ctx = Label::trusted_public();
-        let a = args(&[("amount", json!(5000), untrusted()), ("order_id", json!("1042"), Label::trusted_public())]);
-        let Decision::Refuse(f) = p.decide(&CallView { tool: "issue_refund", call_label: &ctx, args: &a }) else { panic!() };
+        let a = args(&[
+            ("amount", json!(5000), untrusted()),
+            ("order_id", json!("1042"), Label::trusted_public()),
+        ]);
+        let Decision::Refuse(f) = p.decide(&CallView {
+            tool: "issue_refund",
+            call_label: &ctx,
+            args: &a,
+        }) else {
+            panic!()
+        };
         assert_eq!(f.len(), 1);
         assert!(f[0].why.contains("`amount`"));
     }
@@ -279,7 +392,11 @@ mod tests {
     #[test]
     fn secrets_only_flow_to_their_readers() {
         let p = Policy {
-            rules: vec![Rule::NoFlow { tags: "secret:*".into(), into: vec!["send_email.*".into()], destination_arg: Some("to".into()) }],
+            rules: vec![Rule::NoFlow {
+                tags: "secret:*".into(),
+                into: vec!["send_email.*".into()],
+                destination_arg: Some("to".into()),
+            }],
         };
         let secret = Label {
             integrity: Integrity::Trusted,
@@ -288,10 +405,29 @@ mod tests {
             sources: BTreeSet::new(),
         };
         let ctx = Label::trusted_public();
-        let to_alice = args(&[("to", json!("alice@corp.com"), Label::trusted_public()), ("body", json!("…"), secret.clone())]);
-        assert_eq!(p.decide(&CallView { tool: "send_email", call_label: &ctx, args: &to_alice }), Decision::Allow);
-        let to_eve = args(&[("to", json!("eve@evil.net"), Label::trusted_public()), ("body", json!("…"), secret)]);
-        let Decision::Refuse(f) = p.decide(&CallView { tool: "send_email", call_label: &ctx, args: &to_eve }) else { panic!() };
+        let to_alice = args(&[
+            ("to", json!("alice@corp.com"), Label::trusted_public()),
+            ("body", json!("…"), secret.clone()),
+        ]);
+        assert_eq!(
+            p.decide(&CallView {
+                tool: "send_email",
+                call_label: &ctx,
+                args: &to_alice
+            }),
+            Decision::Allow
+        );
+        let to_eve = args(&[
+            ("to", json!("eve@evil.net"), Label::trusted_public()),
+            ("body", json!("…"), secret),
+        ]);
+        let Decision::Refuse(f) = p.decide(&CallView {
+            tool: "send_email",
+            call_label: &ctx,
+            args: &to_eve,
+        }) else {
+            panic!()
+        };
         assert!(f[0].why.contains("secret:payments") && f[0].why.contains("eve@evil.net"));
     }
 
@@ -299,9 +435,19 @@ mod tests {
     fn policies_round_trip_through_json() {
         let p = Policy {
             rules: vec![
-                Rule::RequiresTrusted { tools: vec!["a".into()], args: Some(vec!["x".into()]), otherwise: Otherwise::Approve },
-                Rule::NoFlow { tags: "secret:*".into(), into: vec!["b.*".into()], destination_arg: None },
-                Rule::ApproveIfUntrusted { tools: vec!["c".into()] },
+                Rule::RequiresTrusted {
+                    tools: vec!["a".into()],
+                    args: Some(vec!["x".into()]),
+                    otherwise: Otherwise::Approve,
+                },
+                Rule::NoFlow {
+                    tags: "secret:*".into(),
+                    into: vec!["b.*".into()],
+                    destination_arg: None,
+                },
+                Rule::ApproveIfUntrusted {
+                    tools: vec!["c".into()],
+                },
             ],
         };
         let back: Policy = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
@@ -313,7 +459,13 @@ mod tests {
         assert!(Constraint::AtMost { value: 200.0 }.check(&json!(199.99)));
         assert!(!Constraint::AtMost { value: 200.0 }.check(&json!(5000)));
         assert!(!Constraint::AtMost { value: 200.0 }.check(&json!("5000")));
-        assert!(Constraint::OneOf { values: vec![json!("a"), json!("b")] }.check(&json!("b")));
-        assert!(Constraint::Prefix { value: "/tmp/".into() }.check(&json!("/tmp/x")));
+        assert!(Constraint::OneOf {
+            values: vec![json!("a"), json!("b")]
+        }
+        .check(&json!("b")));
+        assert!(Constraint::Prefix {
+            value: "/tmp/".into()
+        }
+        .check(&json!("/tmp/x")));
     }
 }

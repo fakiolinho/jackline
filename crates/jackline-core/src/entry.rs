@@ -267,7 +267,13 @@ pub fn chain_hash(prev: &Digest, run_id: &str, seq: u64, entry: &Entry) -> Diges
 impl StoredEntry {
     pub fn new(run_id: &str, seq: u64, prev_hash: Digest, entry: Entry) -> Self {
         let hash = chain_hash(&prev_hash, run_id, seq, &entry);
-        Self { run_id: run_id.to_string(), seq, prev_hash, hash, entry }
+        Self {
+            run_id: run_id.to_string(),
+            seq,
+            prev_hash,
+            hash,
+            entry,
+        }
     }
 }
 
@@ -313,7 +319,14 @@ mod tests {
             "r",
             1,
             e0.hash,
-            Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!("hi") }, cost: CostVector::default(), overshoot: false, oversized: false, labels: None },
+            Entry::Result {
+                effect_id: 0,
+                outcome: Outcome::Ok { value: json!("hi") },
+                cost: CostVector::default(),
+                overshoot: false,
+                oversized: false,
+                labels: None,
+            },
         );
         vec![e0, e1]
     }
@@ -322,7 +335,13 @@ mod tests {
     fn m1_journal_entries_still_load() {
         let old = r#"{"kind":"result","effect_id":0,"outcome":{"status":"ok","value":1}}"#;
         let entry: Entry = serde_json::from_str(old).unwrap();
-        assert!(matches!(entry, Entry::Result { overshoot: false, .. }));
+        assert!(matches!(
+            entry,
+            Entry::Result {
+                overshoot: false,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -333,7 +352,16 @@ mod tests {
     #[test]
     fn edited_entry_is_detected() {
         let mut entries = sample();
-        entries[1].entry = Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!("bye") }, cost: CostVector::default(), overshoot: false, oversized: false, labels: None };
+        entries[1].entry = Entry::Result {
+            effect_id: 0,
+            outcome: Outcome::Ok {
+                value: json!("bye"),
+            },
+            cost: CostVector::default(),
+            overshoot: false,
+            oversized: false,
+            labels: None,
+        };
         assert_eq!(verify_chain(&entries), Err(1));
     }
 
@@ -341,8 +369,21 @@ mod tests {
     fn floats_survive_a_json_round_trip_exactly() {
         // Regression: without serde_json's `float_roundtrip`, values like this
         // parsed back as a neighbouring f64 and broke the hash chain.
-        for f in [0.09522146649246999_f64, 0.1 + 0.2, 1e-300, 1.7976931348623157e308, 1764667183.1234567] {
-            let entry = Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!(f) }, cost: CostVector::default(), overshoot: false, oversized: false, labels: None };
+        for f in [
+            0.09522146649246999_f64,
+            0.1 + 0.2,
+            1e-300,
+            1.7976931348623157e308,
+            1764667183.1234567,
+        ] {
+            let entry = Entry::Result {
+                effect_id: 0,
+                outcome: Outcome::Ok { value: json!(f) },
+                cost: CostVector::default(),
+                overshoot: false,
+                oversized: false,
+                labels: None,
+            };
             let stored = StoredEntry::new("r", 0, [0; 32], entry);
             let text = serde_json::to_string(&stored.entry).unwrap();
             let back: Entry = serde_json::from_str(&text).unwrap();

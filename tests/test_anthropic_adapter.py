@@ -19,11 +19,16 @@ class FakeMessages:
 
     async def create(self, **kwargs):
         self.calls.append(kwargs)
-        content = [SimpleNamespace(type="thinking", text=None), SimpleNamespace(type="text", text="Hello"),
-                   SimpleNamespace(type="text", text=" there")]
+        content = [
+            SimpleNamespace(type="thinking", text=None),
+            SimpleNamespace(type="text", text="Hello"),
+            SimpleNamespace(type="text", text=" there"),
+        ]
         raw = {"id": "msg_1", "usage": {"input_tokens": 10, "output_tokens": 3}}
         return SimpleNamespace(
-            content=content, stop_reason=self.stop_reason, model=self.served_model or kwargs["model"],
+            content=content,
+            stop_reason=self.stop_reason,
+            model=self.served_model or kwargs["model"],
             model_dump=lambda mode="json": raw,
         )
 
@@ -119,7 +124,11 @@ async def test_exact_token_counting_tightens_the_bound(fallbacks, expected):
         await run.llm(claude, [jl.system("Be brief."), jl.user("Hi")])
 
     await jl.start(agent, run_id="r", journal=db, budget=jl.Budget(usd=1.0))
-    assert plain.counted[0] == {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "Hi"}], "system": "Be brief."}
+    assert plain.counted[0] == {
+        "model": "claude-opus-5-5",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "system": "Be brief.",
+    }
     intent = next(e for e in jl.journal.entries("r", journal=db) if e["kind"] == "intent")
     assert intent["cost_bound"]["input_tokens"] == expected
 

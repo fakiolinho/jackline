@@ -118,7 +118,10 @@ mod tests {
     #[test]
     fn rfc_8949_example() {
         // {"a": 1, "b": [2, 3]} from RFC 8949 appendix A.
-        assert_eq!(h(&encode(&json!({"b": [2, 3], "a": 1}))), "a26161016162820203");
+        assert_eq!(
+            h(&encode(&json!({"b": [2, 3], "a": 1}))),
+            "a26161016162820203"
+        );
     }
 
     #[test]

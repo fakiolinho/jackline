@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/jackline-budget","crates/jackline-core", "crates/jackline-journal", "crates/jackline-policy", "crates/jackline-py"]
+members = [
+  "crates/jackline-budget",
+  "crates/jackline-core",
+  "crates/jackline-journal",
+  "crates/jackline-policy",
+  "crates/jackline-py",
+]
 exclude = ["name-reservation"]
 
 [workspace.package]
@@ -8,3 +14,8 @@ version = "0.1.0-dev"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/fakiolinho/jackline"
+
+[workspace.lints.clippy]
+# The kernel's error types carry the full refusal (rule, labels, sources) so it
+# can be journaled and explained; that's large by design, and errors are rare.
+result_large_err = "allow"

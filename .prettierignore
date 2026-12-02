@@ -1,0 +1,7 @@
+*.md
+target/
+.venv/
+name-reservation/
+benchmarks/agentdojo/results/
+site/
+Cargo.lock

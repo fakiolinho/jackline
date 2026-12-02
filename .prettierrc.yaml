@@ -1,0 +1,4 @@
+# Prettier formats YAML and JSON here. Markdown is left alone: MkDocs
+# admonitions and tabs depend on indentation Prettier would rewrite.
+printWidth: 120
+proseWrap: preserve

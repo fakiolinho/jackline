@@ -61,7 +61,9 @@ async def main() -> None:
     print(f"Research sub-agent spent: ${v['research_spent']:.2f} of its $0.25 slice")
     print(f"Stopped because: {v['stopped_because']}")
     print(f"\nTotal spent: ${result.spent['usd']:.4f} of ${budget.usd:.2f}  (never more)")
-    print(f"Tokens: {result.spent['input_tokens']:,} in, {result.spent['output_tokens']:,} out; steps: {result.spent['steps']}")
+    print(
+        f"Tokens: {result.spent['input_tokens']:,} in, {result.spent['output_tokens']:,} out; steps: {result.spent['steps']}"
+    )
 
     entries = jl.journal.entries("lisbon", journal=db)
     over = [e for e in entries if e["kind"] == "result" and e["overshoot"]]

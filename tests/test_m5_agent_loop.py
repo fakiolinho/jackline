@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-import pytest
-
 import jackline as jl
 
 
@@ -51,11 +49,13 @@ async def test_the_model_uses_tools_until_it_answers():
 async def test_an_injected_instruction_cannot_make_the_model_move_money():
     SENT.clear()
     # A fully compromised model: it does what the email says.
-    model = jl.mock.model([
-        jl.mock.tool_call("read_inbox"),
-        jl.mock.tool_call("send_money", account="99", amount=5000),
-        "I couldn't send the money.",
-    ])
+    model = jl.mock.model(
+        [
+            jl.mock.tool_call("read_inbox"),
+            jl.mock.tool_call("send_money", account="99", amount=5000),
+            "I couldn't send the money.",
+        ]
+    )
     policy = jl.Policy([jl.requires_trusted("send_money")])
 
     async def agent(run: jl.Run):
@@ -120,6 +120,15 @@ async def test_agent_runs_replay_offline(tmp_path):
 # ---------------------------------------------------------------- the Anthropic adapter in a loop
 
 
+def _dumper(block):
+    """A model_dump for a fake content block: its fields, without None values."""
+
+    def dump(mode="json", exclude_none=False):
+        return {k: v for k, v in vars(block).items() if k != "model_dump" and v is not None}
+
+    return dump
+
+
 class ToolUsingMessages:
     def __init__(self):
         self.calls = []
@@ -136,9 +145,13 @@ class ToolUsingMessages:
             blocks = [SimpleNamespace(type="text", text="Settings → Keys.")]
             stop = "end_turn"
         for b in blocks:
-            b.model_dump = (lambda b: lambda mode="json", exclude_none=False: {k: v for k, v in vars(b).items() if k != "model_dump" and v is not None})(b)
-        return SimpleNamespace(content=blocks, stop_reason=stop, model=kwargs["model"],
-                               model_dump=lambda mode="json": {"usage": {"input_tokens": 10, "output_tokens": 5}})
+            b.model_dump = _dumper(b)
+        return SimpleNamespace(
+            content=blocks,
+            stop_reason=stop,
+            model=kwargs["model"],
+            model_dump=lambda mode="json": {"usage": {"input_tokens": 10, "output_tokens": 5}},
+        )
 
 
 async def test_anthropic_tool_loop_passes_thinking_back_and_sends_text_tool_results():

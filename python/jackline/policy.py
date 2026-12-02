@@ -7,25 +7,26 @@ declarative, so they can be exported for review and loaded back identically.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Literal
+from typing import Any, ClassVar, Literal
 
 __all__ = [
-    "readers",
-    "trusted",
-    "untrusted",
-    "fields",
     "LabelSpec",
     "Policy",
-    "requires_trusted",
-    "no_flow",
     "approve_if_untrusted",
-    "at_most",
     "at_least",
-    "one_of",
+    "at_most",
     "equals",
+    "fields",
+    "no_flow",
+    "one_of",
     "prefix",
+    "readers",
+    "requires_trusted",
+    "trusted",
+    "untrusted",
 ]
 
 
@@ -35,8 +36,8 @@ __all__ = [
 class readers:
     """Who may receive a value."""
 
-    public: dict[str, Any] = {"kind": "public"}
-    private: dict[str, Any] = {"kind": "only", "principals": []}
+    public: ClassVar[dict[str, Any]] = {"kind": "public"}
+    private: ClassVar[dict[str, Any]] = {"kind": "only", "principals": []}
 
     @staticmethod
     def only(*principals: str) -> dict[str, Any]:
@@ -59,7 +60,9 @@ class LabelSpec:
         return {"base": self.base, "fields": self.fields, "independent_of_args": self.independent_of_args}
 
 
-def trusted(readers: dict[str, Any] = readers.public, tags: Iterable[str] = (), independent_of_args: bool = False) -> LabelSpec:
+def trusted(
+    readers: dict[str, Any] = readers.public, tags: Iterable[str] = (), independent_of_args: bool = False
+) -> LabelSpec:
     """Output the agent may act on: from your own systems, or a verifier.
 
     A result is never more trusted than the call that produced it: if the tool
@@ -85,7 +88,9 @@ def fields(default: LabelSpec | None = None, **per_field: LabelSpec) -> LabelSpe
 # ---------------------------------------------------------------- policies
 
 
-def requires_trusted(*tools: str, args: list[str] | None = None, otherwise: Literal["refuse", "approve"] = "refuse") -> dict[str, Any]:
+def requires_trusted(
+    *tools: str, args: list[str] | None = None, otherwise: Literal["refuse", "approve"] = "refuse"
+) -> dict[str, Any]:
     """These tools may only be called from a trusted context. With ``args``,
     those arguments must come from trusted data instead.
 

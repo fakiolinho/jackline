@@ -7,7 +7,7 @@ from typing import Any
 from . import _jackline
 from ._run import _open
 
-__all__ = ["memory", "entries", "runs"]
+__all__ = ["entries", "memory", "runs"]
 
 
 def memory() -> _jackline.Kernel:

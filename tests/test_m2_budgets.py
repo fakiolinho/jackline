@@ -13,7 +13,11 @@ import jackline as jl
 def opus_mock(n: int = 100, max_tokens: int = 4_000):
     """A mock that costs money like Claude Opus 5.5 and reports real-looking usage."""
     # Realistic usage: input well within the prompt's bound, output at max_tokens.
-    reply = {"text": "still working…", "stop_reason": "end_turn", "usage": {"input_tokens": 40, "output_tokens": max_tokens}}
+    reply = {
+        "text": "still working…",
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 40, "output_tokens": max_tokens},
+    }
     return jl.mock.model([reply] * n, name="opus", price_as="claude-opus-5-5", max_tokens=max_tokens)
 
 
@@ -153,7 +157,7 @@ async def test_sub_runs_replay(tmp_path):
 
     async def agent(run):
         results = []
-        for i in range(2):
+        for _ in range(2):
             with run.spawn(jl.Budget(usd=0.20)) as child:
                 results.append(await runaway_agent(child, opus_mock()))
         return results
@@ -255,8 +259,12 @@ async def test_unknown_model_with_a_money_budget():
     assert isinstance(result.error, jl.NoPrice)
 
     model = jl.mock.model(["hi"], price_as="acme-large")
-    result = await jl.start(agent, budget=jl.Budget(usd=1.00), journal=jl.journal.memory(),
-                            prices={"acme-large": {"input": 1.0, "output": 2.0}})
+    result = await jl.start(
+        agent,
+        budget=jl.Budget(usd=1.00),
+        journal=jl.journal.memory(),
+        prices={"acme-large": {"input": 1.0, "output": 2.0}},
+    )
     assert result.status == "completed", result.error
     assert result.spent["usd"] > 0
 

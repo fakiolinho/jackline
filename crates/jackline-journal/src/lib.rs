@@ -30,8 +30,10 @@ impl SqliteStore {
     }
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(err)?;
-        conn.pragma_update(None, "synchronous", "FULL").map_err(err)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(err)?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(err)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS entries (
                 run_id    TEXT    NOT NULL,
@@ -46,7 +48,9 @@ impl SqliteStore {
              INSERT OR IGNORE INTO meta (key, value) VALUES ('format_version', '1');",
         )
         .map_err(err)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 }
 
@@ -70,7 +74,9 @@ fn kind_name(entry: &Entry) -> &'static str {
 }
 
 fn to_digest(bytes: Vec<u8>) -> Result<[u8; 32], StoreError> {
-    bytes.try_into().map_err(|_| StoreError("stored hash is not 32 bytes".into()))
+    bytes
+        .try_into()
+        .map_err(|_| StoreError("stored hash is not 32 bytes".into()))
 }
 
 impl JournalStore for SqliteStore {
@@ -85,8 +91,15 @@ impl JournalStore for SqliteStore {
                 .map_err(err)?;
             for e in entries {
                 let body = serde_json::to_string(&e.entry).map_err(err)?;
-                stmt.execute(params![e.run_id, e.seq as i64, kind_name(&e.entry), &e.prev_hash[..], &e.hash[..], body])
-                    .map_err(err)?;
+                stmt.execute(params![
+                    e.run_id,
+                    e.seq as i64,
+                    kind_name(&e.entry),
+                    &e.prev_hash[..],
+                    &e.hash[..],
+                    body
+                ])
+                .map_err(err)?;
             }
         }
         tx.commit().map_err(err)
@@ -95,11 +108,18 @@ impl JournalStore for SqliteStore {
     fn read(&self, run_id: &str) -> Result<Vec<StoredEntry>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare_cached("SELECT seq, prev_hash, hash, body FROM entries WHERE run_id = ?1 ORDER BY seq")
+            .prepare_cached(
+                "SELECT seq, prev_hash, hash, body FROM entries WHERE run_id = ?1 ORDER BY seq",
+            )
             .map_err(err)?;
         let rows = stmt
             .query_map(params![run_id], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, String>(3)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
             })
             .map_err(err)?;
         let mut out = Vec::new();
@@ -118,7 +138,9 @@ impl JournalStore for SqliteStore {
 
     fn list_runs(&self) -> Result<Vec<String>, StoreError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare_cached("SELECT DISTINCT run_id FROM entries ORDER BY run_id").map_err(err)?;
+        let mut stmt = conn
+            .prepare_cached("SELECT DISTINCT run_id FROM entries ORDER BY run_id")
+            .map_err(err)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
     }
@@ -143,11 +165,33 @@ mod tests {
 
         {
             let mut k = Kernel::new(Arc::new(SqliteStore::open(&path).unwrap()));
-            k.start_run("r", json!({"in": 1}), Some("git:abc".into()), 0, BudgetConfig::default(), PriceBook::default(), Default::default(), None, false).unwrap();
+            k.start_run(
+                "r",
+                json!({"in": 1}),
+                Some("git:abc".into()),
+                0,
+                BudgetConfig::default(),
+                PriceBook::default(),
+                Default::default(),
+                None,
+                false,
+            )
+            .unwrap();
             let req = EffectRequest::basic("root", "host", "search", json!({"q": "x"}));
-            let Proposal::Allowed { effect_id, .. } = k.propose("r", req).unwrap() else { panic!() };
-            k.complete("r", effect_id, Outcome::Ok { value: json!(["hit"]) }, None).unwrap();
-            k.end_run("r", "completed", Some(json!("ok")), None).unwrap();
+            let Proposal::Allowed { effect_id, .. } = k.propose("r", req).unwrap() else {
+                panic!()
+            };
+            k.complete(
+                "r",
+                effect_id,
+                Outcome::Ok {
+                    value: json!(["hit"]),
+                },
+                None,
+            )
+            .unwrap();
+            k.end_run("r", "completed", Some(json!("ok")), None)
+                .unwrap();
         }
 
         let store = SqliteStore::open(&path).unwrap();
@@ -161,7 +205,10 @@ mod tests {
             .conn
             .lock()
             .unwrap()
-            .execute("UPDATE entries SET body = replace(body, 'hit', 'miss') WHERE seq = 2", [])
+            .execute(
+                "UPDATE entries SET body = replace(body, 'hit', 'miss') WHERE seq = 2",
+                [],
+            )
             .unwrap();
         assert_eq!(verify_chain(&store.read("r").unwrap()), Err(2));
         std::fs::remove_dir_all(&dir).ok();

@@ -32,14 +32,26 @@ impl JournalStore for MemoryStore {
     }
 
     fn read(&self, run_id: &str) -> Result<Vec<StoredEntry>, StoreError> {
-        let mut out: Vec<_> =
-            self.entries.lock().unwrap().iter().filter(|e| e.run_id == run_id).cloned().collect();
+        let mut out: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.run_id == run_id)
+            .cloned()
+            .collect();
         out.sort_by_key(|e| e.seq);
         Ok(out)
     }
 
     fn list_runs(&self) -> Result<Vec<String>, StoreError> {
-        let mut ids: Vec<String> = self.entries.lock().unwrap().iter().map(|e| e.run_id.clone()).collect();
+        let mut ids: Vec<String> = self
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.run_id.clone())
+            .collect();
         ids.sort();
         ids.dedup();
         Ok(ids)

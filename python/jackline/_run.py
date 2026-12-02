@@ -18,8 +18,9 @@ import re
 import subprocess
 import time
 import uuid as _uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 from . import _jackline
 from .approvals import ApprovalRequest, Approver, Receipt, _ask
@@ -80,8 +81,7 @@ def _to_data(value: Any, run: Run | None = None, inputs: list[list[Any]] | None 
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return _to_data(dataclasses.asdict(value), run, inputs)
     raise TypeError(
-        f"can't record a value of type {type(value).__name__}; return plain data, "
-        "a pydantic model or a dataclass"
+        f"can't record a value of type {type(value).__name__}; return plain data, a pydantic model or a dataclass"
     )
 
 
@@ -96,7 +96,7 @@ class Handle:
       steered by what it read (spec G4).
     """
 
-    __slots__ = ("_run", "_value_id", "_path")
+    __slots__ = ("_path", "_run", "_value_id")
 
     def __init__(self, run: Run, value_id: int, path: tuple[Any, ...] = ()):
         self._run = run
@@ -104,7 +104,7 @@ class Handle:
         self._path = path
 
     def field(self, key: str | int) -> Handle:
-        return Handle(self._run, self._value_id, self._path + (key,))
+        return Handle(self._run, self._value_id, (*self._path, key))
 
     def __getitem__(self, key: str | int) -> Handle:
         return self.field(key)
@@ -246,8 +246,10 @@ class Tool:
             from pydantic import create_model
 
             fields = {
-                n: (p.annotation if p.annotation is not inspect.Parameter.empty else Any,
-                    ... if p.default is inspect.Parameter.empty else p.default)
+                n: (
+                    p.annotation if p.annotation is not inspect.Parameter.empty else Any,
+                    ... if p.default is inspect.Parameter.empty else p.default,
+                )
                 for n, p in params.items()
             }
             schema = create_model(f"{self.name}_args", **fields).model_json_schema()
@@ -289,7 +291,9 @@ def tool(
             ann = param.annotation
             if ann is EffectContext or ann in ("EffectContext", "jl.EffectContext", "jackline.EffectContext"):
                 ctx_param = pname
-        return Tool(f, name or f.__name__, inspect.getdoc(f) or "", effect, ctx_param, cost, output, reconcile=reconcile)
+        return Tool(
+            f, name or f.__name__, inspect.getdoc(f) or "", effect, ctx_param, cost, output, reconcile=reconcile
+        )
 
     return wrap(fn) if fn is not None else wrap
 
@@ -321,7 +325,9 @@ class Capability:
         constraints = {k: (v if isinstance(v, list) else [v]) for k, v in (args or {}).items()}
         expires_ms = None if expires is None else _now_ms() + round(expires * 1000)
         try:
-            cap_id = self._run._kernel.narrow(self._run._key, self._run._account, self.id, max_calls, expires_ms, constraints)
+            cap_id = self._run._kernel.narrow(
+                self._run._key, self._run._account, self.id, max_calls, expires_ms, constraints
+            )
         except _jackline.KernelRefused as exc:
             raise _refused(exc) from None
         return Capability(self._run, cap_id, self.tool)
@@ -498,10 +504,23 @@ class Run:
         args = _to_data(args, self, inputs)
         cost_req = await cost() if (cost is not None and self.mode != "replay") else None
         proposal = self._kernel.propose(
-            self._key, self._path(), kind, target, args, effect_class, mocked,
-            self._account, cost_req, inputs, _now_ms(),
-            capability, arg_sources, None if output_label is None else output_label.to_kernel(), manifest_digest,
-            host_approval, proposed_by,
+            self._key,
+            self._path(),
+            kind,
+            target,
+            args,
+            effect_class,
+            mocked,
+            self._account,
+            cost_req,
+            inputs,
+            _now_ms(),
+            capability,
+            arg_sources,
+            None if output_label is None else output_label.to_kernel(),
+            manifest_digest,
+            host_approval,
+            proposed_by,
         )
         proposal = await self._settle(proposal, args, reconcile)
         if self._check(proposal):
@@ -523,7 +542,9 @@ class Run:
             raise EffectFailed(type(exc).__name__, str(exc), proposal["identity"]) from exc
         return Handle(self, self._finish(proposal, result, usage(result) if usage else None))
 
-    async def _settle(self, proposal: dict[str, Any], args: Any, reconcile: Callable[..., Any] | None) -> dict[str, Any]:
+    async def _settle(
+        self, proposal: dict[str, Any], args: Any, reconcile: Callable[..., Any] | None
+    ) -> dict[str, Any]:
         """Resolve approvals and in-doubt calls until the kernel's answer is final."""
         while True:
             status = proposal["status"]
@@ -534,7 +555,9 @@ class Run:
                 decision = await _ask(self._approver, req)
                 if decision.kind == "pause":
                     raise _Paused(req)
-                proposal = self._kernel.decide(self._key, req.id, decision.kind == "approve", decision.by, decision.reason, _now_ms())
+                proposal = self._kernel.decide(
+                    self._key, req.id, decision.kind == "approve", decision.by, decision.reason, _now_ms()
+                )
             elif status == "in_doubt":
                 receipt: Receipt | None = None
                 if reconcile is not None:
@@ -543,7 +566,9 @@ class Run:
                 if receipt is None or receipt.kind == "unknown":
                     raise _InDoubt(dict(proposal))
                 value = _to_data(receipt.value, self) if receipt.kind == "committed" else None
-                proposal = self._kernel.resolve_in_doubt(self._key, proposal["identity"], receipt.kind == "committed", value, "reconcile")
+                proposal = self._kernel.resolve_in_doubt(
+                    self._key, proposal["identity"], receipt.kind == "committed", value, "reconcile"
+                )
             else:
                 return proposal
 
@@ -559,7 +584,9 @@ class Run:
 
     # -- public API: models and tools
 
-    async def llm(self, model: Model, messages: list[dict[str, Any]], *, output: type | None = None, **options: Any) -> Handle:
+    async def llm(
+        self, model: Model, messages: list[dict[str, Any]], *, output: type | None = None, **options: Any
+    ) -> Handle:
         """Call a model. Returns a handle to ``{"text", "stop_reason", "model", "usage", "raw"}``.
 
         With ``output=SomePydanticModel``, the model must return that shape
@@ -582,7 +609,11 @@ class Run:
             return result
 
         handle = await self._effect(
-            "llm", model.target, request, execute, "read_only",
+            "llm",
+            model.target,
+            request,
+            execute,
+            "read_only",
             mocked=model.mocked,
             cost=lambda: model.cost_request(request),
             usage=model.usage,
@@ -633,12 +664,22 @@ class Run:
         for cap in caps:
             name = re.sub(r"[^a-zA-Z0-9_-]", "_", cap.tool.name)[:64]
             by_name[name] = cap
-            defs.append({"name": name, "description": cap.tool.description or cap.tool.name, "input_schema": cap.tool.input_schema()})
+            defs.append(
+                {
+                    "name": name,
+                    "description": cap.tool.description or cap.tool.name,
+                    "input_schema": cap.tool.input_schema(),
+                }
+            )
         messages: list[dict[str, Any]] = list(prompt) if isinstance(prompt, list) else [user(prompt)]
         if system is not None:
             messages.insert(0, _system_message(system))
         for _ in range(max_steps):
-            reply = await self.llm(model, messages, tools=defs, **options) if defs else await self.llm(model, messages, **options)
+            reply = (
+                await self.llm(model, messages, tools=defs, **options)
+                if defs
+                else await self.llm(model, messages, **options)
+            )
             calls = reply._resolve().get("tool_calls") or []
             if not calls:
                 return reply
@@ -690,7 +731,11 @@ class Run:
             return {"usd_micros": usd_micros}
 
         return await self._effect(
-            "tool", tool_.name, args, lambda ctx: tool_._invoke(dict(args), ctx), tool_.effect,
+            "tool",
+            tool_.name,
+            args,
+            lambda ctx: tool_._invoke(dict(args), ctx),
+            tool_.effect,
             cost=cost,
             capability=cap.id,
             arg_sources=sources,
@@ -739,7 +784,10 @@ class Run:
             if verdict._path:
                 raise TypeError("the check must return its verdict as a plain True or False")
             evidence = verdict._value_id
-        field, rest = handle._label_field(), list(handle._path[1:] if handle._label_field() is not None else handle._path)
+        field, rest = (
+            handle._label_field(),
+            list(handle._path[1:] if handle._label_field() is not None else handle._path),
+        )
         try:
             vid = self._kernel.endorse(self._key, self._account, handle._value_id, field, rest, evidence, reason)
         except _jackline.KernelRefused as exc:
@@ -748,7 +796,10 @@ class Run:
 
     def declassify(self, handle: Handle, *, to: dict[str, Any] = readers.public, reason: str) -> Handle:
         """Lower a value's sensitivity: set who may read it and drop its tags. Journaled."""
-        field, rest = handle._label_field(), list(handle._path[1:] if handle._label_field() is not None else handle._path)
+        field, rest = (
+            handle._label_field(),
+            list(handle._path[1:] if handle._label_field() is not None else handle._path),
+        )
         vid = self._kernel.declassify(self._key, self._account, handle._value_id, field, rest, to, reason)
         return Handle(self, vid)
 
@@ -892,7 +943,9 @@ def _resolve_code_version(code_version: str | None) -> str | None:
         return None
 
 
-async def _drive(kernel: _jackline.Kernel, run: Run, agent: Callable[..., Awaitable[Any]], args: list[Any]) -> RunResult:
+async def _drive(
+    kernel: _jackline.Kernel, run: Run, agent: Callable[..., Awaitable[Any]], args: list[Any]
+) -> RunResult:
     token = _task_path.set("root")
     try:
         value = await agent(run, *args)
@@ -1030,7 +1083,9 @@ async def resume(
     return await _drive(kernel, run, agent, list(recorded["args"]))
 
 
-def resolve(run_id: str, identity: str, *, committed: bool, value: Any = None, by: str = "", journal: Any = "jackline.db") -> None:
+def resolve(
+    run_id: str, identity: str, *, committed: bool, value: Any = None, by: str = "", journal: Any = "jackline.db"
+) -> None:
     """Settle an in-doubt call by hand, for example after checking with the
     payment provider (spec G8). ``identity`` comes from ``result.in_doubt``.
     The next ``jl.resume`` uses the answer: ``committed=True`` reuses ``value``

@@ -105,7 +105,9 @@ async def parent() -> None:
     env = {**os.environ, "CRASH_AFTER_INVOICE": "2"}
     proc = subprocess.run([sys.executable, __file__, "child", WORKDIR], env=env)
     print(f"   child exited with code {proc.returncode} (killed, no cleanup)")
-    print(f"   bank now shows: {sorted(p['invoice'] for p in bank().values())}  ← invoice 2 was charged before the crash")
+    print(
+        f"   bank now shows: {sorted(p['invoice'] for p in bank().values())}  ← invoice 2 was charged before the crash"
+    )
     tail = jl.journal.entries("invoices", journal=JOURNAL())[-2:]
     print(f"   journal ends with: {[(e['kind'], e.get('target', '')) for e in tail]}  ← intent, no result\n")
 
@@ -123,8 +125,10 @@ async def parent() -> None:
     assert duplicates == 0 and payments == [1, 2, 3]
 
     kinds = [e["kind"] for e in jl.journal.entries("invoices", journal=JOURNAL())]
-    print(f"\n4. Journal: {len(kinds)} entries, including {kinds.count('resumed')} resume and "
-          f"{kinds.count('in_doubt_resolved')} in-doubt payment settled by asking the bank")
+    print(
+        f"\n4. Journal: {len(kinds)} entries, including {kinds.count('resumed')} resume and "
+        f"{kinds.count('in_doubt_resolved')} in-doubt payment settled by asking the bank"
+    )
     replayed = await jl.replay(pay_invoices, "invoices", journal=JOURNAL())
     print(f"   offline replay of the whole run, crash included: same result = {replayed.value == result.value}")
 

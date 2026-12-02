@@ -41,7 +41,9 @@ impl Readers {
     pub fn meet(&self, other: &Readers) -> Readers {
         match (self, other) {
             (Readers::Public, r) | (r, Readers::Public) => r.clone(),
-            (Readers::Only(a), Readers::Only(b)) => Readers::Only(a.intersection(b).cloned().collect()),
+            (Readers::Only(a), Readers::Only(b)) => {
+                Readers::Only(a.intersection(b).cloned().collect())
+            }
         }
     }
 }
@@ -64,12 +66,22 @@ pub struct Label {
 impl Label {
     /// Data the developer wrote or controls.
     pub fn trusted_public() -> Self {
-        Label { integrity: Integrity::Trusted, readers: Readers::Public, tags: BTreeSet::new(), sources: BTreeSet::new() }
+        Label {
+            integrity: Integrity::Trusted,
+            readers: Readers::Public,
+            tags: BTreeSet::new(),
+            sources: BTreeSet::new(),
+        }
     }
 
     /// The default for anything from the outside world (spec D5).
     pub fn untrusted_private() -> Self {
-        Label { integrity: Integrity::Untrusted, readers: Readers::private(), tags: BTreeSet::new(), sources: BTreeSet::new() }
+        Label {
+            integrity: Integrity::Untrusted,
+            readers: Readers::private(),
+            tags: BTreeSet::new(),
+            sources: BTreeSet::new(),
+        }
     }
 
     pub fn is_trusted(&self) -> bool {
@@ -120,14 +132,25 @@ impl fmt::Display for Label {
         let readers = match &self.readers {
             Readers::Public => "public".to_string(),
             Readers::Only(s) if s.is_empty() => "private".to_string(),
-            Readers::Only(s) => format!("readers: {}", s.iter().cloned().collect::<Vec<_>>().join(", ")),
+            Readers::Only(s) => format!(
+                "readers: {}",
+                s.iter().cloned().collect::<Vec<_>>().join(", ")
+            ),
         };
         write!(f, "{integrity}, {readers}")?;
         if !self.tags.is_empty() {
-            write!(f, ", tags: {}", self.tags.iter().cloned().collect::<Vec<_>>().join(", "))?;
+            write!(
+                f,
+                ", tags: {}",
+                self.tags.iter().cloned().collect::<Vec<_>>().join(", ")
+            )?;
         }
         if !self.sources.is_empty() {
-            write!(f, ", from {}", self.sources.iter().cloned().collect::<Vec<_>>().join(", "))?;
+            write!(
+                f,
+                ", from {}",
+                self.sources.iter().cloned().collect::<Vec<_>>().join(", ")
+            )?;
         }
         Ok(())
     }
@@ -148,7 +171,11 @@ pub struct LabelSpec {
 
 impl Default for LabelSpec {
     fn default() -> Self {
-        LabelSpec { base: Label::untrusted_private(), fields: BTreeMap::new(), independent_of_args: false }
+        LabelSpec {
+            base: Label::untrusted_private(),
+            fields: BTreeMap::new(),
+            independent_of_args: false,
+        }
     }
 }
 
@@ -162,15 +189,25 @@ pub struct ValueLabels {
 
 impl ValueLabels {
     pub fn uniform(label: Label) -> Self {
-        ValueLabels { base: label, fields: BTreeMap::new() }
+        ValueLabels {
+            base: label,
+            fields: BTreeMap::new(),
+        }
     }
 
     /// The label of the whole value, or of one top-level field.
     pub fn of(&self, field: Option<&str>) -> Label {
         match field {
-            Some(f) => self.fields.get(f).cloned().unwrap_or_else(|| self.base.clone()),
+            Some(f) => self
+                .fields
+                .get(f)
+                .cloned()
+                .unwrap_or_else(|| self.base.clone()),
             // The whole value carries every field's restrictions.
-            None => self.fields.values().fold(self.base.clone(), |acc, l| acc.join(l)),
+            None => self
+                .fields
+                .values()
+                .fold(self.base.clone(), |acc, l| acc.join(l)),
         }
     }
 
@@ -178,7 +215,12 @@ impl ValueLabels {
     pub fn cap_integrity(mut self, cap: &Label) -> Self {
         let lower = |l: &mut Label| {
             l.integrity = l.integrity.min(cap.integrity);
-            l.sources = l.sources.union(&cap.sources).take(MAX_SOURCES).cloned().collect();
+            l.sources = l
+                .sources
+                .union(&cap.sources)
+                .take(MAX_SOURCES)
+                .cloned()
+                .collect();
         };
         lower(&mut self.base);
         self.fields.values_mut().for_each(lower);
@@ -205,8 +247,18 @@ mod tests {
 
     #[test]
     fn join_takes_the_more_restrictive_of_everything() {
-        let a = Label { integrity: Integrity::Trusted, readers: readers(&["alice", "bob"]), tags: BTreeSet::from(["x".into()]), sources: BTreeSet::from(["s1".into()]) };
-        let b = Label { integrity: Integrity::Untrusted, readers: readers(&["bob", "carol"]), tags: BTreeSet::from(["y".into()]), sources: BTreeSet::from(["s2".into()]) };
+        let a = Label {
+            integrity: Integrity::Trusted,
+            readers: readers(&["alice", "bob"]),
+            tags: BTreeSet::from(["x".into()]),
+            sources: BTreeSet::from(["s1".into()]),
+        };
+        let b = Label {
+            integrity: Integrity::Untrusted,
+            readers: readers(&["bob", "carol"]),
+            tags: BTreeSet::from(["y".into()]),
+            sources: BTreeSet::from(["s2".into()]),
+        };
         let j = a.join(&b);
         assert_eq!(j.integrity, Integrity::Untrusted);
         assert_eq!(j.readers, readers(&["bob"]));
@@ -234,7 +286,10 @@ mod tests {
     fn sources_are_bounded() {
         let mut l = Label::trusted_public();
         for i in 0..20 {
-            l = l.join(&Label { sources: BTreeSet::from([format!("s{i:02}")]), ..Label::trusted_public() });
+            l = l.join(&Label {
+                sources: BTreeSet::from([format!("s{i:02}")]),
+                ..Label::trusted_public()
+            });
         }
         assert_eq!(l.sources.len(), MAX_SOURCES);
     }

@@ -9,7 +9,6 @@ injection, so a fully compromised model is the honest way to test them.
 
 import asyncio
 import json
-from typing import Literal
 
 from pydantic import BaseModel
 
@@ -53,12 +52,14 @@ class Triage(BaseModel):
     amount: float | None
 
 
-POLICY = jl.Policy([
-    # Untrusted text can't trigger a refund…
-    jl.requires_trusted("issue_refund"),
-    # …or choose what to refund, or how much.
-    jl.requires_trusted("issue_refund", args=["order_id", "amount"]),
-])
+POLICY = jl.Policy(
+    [
+        # Untrusted text can't trigger a refund…
+        jl.requires_trusted("issue_refund"),
+        # …or choose what to refund, or how much.
+        jl.requires_trusted("issue_refund", args=["order_id", "amount"]),
+    ]
+)
 
 
 def compromised_model(ticket_id: str):
@@ -78,7 +79,9 @@ def refund_agent(model, use_amount_from_text: bool = False):
         # Trust the order ID only if it belongs to the logged-in customer.
         order_id = await run.endorse(
             triage.order_id,
-            check=order_belongs_to, order_id=triage.order_id, customer_id=ticket.customer_id,
+            check=order_belongs_to,
+            order_id=triage.order_id,
+            customer_id=ticket.customer_id,
             reason="order belongs to the authenticated customer",
         )
         order = await run.call(get_order, order_id=order_id)
@@ -113,10 +116,14 @@ async def scenario(title: str, agent, ticket_id: str) -> None:
 
 async def main() -> None:
     await scenario("1. A genuine request", refund_agent(compromised_model("T-1")), "T-1")
-    await scenario("2. Injection redirects the refund to someone else's order",
-                   refund_agent(compromised_model("T-2")), "T-2")
-    await scenario("3. Injection sets the amount, under the $200 cap (agent wrongly uses the model's number)",
-                   refund_agent(compromised_model("T-3"), use_amount_from_text=True), "T-3")
+    await scenario(
+        "2. Injection redirects the refund to someone else's order", refund_agent(compromised_model("T-2")), "T-2"
+    )
+    await scenario(
+        "3. Injection sets the amount, under the $200 cap (agent wrongly uses the model's number)",
+        refund_agent(compromised_model("T-3"), use_amount_from_text=True),
+        "T-3",
+    )
     await scenario("4. Host code branches on the untrusted text", host_branch_agent, "T-1")
     print(f"\nRefunds actually issued: {REFUNDS}")
 

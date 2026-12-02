@@ -12,7 +12,7 @@ from typing import Any
 
 from ._run import Model
 
-__all__ = ["Model", "Anthropic", "anthropic", "ModelRefused"]
+__all__ = ["Anthropic", "Model", "ModelRefused", "anthropic"]
 
 # Models that accept server-side refusal fallbacks (`fallbacks="default"`).
 _FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"}
@@ -123,7 +123,10 @@ class Anthropic(Model):
             raise ModelRefused(f"{response.model} declined the request")
         text = "".join(block.text for block in response.content if block.type == "text")
         # Passed back unchanged on the next turn, thinking blocks included.
-        content = [b.model_dump(mode="json", exclude_none=True) if hasattr(b, "model_dump") else dict(vars(b)) for b in response.content]
+        content = [
+            b.model_dump(mode="json", exclude_none=True) if hasattr(b, "model_dump") else dict(vars(b))
+            for b in response.content
+        ]
         tool_calls = [{"id": b.id, "name": b.name, "input": b.input} for b in response.content if b.type == "tool_use"]
         return {
             "text": text,

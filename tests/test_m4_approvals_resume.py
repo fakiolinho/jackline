@@ -198,8 +198,12 @@ async def test_an_approver_sees_the_real_call_and_its_sources():
 
 
 async def test_a_denial_is_a_refusal():
-    result = await jl.start(email_agent, policy=POLICY, approver=jl.approvals.always(jl.deny("not today", by="bob")),
-                            journal=jl.journal.memory())
+    result = await jl.start(
+        email_agent,
+        policy=POLICY,
+        approver=jl.approvals.always(jl.deny("not today", by="bob")),
+        journal=jl.journal.memory(),
+    )
     assert isinstance(result.error, jl.ApprovalDenied)
     assert "bob" in str(result.error) and BANK.payments == {}
 
@@ -229,7 +233,9 @@ async def test_an_approval_never_carries_over_to_a_changed_call(tmp_path):
             return run.reveal(await run.call(pay, invoice=2, amount=4500.0))  # not what the human saw
         return {}
 
-    again = await jl.resume(changed, "r", journal=db, approvals={req.id: jl.approve(by="alice")}, allow_code_change=True)
+    again = await jl.resume(
+        changed, "r", journal=db, approvals={req.id: jl.approve(by="alice")}, allow_code_change=True
+    )
     assert again.status == "paused" and BANK.payments == {}
     assert again.pending[0].args["amount"] == 4500.0
 
@@ -258,8 +264,9 @@ async def test_approvals_are_limited():
             await run.call(cap, invoice=2, amount=1.0)
         return "ok"
 
-    result = await jl.start(agent, approver=jl.approvals.always(jl.approve()), budget=jl.Budget(approvals=1),
-                            journal=jl.journal.memory())
+    result = await jl.start(
+        agent, approver=jl.approvals.always(jl.approve()), budget=jl.Budget(approvals=1), journal=jl.journal.memory()
+    )
     assert result.value == "ok", result.error
 
 

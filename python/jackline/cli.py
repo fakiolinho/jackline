@@ -88,7 +88,9 @@ def cmd_runs(args: argparse.Namespace) -> int:
             return
         print(f"{'RUN':<28} {'STATUS':<20} {'CALLS':>5} {'REFUSED':>7} {'SPENT':>10}")
         for r in rows:
-            print(f"{r['run_id']:<28} {r['status']:<20} {r['effects']:>5} {r['refusals']:>7} {_usd(r['spent_usd_micros']):>10}")
+            print(
+                f"{r['run_id']:<28} {r['status']:<20} {r['effects']:>5} {r['refusals']:>7} {_usd(r['spent_usd_micros']):>10}"
+            )
 
     _emit(rows, args.json, render)
     return 0
@@ -104,7 +106,11 @@ def _describe(e: dict[str, Any]) -> str:
         return f"{_identity(e):<12} {e['effect_kind']:<5} {e['target']}({_short(e['args'], 50)})  reserved {_usd(e['cost_bound']['usd_micros'])}"
     if k == "result":
         out = e["outcome"]
-        what = _short(out.get("value"), 50) if out["status"] == "ok" else f"error {out.get('error_type')}: {_short(out.get('message'), 40)}"
+        what = (
+            _short(out.get("value"), 50)
+            if out["status"] == "ok"
+            else f"error {out.get('error_type')}: {_short(out.get('message'), 40)}"
+        )
         flag = "  ⚠ overshoot" if e.get("overshoot") else ""
         return f"effect {e['effect_id']:<5} → {what}  cost {_usd(e['cost']['usd_micros'])}{flag}"
     if k == "refused":
@@ -120,7 +126,9 @@ def _describe(e: dict[str, Any]) -> str:
     if k == "relabel":
         return f"{e['action']}: {e.get('reason', '')}"
     if k == "grant_issued":
-        return f"capability {e['capability']} for {e['tool']}" + (f" (narrowed from {e['parent']})" if e.get("parent") is not None else "")
+        return f"capability {e['capability']} for {e['tool']}" + (
+            f" (narrowed from {e['parent']})" if e.get("parent") is not None else ""
+        )
     if k == "sub_run_started":
         return f"{_identity(e):<12} sub-run {e['account']} started"
     if k == "sub_run_ended":
@@ -128,7 +136,9 @@ def _describe(e: dict[str, Any]) -> str:
     if k == "resumed":
         return f"resumed (code {e.get('code_version') or '—'}{', CHANGED' if e.get('code_changed') else ''})"
     if k == "run_ended":
-        return f"ended: {e['status']}, spent {_usd((e.get('spent') or {}).get('usd_micros'))}" + (f" — {e['error']}" if e.get("error") else "")
+        return f"ended: {e['status']}, spent {_usd((e.get('spent') or {}).get('usd_micros'))}" + (
+            f" — {e['error']}" if e.get("error") else ""
+        )
     return k
 
 
@@ -150,7 +160,9 @@ def cmd_explain(args: argparse.Namespace) -> int:
     related += [e for e in entries if e["kind"] == "result" and e["effect_id"] in effect_ids]
     related.sort(key=lambda e: e["seq"])
     if not related:
-        print(f"No call {args.call} in run {args.run}. Calls look like root#3 or root/0/1#0; see `jackline show {args.run}`.")
+        print(
+            f"No call {args.call} in run {args.run}. Calls look like root#3 or root/0/1#0; see `jackline show {args.run}`."
+        )
         return 1
 
     def render(related):
@@ -161,8 +173,12 @@ def cmd_explain(args: argparse.Namespace) -> int:
                 print(f"  args: {_short(e['args'], 200)}")
                 if e.get("call_label"):
                     cl = e["call_label"]
-                    print(f"  decided in context: {cl['integrity']}, from {', '.join(cl.get('sources') or []) or 'the host'}")
-                print(f"  reserved: {_usd(e['cost_bound']['usd_micros'])}, {e['cost_bound']['input_tokens']} in / {e['cost_bound']['output_tokens']} out tokens")
+                    print(
+                        f"  decided in context: {cl['integrity']}, from {', '.join(cl.get('sources') or []) or 'the host'}"
+                    )
+                print(
+                    f"  reserved: {_usd(e['cost_bound']['usd_micros'])}, {e['cost_bound']['input_tokens']} in / {e['cost_bound']['output_tokens']} out tokens"
+                )
             elif e["kind"] == "result":
                 labels = e.get("labels") or {}
                 base = labels.get("base") or {}
@@ -194,7 +210,11 @@ def cmd_replay(args: argparse.Namespace) -> int:
     out = _replay_one(_load_agent(args.agent), args.run, args.journal)
 
     def render(o):
-        print(f"✅ {o['run_id']} replayed offline ({o['status']}), no model or tool calls" if o["ok"] else f"❌ {o['run_id']}: {o.get('divergence') or o.get('error')}")
+        print(
+            f"✅ {o['run_id']} replayed offline ({o['status']}), no model or tool calls"
+            if o["ok"]
+            else f"❌ {o['run_id']}: {o.get('divergence') or o.get('error')}"
+        )
 
     _emit(out, args.json, render)
     return 0 if out["ok"] else 1
@@ -210,7 +230,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     def render(results):
         for r in results:
-            print(("✅ " if r["ok"] else "❌ ") + r["run_id"] + ("" if r["ok"] else f": {r.get('divergence') or r.get('error')}"))
+            print(
+                ("✅ " if r["ok"] else "❌ ")
+                + r["run_id"]
+                + ("" if r["ok"] else f": {r.get('divergence') or r.get('error')}")
+            )
         print(f"\n{len(results) - len(bad)}/{len(results)} runs replay cleanly")
 
     _emit(results, args.json, render)
@@ -251,15 +275,34 @@ def _check_file(path: Path) -> list[dict[str, Any]]:
             name = ast.unparse(node.func)
             parts = name.split(".")
             if len(parts) >= 2 and (parts[-2], parts[-1]) in _NONDETERMINISTIC:
-                findings.append({"file": str(path), "line": node.lineno, "call": name, "advice": _NONDETERMINISTIC[(parts[-2], parts[-1])]})
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": node.lineno,
+                        "call": name,
+                        "advice": _NONDETERMINISTIC[(parts[-2], parts[-1])],
+                    }
+                )
             elif parts[0] == "random" and len(parts) == 2:
                 findings.append({"file": str(path), "line": node.lineno, "call": name, "advice": "use run.random()"})
             elif parts[0] in _UNMEDIATED_MODULES:
-                findings.append({"file": str(path), "line": node.lineno, "call": name,
-                                 "advice": "calls the outside world without Jackline (spec N1); wrap it in a @jl.tool"})
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": node.lineno,
+                        "call": name,
+                        "advice": "calls the outside world without Jackline (spec N1); wrap it in a @jl.tool",
+                    }
+                )
             elif name.endswith("messages.create"):
-                findings.append({"file": str(path), "line": node.lineno, "call": name,
-                                 "advice": "calls a model directly; use run.llm() so it is budgeted, labelled and recorded"})
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": node.lineno,
+                        "call": name,
+                        "advice": "calls a model directly; use run.llm() so it is budgeted, labelled and recorded",
+                    }
+                )
     return findings
 
 
@@ -272,7 +315,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     def render(findings):
         for f in findings:
             print(f"{f['file']}:{f['line']}: {f['call']} — {f['advice']}")
-        print(f"{len(findings)} finding{'s' if len(findings) != 1 else ''} in {len(files)} file{'s' if len(files) != 1 else ''} (best-effort: this can't see everything)")
+        print(
+            f"{len(findings)} finding{'s' if len(findings) != 1 else ''} in {len(files)} file{'s' if len(files) != 1 else ''} (best-effort: this can't see everything)"
+        )
 
     _emit(findings, args.json, render)
     return 1 if findings else 0

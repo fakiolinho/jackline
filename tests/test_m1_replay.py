@@ -10,7 +10,6 @@ import pytest
 
 import jackline as jl
 
-
 # ---------------------------------------------------------------- a small agent
 
 
@@ -46,7 +45,7 @@ def make_model():
 async def support_agent(run: jl.Run, question: str, model=None) -> dict:
     model = model or make_model()
     started = run.now()
-    a, b = await run.gather(
+    a, _b = await run.gather(
         run.call(search_docs, query=question),
         run.call(search_docs, query="security policy"),
     )
@@ -234,5 +233,7 @@ async def test_replaying_unknown_run(tmp_path):
 async def test_mocked_effects_are_journaled_as_mocked(tmp_path):
     db = tmp_path / "runs.db"
     await jl.start(support_agent, "q", run_id="r1", journal=db)
-    llm_intents = [e for e in jl.journal.entries("r1", journal=db) if e["kind"] == "intent" and e["effect_kind"] == "llm"]
+    llm_intents = [
+        e for e in jl.journal.entries("r1", journal=db) if e["kind"] == "intent" and e["effect_kind"] == "llm"
+    ]
     assert llm_intents and all(e["mocked"] for e in llm_intents)

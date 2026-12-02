@@ -4,7 +4,8 @@ real ones, marked as mocked (spec G7)."""
 from __future__ import annotations
 
 import json
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from ._run import Model
 
@@ -26,7 +27,9 @@ class MockModel(Model):
 
     mocked = True
 
-    def __init__(self, responses: Iterable[Any], name: str = "mock", price_as: str | None = None, max_tokens: int = 1024):
+    def __init__(
+        self, responses: Iterable[Any], name: str = "mock", price_as: str | None = None, max_tokens: int = 1024
+    ):
         self._responses = list(responses)
         self.target = f"mock:{name}"
         self.price_key = price_as
@@ -58,7 +61,9 @@ class MockModel(Model):
             prompt_bytes = len(json.dumps(request.get("messages", []), ensure_ascii=False).encode())
             response["usage"] = {
                 "input_tokens": prompt_bytes // 4 + 1,
-                "output_tokens": min(len(response.get("text", "")) // 4 + 1, int(request.get("max_tokens", self.default_max_tokens))),
+                "output_tokens": min(
+                    len(response.get("text", "")) // 4 + 1, int(request.get("max_tokens", self.default_max_tokens))
+                ),
             }
         return response
 
@@ -67,7 +72,9 @@ class MockModel(Model):
         return None if u is None else {**u, "served_model": self.price_key}
 
 
-def model(responses: Iterable[Any], name: str = "mock", price_as: str | None = None, max_tokens: int = 1024) -> MockModel:
+def model(
+    responses: Iterable[Any], name: str = "mock", price_as: str | None = None, max_tokens: int = 1024
+) -> MockModel:
     return MockModel(responses, name, price_as, max_tokens)
 
 

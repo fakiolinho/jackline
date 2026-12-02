@@ -52,14 +52,22 @@ const fn std_price(input: u64, output: u64, cache_read: Option<u64>) -> Price {
 pub fn builtin(model: &str) -> Option<Price> {
     Some(match model {
         "claude-fable-5-2" | "claude-mythos-5-2" => std_price(8 * M, 40 * M, Some(200_000)),
-        "claude-fable-5-1" | "claude-mythos-5-1" | "claude-fable-5" => std_price(10 * M, 50 * M, None),
+        "claude-fable-5-1" | "claude-mythos-5-1" | "claude-fable-5" => {
+            std_price(10 * M, 50 * M, None)
+        }
         "claude-opus-5-5" => std_price(4 * M, 20 * M, Some(200_000)),
-        "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" => std_price(5 * M, 25 * M, None),
+        "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" => {
+            std_price(5 * M, 25 * M, None)
+        }
         "claude-sonnet-5-5" => std_price(2 * M, 10 * M, Some(100_000)),
         "claude-sonnet-5" => std_price(2 * M, 10 * M, None),
         "claude-sonnet-4-6" => std_price(3 * M, 15 * M, None),
         "claude-haiku-5-5" => Price {
-            long_context: Some(LongContext { above_input_tokens: 100_000, input: 500_000, output: 2_500_000 }),
+            long_context: Some(LongContext {
+                above_input_tokens: 100_000,
+                input: 500_000,
+                output: 2_500_000,
+            }),
             ..std_price(100_000, 500_000, None)
         },
         "claude-haiku-4-5" => std_price(M, 5 * M, None),
@@ -88,7 +96,10 @@ fn max_price(a: Price, b: Price) -> Price {
 /// overflow. Rounding each part separately would let the sum of a split
 /// actual cost exceed an unsplit bound.
 fn cost(parts: &[(u64, u64)]) -> u64 {
-    let total: u128 = parts.iter().map(|&(tokens, rate)| tokens as u128 * rate as u128).sum();
+    let total: u128 = parts
+        .iter()
+        .map(|&(tokens, rate)| tokens as u128 * rate as u128)
+        .sum();
     total.div_ceil(M as u128).min(u64::MAX as u128) as u64
 }
 
@@ -100,23 +111,37 @@ pub struct PriceBook {
 
 impl PriceBook {
     pub fn price(&self, model: &str) -> Option<Price> {
-        self.overrides.get(model).copied().or_else(|| builtin(model))
+        self.overrides
+            .get(model)
+            .copied()
+            .or_else(|| builtin(model))
     }
 
     /// Worst-case cost in micro-dollars: every input token at the cache-write
     /// rate (the most expensive way input can be billed) and every output
     /// token at the output rate, at the long-context rate if it could apply,
     /// and at the fallback ceiling if fallbacks are on.
-    pub fn bound(&self, model: &str, input_tokens: u64, output_tokens: u64, fallback: bool) -> Option<u64> {
+    pub fn bound(
+        &self,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        fallback: bool,
+    ) -> Option<u64> {
         let mut p = self.price(model)?;
         if fallback {
             p = max_price(p, fallback_ceiling());
         }
         let (input_rate, output_rate) = match p.long_context {
-            Some(lc) if input_tokens > lc.above_input_tokens => (lc.input.max(p.cache_write), lc.output),
+            Some(lc) if input_tokens > lc.above_input_tokens => {
+                (lc.input.max(p.cache_write), lc.output)
+            }
             _ => (p.cache_write.max(p.input), p.output),
         };
-        Some(cost(&[(input_tokens, input_rate), (output_tokens, output_rate)]))
+        Some(cost(&[
+            (input_tokens, input_rate),
+            (output_tokens, output_rate),
+        ]))
     }
 
     /// Actual cost in micro-dollars from reported usage.
@@ -161,22 +186,42 @@ mod tests {
     fn opus_5_5_costs() {
         let book = PriceBook::default();
         // 1M input + 1M output at $4/$20 = $24.
-        let usage = Usage { input_tokens: M, output_tokens: M, ..Default::default() };
+        let usage = Usage {
+            input_tokens: M,
+            output_tokens: M,
+            ..Default::default()
+        };
         assert_eq!(book.actual("claude-opus-5-5", &usage), Some(24 * M));
         // Bound prices input at the cache-write rate ($5) = $25.
         assert_eq!(book.bound("claude-opus-5-5", M, M, false), Some(25 * M));
         // With fallbacks the ceiling is $5/$25 per MTok: input $6.25 (cache write), output $25.
-        assert_eq!(book.bound("claude-opus-5-5", M, M, true), Some(6_250_000 + 25 * M));
+        assert_eq!(
+            book.bound("claude-opus-5-5", M, M, true),
+            Some(6_250_000 + 25 * M)
+        );
     }
 
     #[test]
     fn bounds_are_never_below_actuals() {
         let book = PriceBook::default();
-        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"] {
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ] {
             for (i, o) in [(10, 10), (99_999, 500), (150_000, 4_000)] {
-                let usage = Usage { input_tokens: i / 2, cache_write_tokens: i / 4, cache_read_tokens: i / 4, output_tokens: o };
+                let usage = Usage {
+                    input_tokens: i / 2,
+                    cache_write_tokens: i / 4,
+                    cache_read_tokens: i / 4,
+                    output_tokens: o,
+                };
                 let bound = book.bound(model, i, o, false).unwrap();
-                assert!(book.actual(model, &usage).unwrap() <= bound, "{model} {i} {o}");
+                assert!(
+                    book.actual(model, &usage).unwrap() <= bound,
+                    "{model} {i} {o}"
+                );
             }
         }
     }
@@ -184,8 +229,16 @@ mod tests {
     #[test]
     fn haiku_long_context_rates_apply_above_100k() {
         let book = PriceBook::default();
-        let small = Usage { input_tokens: 100_000, output_tokens: 0, ..Default::default() };
-        let large = Usage { input_tokens: 100_001, output_tokens: 0, ..Default::default() };
+        let small = Usage {
+            input_tokens: 100_000,
+            output_tokens: 0,
+            ..Default::default()
+        };
+        let large = Usage {
+            input_tokens: 100_001,
+            output_tokens: 0,
+            ..Default::default()
+        };
         assert_eq!(book.actual("claude-haiku-5-5", &small), Some(10_000)); // $0.01
         assert_eq!(book.actual("claude-haiku-5-5", &large), Some(50_001)); // ~$0.05
     }
@@ -193,15 +246,29 @@ mod tests {
     #[test]
     fn small_amounts_round_up_to_a_micro_dollar() {
         let book = PriceBook::default();
-        let usage = Usage { input_tokens: 1, ..Default::default() };
+        let usage = Usage {
+            input_tokens: 1,
+            ..Default::default()
+        };
         assert_eq!(book.actual("claude-haiku-5-5", &usage), Some(1));
     }
 
     #[test]
     fn overrides_take_precedence() {
         let mut book = PriceBook::default();
-        book.overrides.insert("gpt-x".into(), std_price(M, 2 * M, None));
-        assert_eq!(book.actual("gpt-x", &Usage { input_tokens: M, output_tokens: M, ..Default::default() }), Some(3 * M));
+        book.overrides
+            .insert("gpt-x".into(), std_price(M, 2 * M, None));
+        assert_eq!(
+            book.actual(
+                "gpt-x",
+                &Usage {
+                    input_tokens: M,
+                    output_tokens: M,
+                    ..Default::default()
+                }
+            ),
+            Some(3 * M)
+        );
         assert_eq!(book.price("unknown-model"), None);
     }
 }
