@@ -16,6 +16,7 @@ Every LLM call, tool call, approval and sub-agent that goes through Kedge is:
 | Path | What it is |
 |---|---|
 | [`docs/spec/guarantees.md`](docs/spec/guarantees.md) | The guarantee specification: what Kedge promises, what it doesn't, and how each promise will be tested. |
+| [`docs/competitors.md`](docs/competitors.md) | Kedge against its closest competitors (Nudge, BAML, Chidori, ETAS, CaMeL), promise by promise, from reading their source code and papers. |
 | [`reports/Kedge language due diligence.md`](<reports/Kedge language due diligence.md>) | Due-diligence report: competitors, demand, feasibility, name check, adoption lessons and research papers. Explains why Kedge is a library first rather than a new language. |
 | [`research_notes/`](research_notes) | The underlying research notes, with sources. |
 

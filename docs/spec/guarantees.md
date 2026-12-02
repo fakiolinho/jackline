@@ -1,6 +1,6 @@
 # Kedge guarantee specification
 
-**Status:** Draft 0.1, for review
+**Status:** Draft 0.2, for review. 0.2 applies the findings of the competitor deep read (`docs/competitors.md`), mainly a stricter data-flow model in G4.
 **Date:** 2026-12-02
 **Name:** "Kedge" is a working name. The final name is still open (see the due-diligence report).
 **Source of evidence:** `reports/Kedge language due diligence.md` and `research_notes/Kedge language due diligence/`
@@ -15,7 +15,7 @@ Kedge is a library, used first from Python and later from TypeScript, with a Rus
 
 - **budgeted**: it cannot spend more than it was given;
 - **permission-checked**: it can only use tools it was granted, in the way it was granted;
-- **policy-checked on data flow**: untrusted or secret data cannot reach places the policy forbids;
+- **policy-checked on data flow**: untrusted or secret data cannot *explicitly* flow into tool arguments the policy forbids, and untrusted data cannot *cause* a consequential tool call the policy reserves for trusted context (G4 gives the exact property and its conditions);
 - **journaled**: recorded before and after it happens, so the run can be resumed, audited and replayed.
 
 This document says exactly what Kedge promises and, just as importantly, what it does not. It is the contract that the design, the tests and any customer-facing claims must follow. If a feature can't be traced back to a guarantee here, it isn't part of the first version.
@@ -45,7 +45,8 @@ Kedge is a library inside the host process, so the trust boundary has to be draw
 - the host program and its developer;
 - the policy and grants the developer writes;
 - the kernel itself and the machine it runs on;
-- the human approvers the developer designates.
+- the human approvers the developer designates;
+- **tool label declarations**: which fields of a tool's result are trusted, and who may read them. A wrong declaration voids G4 for that tool (N10). The end user's input is labelled by the host; it is trusted by default and MAY be declared untrusted.
 
 **Untrusted** (Kedge must stay safe no matter what these produce):
 
@@ -63,9 +64,9 @@ Kedge is a library inside the host process, so the trust boundary has to be draw
 - try to trick a human approver with a misleading description;
 - try to drain the budget (loops, huge tool outputs, retry storms).
 
-**Out of scope:** an attacker who controls the host code, the kernel binary or the machine; side channels such as timing; a compromised model provider; and effects the host makes without going through Kedge (see N1).
+**Out of scope:** an attacker who controls the host code, the kernel binary or the machine; side channels, including timing, and implicit flows such as which effects happen, how many, in what order, and whether they were refused or failed (N9); a compromised model provider; and effects the host makes without going through Kedge (N1).
 
-The design target is the strongest result in the research: **security must not depend on the model resisting injection.** Defenses that rely on the model or on detectors fail against adaptive attackers (12 defenses bypassed at over 90% success, arXiv 2510.09023; all 8 indirect-injection defenses broken at over 50%, arXiv 2503.00061). Kedge's guarantees hold even if the model does whatever the attacker wants.
+The design target is the strongest result in the research: **security must not depend on the model resisting injection.** Defenses that rely on the model or on detectors fail against adaptive attackers (12 defenses bypassed at over 90% success, arXiv 2510.09023; all 8 indirect-injection defenses broken at over 50%, arXiv 2503.00061). Kedge's guarantees hold even if the model does whatever the attacker wants, for the effects Kedge mediates and under the labelling conditions in G4. They do not make the model's text output trustworthy (N2, N3).
 
 ## 4. Guarantees
 
@@ -132,28 +133,58 @@ This is the defense against the confused-deputy attacks seen in real incidents: 
 
 **Promise.**
 
-- **Every value from an effect carries labels.** Tool results and retrieved content get the labels the policy assigns to that source, defaulting to `untrusted` integrity and the tool's declared confidentiality.
-- **LLM output inherits the labels of everything the model saw.** The labels of an LLM call's output combine the labels of all its inputs: the least trusted integrity and the most sensitive confidentiality. This is conservative but sound: if untrusted text was in the context, the output is treated as untrusted.
-- **Every tool argument is checked against the policy.** Before a tool runs, the kernel checks the labels of each argument against the policy for that tool and argument. Examples:
-  - "nothing labelled `secret:*` may flow into `send_email.to` or `http_post.url`";
+**Why Kedge needs handles.** Kedge is a library, so it can't see the branches and string operations in host Python. If `run.llm()` returned a plain string, two things would break:
+
+- **Labels would get lost.** Any slicing, formatting or parsing in host code would produce an unlabelled string.
+- **Host-issued calls would escape the check.** In `if "refund" in answer: run.tool("issue_refund", amount=100)`, the arguments are trusted constants, yet the attacker decided whether the call happens.
+
+CaMeL avoids this by running the agent's plan in its own interpreter, and FIDES by owning the agent loop. Kedge closes it with labelled handles and a run-level context label, as follows.
+
+**Promise.**
+
+- **Values are returned as labelled handles.** LLM results, tool results and parsed tool-call proposals come back to host code as opaque labelled handles, labelled per field for structured results. Host code reads their content only through an explicit, journaled `reveal()`. Tool results get the labels declared for that tool, defaulting to `untrusted` integrity and `private` confidentiality.
+- **Every run has a context label.** It starts at the label of the run's inputs and rises to include the label of every value revealed to host code. It never goes down. A sub-run starts no lower than the context label of the code that created it.
+- **LLM output inherits the labels of everything the model saw.** An LLM call's output label combines the labels of everything in its context: messages, revealed values, and any tool descriptions not pinned by a grant (G3). Pinned, granted tool descriptions count as trusted.
+- **Every tool call carries a call label.** It is the run's context label, or for a model-proposed call, that LLM's output label. This applies whether the host or the model issued the call. An argument keeps its own label only if it is an unmodified Kedge handle; **any other argument value gets the run's context label.**
+- **Policy checks the call label and each argument's label.** Examples:
+  - "consequential tools such as `issue_refund` and `delete_*` require a trusted call label";
   - "the `amount` of `issue_refund` must not come from untrusted data";
-  - "any call to `delete_*` influenced by untrusted data needs approval".
-- **A tool call the model proposes carries the model's labels.** If a call was proposed by an LLM whose context contained untrusted data, the call itself is labelled untrusted. Policy can then deny it, or require approval, for sensitive tools. This is how Kedge limits injected instructions from steering the agent, without depending on the model.
-- **Labels can only be removed explicitly.** Removing a label or lowering sensitivity ("declassify" or "endorse") requires either a host-code call that is recorded in the journal, or an approval. The model cannot remove labels.
+  - "nothing labelled `secret:*` may flow into `send_email.to` or `http_post.url`, unless the destination is among the value's permitted readers".
+- **Policies are pure.** A policy decision depends only on the tool, the arguments, their labels and the run state. Any outside fact a policy needs, such as a file's sharing list, is fetched as a mediated read-only effect and journaled. Policies are written in a declarative core that can be compared mechanically, so "this change widens a permission" (G3) is decidable. An opaque Python escape hatch exists, but any change to it counts as widening. (CaMeL's released policies contain an inverted check and a check on the wrong argument, which is evidence that hand-written policy code is error-prone.)
+- **Refusal messages are written by the kernel.** What the model is told about a refusal is generated by Kedge and never includes untrusted argument content.
+- **Labels can only be removed explicitly.** Removing a label or lowering sensitivity ("declassify" or "endorse") requires either a journaled host-code call or an approval. The model cannot remove labels. Host code that endorses is trusted; if it branches on attacker-influenced content first, the guarantee no longer holds for that value. **Approving a refused call (G5) is a one-time exception for that call only. It does not change the labels of any value.**
 - **Labels are journaled.** Labels are recorded with each value in the journal, so an audit can show why each decision was made.
 
-**Known cost.** Conservative propagation will refuse some legitimate calls. One evaluation saw strict grants deny 40 legitimate calls (arXiv 2606.29073). CaMeL keeps more of the agent's usefulness (77% of tasks solved securely versus 84% undefended, arXiv 2503.18813) by splitting the agent into a *planner* model that only sees trusted input and a *quarantined* model that reads untrusted input but cannot call tools. Kedge SHOULD offer this split as an optional pattern built on the same labels (see open decision D2).
+**What this guarantees.** If (a) host code learns untrusted or confidential content only through `reveal()`, (b) tool label declarations are correct (N10), and (c) every effect is mediated (N1), then:
 
-**Tested by.** AgentDojo (arXiv 2406.13352), measuring both attack success and how many tasks are still solved, against CaMeL's published numbers. Replays of the GitHub and Supabase incident patterns. Cross-tool chain cases modelled on SCAN-MCP (arXiv 2611.36552), where 31% of findings in a scan of 10,121 MCP servers were chains across tools.
+- **Integrity:** no tool call the policy reserves for a trusted context can be caused or parameterised by untrusted data. This is the "trusted action" property of FIDES (arXiv 2505.23643).
+- **Confidentiality:** no labelled value is *explicitly* copied into a tool argument whose policy forbids it. This is explicit secrecy, not full non-interference: information can still leak through which calls happen, their order or number, refusals, errors and timing (N9).
+
+These guarantees do not depend on the model's behaviour. They stop injected instructions from *causing* consequential calls, whoever issues them. They do not stop an injection from choosing among calls the policy allows (N3).
+
+**Known cost.** Conservative propagation refuses many legitimate calls. FIDES measured almost exactly this design on AgentDojo: it solved 41–45% of tasks against 79–83% undefended across five models, with Slack and Banking hit hardest (arXiv 2505.23643). Designs that keep untrusted data out of the deciding model's context do better:
+
+| Design | AgentDojo tasks solved |
+|---|---|
+| Undefended | 79–83% (84.5% in CaMeL's setup) |
+| Conservative labels, i.e. G4 as written (FIDES basic planner) | 41–45% |
+| FIDES hide-and-quarantine planner | 50–61% |
+| CaMeL with o3 | 77% |
+
+CaMeL's 77% was measured with its policies switched off and checked afterwards; they fired on 27–53% of solved tasks, so in practice those tasks would each need a human approval. Kedge SHOULD offer the hide-and-quarantine pattern as an add-on on the same labels (D2).
+
+**Tested by.** AgentDojo (arXiv 2406.13352), reporting utility without attack, utility under attack, attack success *and approvals per solved task*, in both deny and approve modes. The like-for-like baseline for this design is FIDES's basic taint-tracking planner; FIDES's quarantine planner and CaMeL are the baselines for the add-on. Also: replays of the GitHub and Supabase incident patterns; the host-branch scenario above; and cross-tool chains modelled on SCAN-MCP (arXiv 2611.36552), where 31% of findings in a scan of 10,121 MCP servers were chains across tools.
 
 ### G5. Approvals bound to the exact action
 
 **Promise.**
 
-- **An approval covers one exact effect.** An approval is tied to the digest of a specific effect: the tool, the canonical arguments, the capability and the run. It is valid only for that effect. Changing any argument makes it invalid.
-- **The approver sees the kernel's description, not the model's.** The description shown to the human is generated by the kernel from the actual tool and arguments, including any labels that triggered the approval. The model's own explanation MAY be shown, but MUST be marked as untrusted model text. This addresses the attack where the model's narration misleads the approver; runtime-rendered, effect-bound approvals cut that attack from 0.54 to 0.03 (arXiv 2610.21063).
+- **An approval covers one exact effect.** An approval is tied to the digest of a specific effect: the tool, the canonical arguments, their labels, the capability and the run. It is valid only for that effect. Changing any argument, or the provenance of any argument, makes it invalid.
+- **The approver sees the kernel's description, not the model's.** The description shown to the human is generated by the kernel from the actual tool and arguments, including the labels that triggered the approval and where each came from (for example, "this address came from an email sent by an outside sender"). The model's own explanation MAY be shown, but MUST be marked as untrusted model text. This addresses the attack where the model's narration misleads the approver; runtime-rendered, effect-bound approvals cut that attack from 0.54 to 0.03 (arXiv 2610.21063).
 - **Approvals are single-use and expire.** Each approval is consumed by one execution and lapses after a set time.
-- **Approvals are rate-limited.** A run has an approval budget, so an agent can't wear the human down with repeated requests.
+- **"Approve all similar calls" is a permission change.** Caching an approval for the rest of a run, or approving a pattern of future calls, widens a permission. It goes through the G3 widening rules and is journaled as such, rather than being treated as an ordinary approval.
+- **Approving doesn't endorse.** Approving an effect does not change the labels of its inputs or outputs (G4).
+- **Approvals are rate-limited.** A run has an approval budget, which bounds how many requests a human sees. This limits approval fatigue but doesn't remove it: label-based policies are expected to send a large share of legitimate tasks to approval (CaMeL's fired on 27–53% of solved tasks), so the approval rate is reported as a first-class metric.
 - **Approvals are journaled.** The journal records who approved what, when, and what they were shown.
 
 **Tested by.** Tests that changing any field of an approved effect causes a refusal. Replays of the forged-narration and approval-to-abuse attack traces from the cited papers.
@@ -175,7 +206,8 @@ This is the defense against the confused-deputy attacks seen in real incidents: 
 
 - **Replay makes no real calls.** In replay mode, the kernel returns recorded results for every effect and executes none. No LLM request, tool call or approval prompt leaves the process.
 - **Replay never silently re-asks the model.** "Deterministic replay" means replaying recorded results. It never means calling the model again and hoping for the same answer, because even at temperature 0, models give different answers across GPU setups (up to 9% accuracy variation, arXiv 2506.09501; over 90% of forks diverged under FP8 serving, arXiv 2608.08239).
-- **Divergence fails loudly.** If, during replay, the host requests an effect whose call identity or payload digest doesn't match the journal, replay stops with a divergence error naming the first mismatched effect. It MUST NOT quietly continue with live calls.
+- **Divergence fails loudly.** If, during replay, the host requests an effect whose call identity or payload digest doesn't match the journal, or that is missing from the journal, replay stops with a divergence error naming the first mismatched effect. It MUST NOT quietly continue with live calls. (Chidori runs missing calls live unless a strict flag is set; Kedge has no such fallback.)
+- **Mocked effects go through the same checks.** In tests, an effect answered by a mock or fake provider still passes every check in G1 and is journaled, marked as mocked. A test therefore exercises the same budgets, capabilities and policies as production.
 - **Cut-point replay turns incidents into tests.** Replay MAY run from the journal up to a chosen point and then switch to live (or mocked) effects. This makes a recorded production failure into a regression test, at about 23 µs of recording overhead per effect (Chronicle, arXiv 2609.20625).
 - **Parallel order doesn't matter.** Call identities come from the task structure, not from completion order, so parallel effects replay correctly even if they finished in a different order.
 
@@ -196,7 +228,7 @@ This is the defense against the confused-deputy attacks seen in real incidents: 
   Tools default to `irreversible` until declared otherwise, because that is the safe choice.
 - **Completed effects are never repeated.** On resume, every effect with a recorded result returns that result without running again.
 - **Idempotency keys come from call identity.** Each idempotent or irreversible tool receives a key derived from its call identity, so the same logical call always gets the same key, even after a crash.
-- **In-doubt effects need resolution.** An irreversible effect with an intent entry but no result is *in doubt*: it may or may not have happened. The kernel MUST NOT re-run it automatically. Resolution comes either from a reconciliation function the tool provides ("did this payment go through?") or from a human decision. Either is journaled.
+- **In-doubt effects need resolution.** An irreversible effect with an intent entry but no result is *in doubt*: it may or may not have happened. The kernel MUST NOT re-run it automatically. Resolution comes either from a reconciliation function the tool provides, which answers `committed`, `not_committed` or `unknown` for the stored request fingerprint ("did this payment go through?"), or from a human decision. Either is journaled. Only `not_committed` allows a retry.
 - **The model is never re-asked after its decision has acted.** If an LLM call's output led to an irreversible effect that is recorded as committed, a resume MUST replay that LLM call's recorded output and MUST NOT call the model again. This prevents the ACRFence attack (arXiv 2603.20625): after a restore, the model writes a slightly different request, the idempotency key no longer matches, and the payment happens twice.
 
 **Tested by.** A published end-to-end demo: crash mid-run, resume, and hit a budget stop, with zero duplicated payments. Crash injection at every point around irreversible effects.
@@ -215,14 +247,16 @@ This is the defense against the confused-deputy attacks seen in real incidents: 
 
 These are stated plainly so nobody, including us, overclaims.
 
-- **N1. Effects that bypass Kedge.** As a library inside the host process, Kedge cannot stop host code from calling an API, opening a socket or writing a file directly. Guarantees cover mediated effects only. Kedge SHOULD provide tooling that flags unmediated calls (a linter, and a strict mode that patches common HTTP and LLM client libraries to warn or refuse), but this is best-effort, not a guarantee. True isolation requires a sandboxed process or a later language front end.
+- **N1. Effects that bypass Kedge.** As a library inside the host process, Kedge cannot stop host code from calling an API, opening a socket or writing a file directly. Guarantees cover mediated effects only. Kedge SHOULD provide tooling that flags unmediated calls (a linter, and a strict mode that patches common HTTP and LLM client libraries to warn or refuse), but this is best-effort, not a guarantee. True isolation requires a sandboxed process or a later language front end. Labels survive host code only as Kedge handles: content the host obtains outside Kedge, or copies out of a handle without `reveal()` (for example through introspection), is outside G4.
 - **N2. The model's correctness.** Kedge does not make answers correct or tasks succeed. It bounds what a wrong or manipulated model can *do*, not what it *says*.
-- **N3. Immunity of the model to injection.** The model can still be manipulated. The promise is only that the manipulation can't get past the capability, policy, approval and budget checks.
+- **N3. Immunity of the model to injection.** The model can still be manipulated. The promise is only that the manipulation can't get past the capability, policy, approval and budget checks. In particular, Kedge does not stop an injection from choosing among actions the policy allows (for example preferring one permitted hotel over another), from shaping text shown to the user (phishing, false summaries), or from chaining individually allowed calls into a harmful sequence the policy didn't anticipate. Every published design, CaMeL, FIDES and Progent alike, leaves these open.
 - **N4. Undoing external effects.** An email sent or a payment made stays done. Kedge prevents duplicates and records what happened; it does not roll back the world.
 - **N5. Costs Kedge can't see.** Budgets are only as accurate as the price table and tools' declared costs. Kedge does not meter costs outside the effects it mediates.
-- **N6. Usefulness under strict policy.** Strict labels and grants will refuse some legitimate actions. Kedge reports every refusal with its reason, but it can't promise that a strict policy still lets every task succeed.
+- **N6. Usefulness under strict policy.** Strict labels and grants will refuse legitimate actions. Kedge reports every refusal with its reason, but it can't promise that a strict policy still lets every task succeed. Expect conservative labels alone to solve roughly half the tasks an undefended agent solves (FIDES: 41–45% against 79–83%). The planner/quarantine add-on narrows the gap but doesn't close it. Tasks whose instructions live inside untrusted data ("do what this email says") can't be completed without approval under any of these designs.
 - **N7. Consistent behaviour across runs.** Two live runs of the same agent may behave differently. Only replay is deterministic.
 - **N8. Speed.** Kedge adds a small overhead to each effect. It promises low memory and fast startup, not faster agents. It may later enable speed-ups (parallel calls, prompt caching), but those are not guarantees.
+- **N9. Implicit flows and side channels.** Kedge's confidentiality guarantee is explicit secrecy. Whether an effect happens, how many times, in what order, whether it was refused or failed, and how long it took can all depend on confidential data and be observed by an attacker. CaMeL demonstrates concrete one-bit leaks of this kind (arXiv 2503.18813). An optional plan interpreter MAY track control-flow dependencies more precisely in a later version.
+- **N10. Label correctness.** G4 is only as good as the tool label declarations and the host's trusted-source configuration. Kedge defaults undeclared tool output to untrusted and private, but it can't detect a declaration that is too permissive.
 
 ## 6. What the first version does not cover
 
@@ -243,7 +277,7 @@ These are useful, but deferred so the guarantees above get built properly first:
 | G1 mediation | Property tests over every API path |
 | G2 budgets | Budget-invariant fuzzing; denial-of-wallet traces (arXiv 2609.28585) |
 | G3 capabilities | Attenuation property tests; MCP Security Bench (arXiv 2510.15994) |
-| G4 data flow | AgentDojo utility and attack success vs CaMeL (arXiv 2503.18813); GitHub/Supabase incident replays; cross-tool chains (arXiv 2611.36552) |
+| G4 data flow | AgentDojo utility, attack success and approvals per solved task, against FIDES (arXiv 2505.23643) and CaMeL (arXiv 2503.18813); GitHub/Supabase incident replays; host-branch scenario; cross-tool chains (arXiv 2611.36552) |
 | G5 approvals | Argument-mutation tests; forged-narration and approval-abuse traces (arXiv 2610.21063, 2610.22987) |
 | G6 journal | Crash injection at every step; tamper detection |
 | G7 replay | Offline replay with network blocked; divergence mutation tests |
@@ -251,7 +285,7 @@ These are useful, but deferred so the guarantees above get built properly first:
 | G9 versioning | Version-skew resume tests |
 | Overall reliability | pass^k on tau-bench tasks (arXiv 2406.12045), with and without Kedge |
 
-**Release bar for the first alpha:** G1–G3 and G6–G8 fully tested; G4 and G5 working with published AgentDojo numbers; G9 strict mode only.
+**Release bar for the first alpha:** G1–G3 and G6–G8 fully tested; G4 and G5 working with published AgentDojo numbers, compared like-for-like with FIDES's taint-tracking baseline; G9 strict mode only.
 
 ## 8. Open decisions
 
@@ -260,7 +294,7 @@ These are useful, but deferred so the guarantees above get built properly first:
 
 ### Decided (2026-12-02)
 
-- **D2. Depth of data-flow control:** start with conservative labels (G4 as written). Design the label system so the CaMeL planner/quarantine pattern can be added later as an option, without changing existing policies.
+- **D2. Depth of data-flow control:** start with conservative labels, opaque handles and the run context label (G4 as written). Add hide-and-quarantine next (FIDES-style hidden variables plus a quarantined LLM with no tool capabilities), then optionally CaMeL-style code plans with control-dependency tracking. Each step may only change how labels are computed, never how policies read them.
 - **D3. Durable backends:** local SQLite journal first, then Temporal, which has by far the largest user base. Restate and DBOS later.
 - **D4. Where policy is written:** in Python first, in a form that can be exported to a separate, reviewable policy file later for security teams.
 - **D5. Default strictness:** strict by default. Tools are `irreversible` until declared otherwise, and untrusted data is blocked from sensitive tools. Every refusal comes with a clear explanation of which rule fired and how to change it.
@@ -270,7 +304,7 @@ These are useful, but deferred so the guarantees above get built properly first:
 All papers were checked on arXiv during the due diligence. Venues are noted where peer-reviewed; the rest are preprints.
 
 - CaMeL, Defeating Prompt Injections by Design: [arXiv 2503.18813](https://arxiv.org/abs/2503.18813)
-- Progent, Programmable Privilege Control for LLM Agents: [arXiv 2504.11703](https://arxiv.org/abs/2504.11703)
+- Progent: Securing AI Agents with Privilege Control (v3; v1 was titled "Programmable Privilege Control for LLM Agents"): [arXiv 2504.11703](https://arxiv.org/abs/2504.11703)
 - FIDES, information-flow control for agents: [arXiv 2505.23643](https://arxiv.org/abs/2505.23643)
 - The Attacker Moves Second (adaptive attacks): [arXiv 2510.09023](https://arxiv.org/abs/2510.09023)
 - Adaptive attacks on indirect prompt-injection defenses: [arXiv 2503.00061](https://arxiv.org/abs/2503.00061) (NAACL 2025 Findings)
