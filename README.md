@@ -26,9 +26,14 @@ Every LLM call, tool call, approval and sub-agent that goes through Kedge is:
 - **Local SQLite journal first, then Temporal** as the first durable backend.
 - **Policy written in Python first,** exportable to a reviewable policy file later.
 - **Strict by default,** with a clear explanation for every refusal.
+- **MIT licence.**
 
 ## Open questions
 
 - The final name. "Kedge" clashes with other AI agent projects.
-- Licence, target customers and business model.
+- Target customers and business model.
 - How Kedge relates to BAML and Nudge.
+
+## Licence
+
+[MIT](LICENSE)
