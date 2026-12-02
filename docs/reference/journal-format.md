@@ -1,0 +1,318 @@
+# Journal format reference
+
+How a Jackline journal is stored: the SQLite schema, every entry kind, the canonical encoding, the BLAKE3 hash chain, and what verification does and doesn't catch.
+
+This describes journal format version `1`, as written by Jackline `0.1.0-dev`. The source of truth is `crates/jackline-core/src/entry.rs` (entries and the chain), `crates/jackline-core/src/canonical.rs` (encoding) and `crates/jackline-journal/src/lib.rs` (SQLite). For how the journal is used, see [concepts/journal-and-replay.md](../concepts/journal-and-replay.md).
+
+## Overview
+
+- A journal is one SQLite file holding any number of runs. `jl.journal.memory()` uses an in-memory SQLite database with the same layout.
+- Each run is an append-only sequence of **entries**, numbered from `0`.
+- Each entry's hash covers the previous entry's hash and the entry's canonical encoding, so the entries of a run form a **hash chain**.
+- An `intent` entry is written and committed durably **before** the effect runs; its `result` entry is written after.
+- Entries are only ever appended. Replay never writes; resume appends to the same run.
+
+## SQLite schema
+
+```sql
+CREATE TABLE entries (
+    run_id    TEXT    NOT NULL,
+    seq       INTEGER NOT NULL,
+    kind      TEXT    NOT NULL,
+    prev_hash BLOB    NOT NULL,
+    hash      BLOB    NOT NULL,
+    body      TEXT    NOT NULL,
+    PRIMARY KEY (run_id, seq)
+);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- meta holds one row: ('format_version', '1')
+```
+
+| Column | Meaning |
+|---|---|
+| `run_id` | The run's ID. |
+| `seq` | Position in the run, from 0, with no gaps. |
+| `kind` | The entry kind (a copy of `body.kind`, for querying). |
+| `prev_hash` | The previous entry's `hash` (32 bytes); 32 zero bytes for `seq = 0`. |
+| `hash` | This entry's BLAKE3 hash (32 bytes). |
+| `body` | The entry as JSON, with a `kind` field. Human-readable. |
+
+The database is opened with `journal_mode=WAL` and `synchronous=FULL`. Each append is one SQLite transaction, and the call returns only after it is committed, so an intent survives a crash before the effect is allowed to run.
+
+You can read a journal with any SQLite client:
+
+```text
+$ sqlite3 runs.db "select seq, kind, hex(hash) from entries where run_id='demo-1' and seq < 3"
+0|run_started|9A5E7B7691DEEC75C2408B6ADC27499F1F82106CF552CFDCA7B204FAF7C7F0A2
+1|grant_issued|FEA30E4A6E8881A555D6C2D51F552EF2263E96D362D9B9DE8D60EC23CA37E3F2
+2|intent|3D9C87674CF4E27156785C88DC2EED4A7DD8D82FC63DC51BE2B9A522CC188B7A
+```
+
+From Python, `jl.journal.entries(run_id, journal=...)` returns each body as a dict plus `seq` and `hash` (lowercase hex), after verifying the chain.
+
+## Shared types
+
+### Call identity
+
+`{"task_path": "root", "seq": 3}`, written `root#3`. `task_path` is `root`, `root/<n>/<i>` for the `i`th branch of the `n`th `run.gather` call, and `root/s<n>` for the `n`th sub-run; they nest. `seq` counts effects within that task path. Identities don't depend on timing, so parallel branches replay correctly in any order.
+
+### Cost vector
+
+`{"usd_micros": int, "input_tokens": int, "output_tokens": int, "steps": int}`. Money is in micro-dollars (millionths of a dollar). Budget limits use the same keys, with `null` meaning unlimited.
+
+### Label
+
+`{"integrity": "trusted" | "untrusted", "readers": {"kind": "public"} | {"kind": "only", "principals": [..]}, "tags": [..], "sources": [..]}`. Value labels are `{"base": <label>, "fields": {<top-level field>: <label>}}`.
+
+### Refusal
+
+`{"code", "message", "dimension", "needed", "available", "findings"}`, as described in the [errors reference](errors.md#refused). The `model_message` seen in Python is not stored; it is derived from `code`.
+
+## Entry kinds
+
+Every body has `kind` plus the fields below. Every field is always written (absent values as `null`).
+
+### `run_started`
+
+Always entry 0.
+
+| Field | Meaning |
+|---|---|
+| `input` | `{"args": [...]}`: the agent's arguments. |
+| `code_version` | Host-provided code version, or `null`. |
+| `jackline_version` | The kernel version that recorded the run. |
+| `started_at_ms` | Unix time in milliseconds. |
+| `budget` | `{"limits": <cost limits>, "deadline_ms", "max_call_input_tokens", "max_tool_result_tokens", "max_approvals", "approval_ttl_ms"}`. `deadline_ms` is absolute. |
+| `price_table` | Built-in price table version, e.g. `anthropic-2026-11-03`. |
+| `prices` | `{"overrides": {...}}`: prices passed with `prices=`, in micro-dollars per million tokens. |
+| `policy` | `{"rules": [...]}`. |
+| `allowed_tools` | Grant patterns from `jl.start(grants=...)`, or `null` (any tool). |
+| `approvals_enabled` | Whether an approver was configured. |
+
+### `intent`
+
+Written durably before an effect runs.
+
+| Field | Meaning |
+|---|---|
+| `effect_id` | Links the `result` to this intent. Numbering restarts at 0 on every resume, so the same `effect_id` can appear more than once in a run; a `result` belongs to the most recent `intent` with its `effect_id`. |
+| `identity` | Call identity. |
+| `effect_kind` | `llm`, `tool` or `host` (`now`, `random`, `uuid`). |
+| `target` | Model target (`anthropic:claude-opus-5-5`, `mock:mock`), tool name, or host function. |
+| `args` | The request: for LLM calls the full request data, for tools the arguments. |
+| `digest` | Hex BLAKE3 of the canonical `{"kind": effect_kind, "target": target, "args": args}`. Used to match calls in replay. |
+| `effect_class` | `read_only`, `idempotent` or `irreversible`. LLM and host effects are `read_only`. |
+| `idempotency_key` | The first 32 hex characters of BLAKE3(`run_id` + `"\0"` + identity as text). |
+| `mocked` | `true` for mock models. |
+| `account` | Budget account: `0` is the run, `1`, `2`, ... are sub-runs. |
+| `cost_bound` | The worst-case cost reserved. |
+| `call_label` | The context label the call was decided in. |
+| `capability` | Capability number used, for tool calls. |
+
+### `result`
+
+| Field | Meaning |
+|---|---|
+| `effect_id` | The `intent` this completes. |
+| `outcome` | `{"status": "ok", "value": ...}` or `{"status": "error", "error_type": "...", "message": "..."}`. |
+| `cost` | The actual cost charged. |
+| `overshoot` | `true` if the actual cost exceeded the reservation (should never happen; reported if it does). |
+| `oversized` | `true` if a tool result was larger than `max_tool_result_tokens`. |
+| `labels` | The value's labels. |
+
+### `refused`
+
+An effect refused before it ran. Written instead of an `intent`.
+
+| Field | Meaning |
+|---|---|
+| `identity`, `effect_kind`, `target`, `args`, `digest` | As in `intent`. A refused sub-run has `effect_kind: "spawn"`, `target: "sub-run"`. |
+| `refusal` | The refusal. |
+
+### `grant_issued`
+
+A capability was granted or narrowed.
+
+| Field | Meaning |
+|---|---|
+| `capability` | The new capability's number. |
+| `tool` | Tool name. |
+| `account` | Holder account. |
+| `parent` | For a narrowing, the capability it narrows; `null` for a grant. |
+| `max_calls`, `expires_ms` | Limits, or `null`. `expires_ms` is absolute. |
+| `constraints` | `{arg: [{"op": "at_most", "value": 200.0}, ...]}`. |
+| `manifest_digest` | For MCP tools on grant: the pinned manifest's hex digest. |
+
+### `reveal`
+
+Host code read a value and the account's context label rose. Written only when the label actually changed.
+
+| Field | Meaning |
+|---|---|
+| `account` | Run or sub-run account. |
+| `label` | The label of the value revealed. |
+
+### `relabel`
+
+An explicit `run.endorse` or `run.declassify`.
+
+| Field | Meaning |
+|---|---|
+| `account` | Account. |
+| `action` | `endorse` or `declassify`. |
+| `reason` | The reason given. |
+| `evidence` | For a checked endorsement, the source of the check's result (e.g. `order_belongs_to@root#4`). |
+| `before`, `after` | The label before and after. |
+
+### `approval_requested`
+
+| Field | Meaning |
+|---|---|
+| `identity`, `account`, `target` | The call. |
+| `digest` | Hex BLAKE3 of the canonical `{"effect": <intent digest>, "args": {name: <label>}, "call": <call label>}`. A decision applies only to a call with the same digest. |
+| `summary` | The text shown to the human, written by the kernel. |
+| `findings` | Why a human is asked. |
+| `requested_at_ms`, `expires_ms` | Unix milliseconds. |
+
+### `approval_decided`
+
+| Field | Meaning |
+|---|---|
+| `identity` | The call. |
+| `approved` | `true` or `false`. A late approval is recorded as `false` with reason `the approval request expired`. |
+| `by`, `reason` | From the decision. |
+| `decided_at_ms` | Unix milliseconds. |
+
+If approved, an `intent` for the call follows; otherwise a `refused` entry.
+
+### `in_doubt_resolved`
+
+An irreversible call cut off by a crash was settled, by `reconcile` during a resume or by `jl.resolve`.
+
+| Field | Meaning |
+|---|---|
+| `identity`, `effect_id` | The call, and the effect ID of its original intent. |
+| `committed` | `true`: it happened (a `result` entry with the supplied value follows). `false`: it didn't, and may run again. |
+| `by` | `reconcile`, or the `by` passed to `jl.resolve`. |
+
+### `resumed`
+
+Written at the start of each `jl.resume`.
+
+| Field | Meaning |
+|---|---|
+| `code_version` | The version passed to `resume`. |
+| `code_changed` | `true` if it differs from the recorded one (only possible with `allow_code_change=True`). |
+| `jackline_version` | Kernel version doing the resume. |
+| `resumed_at_ms` | Unix milliseconds. |
+
+### `sub_run_started`, `sub_run_ended`
+
+| Kind | Fields |
+|---|---|
+| `sub_run_started` | `identity` (position in the parent), `parent_account`, `account`, `budget` (as in `run_started`), `digest` (of the sub-run's limits). |
+| `sub_run_ended` | `account`, `spent`. Written by `end()`, or automatically when the run ends. |
+
+### `run_ended`
+
+| Field | Meaning |
+|---|---|
+| `status` | `completed`, `failed`, `paused` or `in_doubt`. |
+| `output` | The agent's return value (for `completed`), else `null`. |
+| `output_digest` | Hex BLAKE3 of the canonical output. Replay compares it. |
+| `error` | For `failed` and `in_doubt`: a one-line description. |
+| `spent` | Total cost of the run. |
+
+A resumed run has more than one `run_ended`; the last one is current. A run with no `run_ended`, or whose last entry is `resumed`, crashed or is still running.
+
+## Canonical encoding
+
+Every value Jackline hashes is first encoded as **deterministic CBOR** (RFC 8949, section 4.2.1), so the same data gives the same bytes in any language:
+
+| Value | Encoding |
+|---|---|
+| `null`, `false`, `true` | `0xf6`, `0xf4`, `0xf5` |
+| Non-negative integer | Major type 0, shortest head |
+| Negative integer *n* | Major type 1 with argument `-1 - n`, shortest head |
+| Any non-integer number | `0xfb` + 8-byte big-endian IEEE 754 double (never shortened) |
+| String | Major type 3, UTF-8 bytes |
+| Array | Major type 4, definite length |
+| Object | Major type 5, definite length; entries sorted by the bytewise order of their **encoded** keys |
+
+Differences from RFC 8949's "preferred serialization": floats are always 64-bit, never shortened to 16 or 32 bits. No tags, byte strings or indefinite lengths are used.
+
+Consequences:
+
+- Key order in the source data doesn't matter. Because keys are compared as encoded bytes, a shorter key sorts first: `"b"` (`61 62`) comes before `"aa"` (`62 61 61`).
+- `1` and `1.0` are different values and hash differently.
+- Integers must fit in 64 bits; NaN and infinity can't be recorded.
+
+Examples (from the kernel's tests):
+
+| Value | Canonical CBOR (hex) |
+|---|---|
+| `0` | `00` |
+| `24` | `1818` |
+| `1000` | `1903e8` |
+| `-1000` | `3903e7` |
+| `1.5` | `fb3ff8000000000000` |
+| `{"b": [2, 3], "a": 1}` | `a26161016162820203` |
+| `{"aa": 1, "b": 2}` | `a261620262616101` |
+
+Python values become this data model before encoding: `dict` (string keys only), `list` and `tuple` become maps and arrays; pydantic models and dataclasses are converted to dicts by the Python layer; anything else is rejected with `TypeError`.
+
+## Hash chain
+
+The hash of entry *n* of a run is:
+
+```text
+hash[n] = BLAKE3( hash[n-1] || CBOR({"run_id": run_id, "seq": n, "entry": entry}) )
+hash[-1] = 32 zero bytes
+```
+
+- `||` is concatenation of the raw 32-byte previous hash and the canonical CBOR bytes.
+- `entry` is the entry as the JSON object stored in `body` (with its `kind` field).
+- BLAKE3 is unkeyed, with the default 32-byte output.
+
+Other digests use the same encoding:
+
+| Digest | Input |
+|---|---|
+| Effect `digest` | `{"kind", "target", "args"}` |
+| Approval `digest` | `{"effect", "args" (labels), "call" (label)}` |
+| `output_digest` | the agent's output |
+| `manifest_digest` | the MCP manifest `{"name", "description", "input_schema"}` |
+| Sub-run `digest` | the effect digest of kind `spawn`, target `sub-run`, args = the sub-run's limits |
+
+## Verification
+
+A run's entries are verified when they are read: by `jl.replay`, `jl.resume`, `jl.resolve`, `jl.journal.entries` and every CLI command that reads a run. Verification walks the run from entry 0 and fails at the first entry where:
+
+1. `seq` isn't the next number (an entry was removed or reordered), or
+2. `prev_hash` isn't the previous entry's `hash`, or
+3. recomputing the hash from the stored body doesn't give `hash` (the entry was edited).
+
+Failure raises `JournalTampered` naming that entry:
+
+```text
+$ sqlite3 runs.db "UPDATE entries SET body=replace(body,'42.0','4200.0') WHERE run_id='demo-1' AND seq=3"
+$ jackline --journal runs.db show demo-1
+error: the journal for run `demo-1` is damaged or was edited, starting at entry 3
+```
+
+### What the chain does not detect
+
+The chain is tamper-*evident* against accidental damage and naive edits. It is not a signature. It does not detect:
+
+- **Truncation.** Deleting the last entries of a run leaves a valid, shorter chain. The run then looks crashed (`jackline runs` shows `crashed or running`).
+- **A rewritten chain.** BLAKE3 is unkeyed, so anyone who can write the file can recompute every hash after an edit.
+- **A deleted run.** Removing all of a run's rows removes it without trace.
+- **Fields the kernel doesn't know.** The hash is recomputed from the body *as parsed*, so an extra JSON key added to a body, or a changed `kind` column, is ignored rather than detected.
+
+To detect truncation and rewriting, copy each run's last hash (`jl.journal.entries(run_id)[-1]["hash"]`) to storage the agent's host can't write, such as an audit log or a signed record, and compare later. Encrypting or signing journals is not built in.
+
+## Compatibility
+
+- Fields added in later milestones have defaults, so older journals still load: an M1 `result` entry with only `effect_id` and `outcome` reads with `overshoot: false` and no labels.
+- The `meta.format_version` row is written but not yet checked on open.
+- Entries are matched in replay by call identity and effect digest, not by `effect_id`, which is not unique across resumes.

@@ -1,0 +1,133 @@
+site_name: Jackline
+site_description: "A safety line for AI agents: hard budgets, permissions, data-flow policy, approvals and a replayable journal."
+site_url: https://fakiolinho.github.io/jackline/
+repo_url: https://github.com/fakiolinho/jackline
+repo_name: fakiolinho/jackline
+edit_uri: edit/main/docs/
+copyright: MIT licensed. Copyright &copy; 2026 Marios Fakiolas.
+
+theme:
+  name: material
+  icon:
+    logo: material/anchor
+    repo: fontawesome/brands/github
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - navigation.instant
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+    - content.action.edit
+    - toc.follow
+
+plugins:
+  - search
+
+validation:
+  omitted_files: info
+  absolute_links: info
+  unrecognized_links: warn
+  anchors: warn
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/fakiolinho/jackline
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - Installation: getting-started/installation.md
+      - Quickstart: getting-started/quickstart.md
+      - Tutorial: getting-started/tutorial.md
+  - Concepts:
+      - How Jackline works: concepts/overview.md
+      - Journal and replay: concepts/journal-and-replay.md
+      - Budgets: concepts/budgets.md
+      - Labels and policy: concepts/labels-and-policy.md
+      - Capabilities: concepts/capabilities.md
+      - Approvals: concepts/approvals.md
+      - Resume: concepts/resume.md
+  - Guides:
+      - Anthropic models: guides/anthropic.md
+      - Agent loops: guides/agent-loops.md
+      - MCP tools: guides/mcp.md
+      - Sub-agents: guides/sub-agents.md
+      - Policy recipes: guides/policy-recipes.md
+      - Testing with replay: guides/testing-with-replay.md
+      - Crash recovery and pausing: guides/crash-recovery.md
+      - Jackline in CI: guides/ci.md
+      - Coding agents: guides/coding-agents.md
+  - Reference:
+      - Python API: reference/python-api.md
+      - CLI: reference/cli.md
+      - Policy rules: reference/policy-rules.md
+      - Errors: reference/errors.md
+      - Journal format: reference/journal-format.md
+      - Glossary: glossary.md
+  - Security:
+      - Security model: security-model.md
+      - Benchmarks: benchmarks.md
+      - Specification: spec/guarantees.md
+  - Design:
+      - Python API design: spec/python-api.md
+      - Kernel architecture: spec/kernel-architecture.md
+      - Competitors: competitors.md
+      - AgentDojo plan: benchmarks/agentdojo-plan.md
+  - Help:
+      - FAQ: faq.md
+      - Troubleshooting: troubleshooting.md
+      - Contributing: https://github.com/fakiolinho/jackline/blob/main/CONTRIBUTING.md
+      - Changelog: https://github.com/fakiolinho/jackline/blob/main/CHANGELOG.md
+      - Releases: https://github.com/fakiolinho/jackline/releases
+
+exclude_docs: |
+  requirements.txt

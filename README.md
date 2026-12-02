@@ -1,5 +1,9 @@
 # Jackline
 
+[![Main](https://github.com/fakiolinho/jackline/actions/workflows/main.yml/badge.svg)](https://github.com/fakiolinho/jackline/actions/workflows/main.yml)
+[![Docs](https://img.shields.io/badge/docs-fakiolinho.github.io%2Fjackline-blue)](https://fakiolinho.github.io/jackline/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 A safety line for AI agents. A jackline is the line along a ship's deck that crew clip into, so they can move anywhere without going overboard. Jackline does the same for agents: an embeddable Rust kernel, used from Python first and TypeScript later, that sits between an agent and the outside world.
 
 Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
@@ -9,7 +13,17 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 - **policy-checked on data flow:** untrusted or secret data can't reach the tools the policy forbids;
 - **journaled:** recorded before and after it runs, so runs can be resumed safely, audited and replayed as tests.
 
-> **Status: early prototype, milestone M5 (alpha) in progress.** Recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI work. First benchmark numbers are in, with scripted models: [on AgentDojo](benchmarks/agentdojo/README.md), a fully hijacked model executed 0 of 935 attacks, and a perfect model completed 40.2% of legitimate tasks (the known cost of strict labels). Still missing: runs with real models (they cost money), a test against a real model API, and a PyPI release. Not for production use.
+> **Status: early prototype, milestone M5 (alpha) in progress.** Recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI work. On [AgentDojo](benchmarks/agentdojo/README.md), a fully hijacked scripted model got none of 935 action-based attacks through. With Claude Haiku 5.5, strict labels completed 35% of legitimate tasks against 90% undefended, which is the known cost of strict labels. Not for production use.
+
+**Documentation: https://fakiolinho.github.io/jackline/**: [quickstart](https://fakiolinho.github.io/jackline/getting-started/quickstart/), [concepts](https://fakiolinho.github.io/jackline/concepts/overview/), [guides](https://fakiolinho.github.io/jackline/guides/anthropic/), [API reference](https://fakiolinho.github.io/jackline/reference/python-api/) and the [security model](https://fakiolinho.github.io/jackline/security-model/).
+
+## Install
+
+```bash
+pip install jackline --index-url https://fakiolinho.github.io/jackline/simple/
+```
+
+Releases are published on [GitHub Releases](https://github.com/fakiolinho/jackline/releases), with a pip index on GitHub Pages and a CLI container at `ghcr.io/fakiolinho/jackline`. Until the first version is tagged, [install from source](https://fakiolinho.github.io/jackline/getting-started/installation/#from-source).
 
 ## What works today
 
@@ -25,16 +39,19 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 ```python
 import jackline as jl
 
+
 @jl.tool(effect="read_only")
 async def lookup_order(order_id: str) -> dict: ...
+
 
 async def agent(run: jl.Run, order_id: str):
     order = await run.call(lookup_order, order_id=order_id)
     reply = await run.llm(model, [jl.user(order)])
     return run.reveal(reply.text)
 
+
 result = await jl.start(agent, "1042", run_id="t-77", journal="runs.db")
-again  = await jl.replay(agent, "t-77", journal="runs.db")   # no network, same result
+again = await jl.replay(agent, "t-77", journal="runs.db")  # no network, same result
 ```
 
 ### Hard budgets (M2)
@@ -49,7 +66,7 @@ again  = await jl.replay(agent, "t-77", journal="runs.db")   # no network, same 
 
 ```python
 result = await jl.start(agent, budget=jl.Budget(usd=2.00, minutes=5, steps=50))
-result.spent   # {"usd": 1.90, "input_tokens": 25200, "output_tokens": 84000, "steps": 27}
+result.spent  # {"usd": 1.90, "input_tokens": 25200, "output_tokens": 84000, "steps": 27}
 ```
 
 ### Capabilities and data-flow policy (M3)
@@ -132,6 +149,10 @@ uv venv --python 3.12 && uv pip install maturin pytest pytest-asyncio pydantic a
 
 - Target customers and business model.
 - How Jackline relates to BAML and Nudge.
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md). Report security problems privately, as described in [SECURITY.md](SECURITY.md). Releases follow [RELEASING.md](RELEASING.md), and changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Licence
 

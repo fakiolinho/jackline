@@ -1,0 +1,3 @@
+# Tools to build the documentation site (docs/, mkdocs.yml).
+mkdocs==1.6.1
+mkdocs-material==9.7.7

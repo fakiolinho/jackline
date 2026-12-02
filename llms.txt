@@ -122,7 +122,7 @@ jl.journal.entries("run-id", journal="runs.db")
 
 ## CLI
 
-`jackline runs`, `jackline show RUN`, `jackline explain RUN root#3`, `jackline replay module:agent RUN`, `jackline verify module:agent` (CI), `jackline check PATH`. All take `--journal` and `--json`.
+`jackline runs`, `jackline show RUN`, `jackline explain RUN root#3`, `jackline replay module:agent RUN`, `jackline verify module:agent` (CI), `jackline check PATH`. All take `--journal PATH` and `--json`, placed before the command: `jackline --journal runs.db show RUN`.
 
 ## Docs
 

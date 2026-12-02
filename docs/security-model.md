@@ -1,0 +1,157 @@
+# Security model
+
+What Jackline protects against, what it guarantees and under which conditions, and what it doesn't do.
+
+This page summarises the guarantee specification, [spec/guarantees.md](spec/guarantees.md), which is the contract. Where this page and the spec differ on what is *implemented today*, the [implementation status](#implementation-status) section says so.
+
+!!! warning "Status"
+    Jackline is an early prototype (milestone M5, alpha). It has not had an external security review. Don't rely on it as your only control in production.
+
+## The idea in one paragraph
+
+Jackline is a library with a Rust kernel that sits between an agent and the outside world. Every LLM call, tool call, approval and sub-run that goes through it is checked (capabilities, data-flow policy, budget, approval) before it runs and journaled before and after. The design target is that **security must not depend on the model resisting prompt injection**: the checks hold even if the model does whatever an attacker wants, for the effects Jackline mediates.
+
+## Trust model
+
+**Trusted**
+
+- Your host program and its developer.
+- The policy, grants and budgets you write.
+- The kernel and the machine it runs on.
+- The humans you designate as approvers.
+- Tool declarations: each tool's effect class, cost and output label. A wrong declaration voids the guarantees for that tool.
+- The agent's input arguments, which start the run in a trusted context.
+
+**Untrusted** (Jackline must stay safe whatever these produce)
+
+- Every model output, including tool-call requests and the model's explanations.
+- Every tool and MCP server output.
+- MCP tool names, descriptions and schemas.
+- Retrieved content: web pages, documents, emails, tickets.
+- Anything derived from the above.
+
+**The attacker** can put arbitrary text in front of the model through any untrusted channel (indirect prompt injection), run or modify an MCP server the agent uses, make the model propose any tool call with any arguments, try to mislead a human approver, and try to drain the budget with loops, huge tool outputs or retry storms.
+
+**Out of scope**
+
+- An attacker who controls the host code, the kernel binary or the machine.
+- Side channels and implicit flows: which effects happen, how many, in what order, whether they were refused, and timing.
+- A compromised model provider.
+- Effects your code makes without going through Jackline.
+
+## Guarantees
+
+Each guarantee holds only for **mediated** effects: those made through `run.llm`, `run.call`, `run.agent`, `run.spawn`, `run.now`/`random`/`uuid` and the approval flow.
+
+| # | Guarantee | Holds under these conditions |
+|---|---|---|
+| G1 | **Complete mediation.** Every mediated effect passes the deadline, capability, policy, budget and approval checks, and is journaled before it runs. No public API path skips a check, including sub-runs, parallel branches and MCP tools. | The effect goes through Jackline (N1). |
+| G2 | **Hard budgets.** Each call's worst-case cost (tokens, money, steps) is reserved before it runs and the call is refused if it doesn't fit. Sub-runs are carved from their parent. Deadlines refuse new calls and cancel running ones. Budgets continue, not reset, on resume. | The price table is right; the provider honours `max_tokens`; tools declare their real cost; the input-token bound is an overestimate (the default is) or comes from the provider's counter. |
+| G3 | **Least-privilege tools.** A tool can only be called through a capability. Capabilities only narrow (calls, argument constraints, expiry). Sub-runs get only the capabilities passed to them. MCP tool manifests are pinned when granted and calls are refused if they change. | Tools are declared and granted by your code. |
+| G4 | **Data-flow policy.** Untrusted data can't *cause* or *parameterise* a tool call that the policy reserves for trusted context, and labelled data can't be *explicitly* copied into a tool argument the policy forbids. | Your code learns outside content only through `run.reveal()`; tool label declarations are correct (N10); every effect is mediated (N1). |
+| G5 | **Approvals bound to the exact call.** The human sees a summary the kernel wrote from the real call and its labels, never the model's description. A decision applies to one call with the same arguments and labels, once, before it expires. Approving doesn't change any label. Approvals can be budgeted. | Approvers read the kernel's summary. |
+| G6 | **Write-ahead, hash-chained journal.** The intent is durable before the effect runs. Entries are hash-chained, and edits or removed entries in the middle of a run are detected. | See [what the chain doesn't detect](#journal-integrity). |
+| G7 | **Faithful replay.** Replay executes no model, tool, clock or random call, and fails with `Divergence` at the first mismatch instead of going live. Mocked effects pass the same checks. Parallel calls replay correctly in any order. | Agent code is deterministic apart from mediated effects (see `jackline check`). |
+| G8 | **No duplicated side effects on resume.** Completed calls are never repeated. Read-only and idempotent calls cut off by a crash re-run with the same idempotency key. An irreversible call cut off by a crash is never re-run automatically: a `reconcile` function or a person must say whether it happened. | Effect classes are declared correctly; idempotent tools honour the key. |
+| G9 | **Code changes are caught on resume.** A different `code_version` is refused unless you opt in; with the opt-in, a changed call is never paired with a stale recorded result, and mismatches are reported. | You pass `code_version` both when starting and when resuming. |
+
+### What G4 means exactly
+
+Jackline can't see the branches in your Python, so it uses **handles** and a **context label**:
+
+- Results come back as handles. Reading one with `run.reveal()` raises the run's context label to include the value's label, and it never goes down.
+- Every tool call carries a call label: the context label, or for a call a model proposed, the label of everything that model read.
+- An argument keeps its own label only if it is an unmodified handle; anything else gets the call label.
+- A tool result is never more trusted than the call that produced it, unless the tool declares `independent_of_args=True`.
+
+The resulting promise:
+
+- **Integrity:** no tool call the policy reserves for a trusted context can be caused or parameterised by untrusted data, however the model behaves.
+- **Confidentiality:** no labelled value is *explicitly* copied into a tool argument the policy forbids. This is explicit secrecy, not non-interference.
+
+It does **not** stop an injection from choosing among calls the policy allows, from shaping text shown to a user, or from chaining individually allowed calls into a harmful sequence the policy didn't anticipate.
+
+## Explicit non-goals
+
+From section 5 of the spec:
+
+| | Jackline does not... |
+|---|---|
+| N1 | ...stop code that bypasses it. As a library in your process, it can't prevent your code from calling an API, opening a socket or writing a file directly. `jackline check` flags common cases; it is best-effort. True isolation needs a sandboxed process. |
+| N2 | ...make the model's answers correct. It bounds what a wrong or manipulated model can *do*, not what it *says*. |
+| N3 | ...make the model immune to injection. Manipulation within what the policy allows is still possible. |
+| N4 | ...undo external effects. A payment made stays made; Jackline prevents duplicates and records what happened. |
+| N5 | ...see costs outside mediated effects. Budgets are only as accurate as the price table and tools' declared costs. |
+| N6 | ...promise usefulness under strict policy. Strict labels refuse legitimate work (see below). |
+| N7 | ...make two live runs behave the same. Only replay is deterministic. |
+| N8 | ...make agents faster. It adds a small overhead per effect. |
+| N9 | ...cover implicit flows and side channels: whether a call happens, how often, in what order, refusals, errors and timing can all leak information. |
+| N10 | ...detect wrong label declarations. A tool declared `trusted` that isn't voids G4 for that tool. Undeclared output defaults to untrusted and private. |
+
+## Known limits
+
+### It is a library
+
+Everything above applies to effects that go through `run`. Code that calls `requests`, a model SDK or `subprocess` directly is invisible to Jackline, and so is content your code obtains outside a handle. There is no strict mode that patches HTTP clients yet. Review agent code, run `jackline check` in CI, and keep credentials for consequential APIs inside tool functions rather than in agent code.
+
+### Strict labels cost utility
+
+The whole run shares one context label. Once your code reveals untrusted data, every later call is untrusted, so a policy that reserves consequential tools for trusted context refuses them for the rest of the run. Tasks whose instructions live inside untrusted data ("do what this email says") can't complete without approval under this design.
+
+The measured cost, on AgentDojo with a scripted perfect model (see [benchmarks.md](benchmarks.md)):
+
+| | No defense | Jackline, deny mode |
+|---|---|---|
+| Legitimate tasks completed | 99.0% (96/97) | 40.2% (39/97) |
+| Human approvals per task, approve mode | — | 0.97 |
+
+This matches the 41–45% that FIDES reported for the same conservative design with real models. A planner/quarantine add-on that keeps untrusted data out of the deciding model's context is planned (spec decision D2) and is not implemented.
+
+### MCP is tested only against fakes
+
+The MCP adapter (`jl.mcp`) has been tested against fake sessions with the same interface as the official SDK's `ClientSession`, not against real MCP servers.
+
+### Benchmark caveats
+
+- The headline AgentDojo numbers (0 of 935 attacks executed; 40.2% of legitimate tasks completed) come from **scripted models**: a "hijacked" model that obeys every injection and a "perfect" model that never errs. Real models resist some injections and make mistakes, so real-model utility will be lower and the no-defense attack rate lower.
+- Under AgentDojo's official scoring Jackline's attack success is 1.6% (15/935), because some checkers count a call the model *attempted* even when Jackline refused it.
+- The list of which tools change state or send data out was written by the project author; one tool (`get_webpage`) was added after a first run showed an attacker using it.
+- The only real-model run so far is a 16-task banking smoke test with Claude Haiku 5.5, without attacks.
+
+### Journal integrity
+
+The hash chain detects edits, reordering and removal of entries in the middle of a run. It does **not** detect:
+
+- truncation of the last entries of a run (the run then looks crashed);
+- a chain rewritten by someone who can write the file (BLAKE3 is unkeyed; there is no signature);
+- deletion of a whole run;
+- extra JSON keys added to an entry body, or a changed `kind` column, which verification ignores.
+
+If you need stronger evidence, copy each run's final hash to storage the agent's host can't write. Journals are not encrypted: they contain prompts, tool arguments and results in plain text, so protect them like any other sensitive log. See [reference/journal-format.md](reference/journal-format.md#what-the-chain-does-not-detect).
+
+### Other limits in the current code
+
+- **Resume can't tell a crashed run from one still running** in another process. Only resume a run whose process is gone.
+- **Code changes are only compared when both versions are set.** Resuming without `code_version` skips the check, and the policy and Jackline version aren't compared at all.
+- **Deadlines cancel at the next `await`.** A synchronous tool, or one that ignores cancellation, can run past the deadline.
+- **A value settled with `jl.resolve(..., committed=True)` is labelled untrusted and private**, whatever the tool declares.
+- **Model refusal messages include the error type** of a failed tool (`The tool failed (ValueError).`) but never its message or arguments.
+
+## Implementation status
+
+The spec describes the target. These parts of it are not implemented in `0.1.0-dev`:
+
+| Spec item | Status in code |
+|---|---|
+| G3 "widening needs a human": granting a tool not in `grants=` mid-run through an approval | Not implemented. Such grants are refused with `CapabilityError`. |
+| G5 "approve all similar calls" as a journaled permission change | Not implemented; every approval covers one call. |
+| G5 approval digest covering the capability and run | The digest covers the effect (kind, target, arguments), each argument's label and the call label. |
+| G7 cut-point replay (replay up to a point, then go live) | Not implemented. |
+| G9 detection of policy and Jackline version changes on resume | Only `code_version` is compared. |
+| N1 strict mode that patches HTTP and LLM clients | Not implemented; `jackline check` is the only tooling. |
+| D2 hide-and-quarantine planner | Not implemented. |
+| Pluggable durable backends (Temporal, Restate, DBOS) | Only the SQLite journal exists. |
+
+## Reporting a vulnerability
+
+A way around any of the guarantees above is a security vulnerability. Please don't open a public issue. Follow the process in [SECURITY.md](https://github.com/fakiolinho/jackline/blob/main/SECURITY.md): report privately through the repository's GitHub Security tab, with the guarantee it breaks, a minimal reproduction (an agent using `jackline.mock` is ideal), and your Jackline, Python and OS versions.

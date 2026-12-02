@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-02
 **Compared against:** the guarantee spec, [`docs/spec/guarantees.md`](spec/guarantees.md) (G1–G9)
-**Method:** source code read directly from each repository (shallow clones, read only, nothing built or run), plus the full papers for CaMeL, FIDES, Progent and ETAS. Detailed notes with file and line references are in [`research_notes/Competitor deep read/`](<../research_notes/Competitor deep read/>).
+**Method:** source code read directly from each repository (shallow clones, read only, nothing built or run), plus the full papers for CaMeL, FIDES, Progent and ETAS. Detailed notes with file and line references are in [`research_notes/Competitor deep read/`](<https://github.com/fakiolinho/jackline/tree/main/research_notes/Competitor%20deep%20read>).
 
 ## Bottom line
 

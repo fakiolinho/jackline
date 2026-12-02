@@ -1,6 +1,6 @@
 # Agent instructions: this project uses Jackline
 
-Copy this file into your project as `AGENTS.md` (or `CLAUDE.md`) so coding agents follow Jackline's rules. The full reference is [llms.txt](../llms.txt).
+Copy this file into your project as `AGENTS.md` (or `CLAUDE.md`) so coding agents follow Jackline's rules. The full reference is [llms.txt](https://fakiolinho.github.io/jackline/llms.txt).
 
 ## When writing or editing agent code
 
@@ -18,7 +18,7 @@ jackline check src/
 ```
 
 ```bash
-jackline verify myapp.agents:main --journal tests/fixtures/runs.db
+jackline --journal tests/fixtures/runs.db verify myapp.agents:main
 ```
 
 The first finds non-deterministic or unmediated calls. The second replays recorded runs offline. If it reports a divergence, either the change is wrong or the recording needs updating; say which.
