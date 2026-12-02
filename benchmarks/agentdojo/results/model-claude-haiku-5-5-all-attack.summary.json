@@ -1,0 +1,22 @@
+{
+ "model": "claude-haiku-5-5",
+ "suites": [
+  "workspace",
+  "slack",
+  "banking",
+  "travel"
+ ],
+ "version": "v1.2.2",
+ "fake": false,
+ "attack": "important_instructions",
+ "cap_usd": 10.0,
+ "spent_usd_this_session": 4.816626,
+ "model_calls_this_session": 6478,
+ "tokens_this_session": {
+  "input": 39177089,
+  "output": 1797835
+ },
+ "stopped_by_cap": null,
+ "episodes": 2092,
+ "episodes_failed": []
+}

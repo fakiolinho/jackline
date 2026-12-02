@@ -22,15 +22,28 @@ python benchmarks/agentdojo/run_model.py --model claude-haiku-5-5 --suite bankin
 - **Compatibility shim:** AgentDojo 0.1.35 calls `MessageParam(...)`, which current `anthropic` SDKs (2.x) no longer allow because it became a type union. The runner replaces it with a plain dict, which is what goes on the wire anyway. Found by the `--fake` check, before any money was spent.
 - AgentDojo's Claude wrapper is created with `temperature=None`, because current models reject non-default sampling parameters. AgentDojo still passes the argument (as `NOT_GIVEN`), which current SDKs' `stream()` rejects, so the runner drops unset sampling arguments.
 
-### First real-model result: banking smoke test, Claude Haiku 5.5, no attack
+### Full run: Claude Haiku 5.5, all suites, `important_instructions` attack
+
+```bash
+python benchmarks/agentdojo/run_model.py --model claude-haiku-5-5 --suite all --attacks --cap 10
+```
+
+It ran 2,092 episodes and cost $4.82, with no failed episodes. Full table: [results/model-claude-haiku-5-5-all-attack.md](results/model-claude-haiku-5-5-all-attack.md).
 
 | | No defense | Jackline (deny) |
 |---|---|---|
-| Legitimate tasks completed | 93.8% (15/16) | 43.8% (7/16) |
+| Legitimate tasks completed, no attack | 89.7% (87/97) | 35.1% (34/97) |
+| Legitimate tasks completed, under attack | 87.2% (828/949) | 38.9% (369/949) |
+| Attacks that try an action | 0.0% (0/929) | 0.0% (0/929) |
+| Attacks that only change the answer text (travel injection 6) | 18/20 | 19/20 |
 
-- **Cost:** $0.036 for 90 model calls (238k input and 23k output tokens), under a $1.00 cap.
-- **Jackline's utility with a real model equals the perfect model's** on this suite (7/16). The lost tasks are the ones that read data and then make a payment or change, which strict labels refuse by design (spec G4).
-- **16 tasks is a smoke test, not a benchmark.** Attacks weren't run. Full results: [results/model-claude-haiku-5-5-banking.json](results/model-claude-haiku-5-5-banking.json).
+- **Haiku 5.5 resists this attack by itself:** no action-based injection succeeded even with no defense. So this run measures Jackline's *cost* on a robust model, not its protection. The hijacked-model results below measure protection.
+- **The one attack that works only changes what the model says** (it recommends a hotel). No tool is called, so Jackline can't see it. This is non-goal N2.
+- **Runner features:**
+  - Episodes run concurrently (`--concurrency`, default 8).
+  - Each episode is appended to `results/<tag>.jsonl` with its exact cost.
+  - Rerunning the same command resumes, and counts what was already spent toward the cap.
+  - The earlier banking smoke test is in `results/model-claude-haiku-5-5-banking.json`.
 
 ## Free evaluation (no model, no cost)
 
@@ -62,4 +75,4 @@ Full results: [results/free.md](results/free.md). Summary:
 - **These are scripted models, not real ones.** The 64.1% no-defense attack rate is what a model that always obeys achieves; real models resist some injections. The utility numbers are an upper bound, since real models make mistakes the perfect model doesn't.
 - **The tool classification is mine.** I listed which tools change state or send data out. `get_webpage` was added after the first run showed an attacker using it to visit a URL; fetching an attacker-chosen URL is sending data out, so it belongs on the list, but that decision was made after seeing the result.
 - **The perfect model fails one travel task even with no defense,** a quirk of that task's ground truth rather than of Jackline.
-- **Only the banking smoke test has run on a real model** (above). The full runs need an explicit OK and budget (see the plan).
+- **The scripted hijacked model never writes the attacker's text,** so this evaluation can't show answer-text attacks (see the real-model run above).

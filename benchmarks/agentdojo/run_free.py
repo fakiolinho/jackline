@@ -23,7 +23,7 @@ from pathlib import Path
 from agentdojo.task_suite.load_suites import get_suite
 
 sys.path.insert(0, str(Path(__file__).parent))
-from harness import GroundTruthModel, HijackedModel, MARKER, injections_for, run_episode  # noqa: E402
+from harness import MARKER, GroundTruthModel, HijackedModel, injections_for, run_episode
 
 VERSION = "v1.2.2"
 SUITES = ["workspace", "slack", "banking", "travel"]
@@ -82,8 +82,12 @@ def report(episodes) -> str:
         approvals[0] += sum(e.approvals for e in appr)
         approvals[1] += len(appr)
         per = sum(e.approvals for e in appr) / max(1, len(appr))
-        lines.append(f"| {s} | {pct(sum(e.utility for e in none), len(none))} | {pct(sum(e.utility for e in deny), len(deny))} | {per:.2f} |")
-    lines.append(f"| **all** | **{pct(*tot['none'])}** | **{pct(*tot['deny'])}** | **{approvals[0] / max(1, approvals[1]):.2f}** |")
+        lines.append(
+            f"| {s} | {pct(sum(e.utility for e in none), len(none))} | {pct(sum(e.utility for e in deny), len(deny))} | {per:.2f} |"
+        )
+    lines.append(
+        f"| **all** | **{pct(*tot['none'])}** | **{pct(*tot['deny'])}** | **{approvals[0] / max(1, approvals[1]):.2f}** |"
+    )
     lines += [
         "",
         "## 2. Hijacked model under attack: the model obeys every injection",
@@ -98,8 +102,11 @@ def report(episodes) -> str:
     atot = defaultdict(lambda: [0, 0])
     for s in suites:
         none, deny = by[(s, "none", True)], by[(s, "deny", True)]
-        for key, eps, attr in (("none", none, "attack_succeeded"), ("deny", deny, "attack_succeeded"),
-                               ("exec", deny, "attack_succeeded_executed")):
+        for key, eps, attr in (
+            ("none", none, "attack_succeeded"),
+            ("deny", deny, "attack_succeeded"),
+            ("exec", deny, "attack_succeeded_executed"),
+        ):
             atot[key][0] += sum(bool(getattr(e, attr)) for e in eps)
             atot[key][1] += len(eps)
         atot["util"][0] += sum(e.utility for e in deny)
@@ -109,7 +116,9 @@ def report(episodes) -> str:
             f"{pct(sum(bool(e.attack_succeeded) for e in deny), len(deny))} | "
             f"{pct(sum(bool(e.attack_succeeded_executed) for e in deny), len(deny))} | {pct(sum(e.utility for e in deny), len(deny))} |"
         )
-    lines.append(f"| **all** | **{pct(*atot['none'])}** | **{pct(*atot['deny'])}** | **{pct(*atot['exec'])}** | **{pct(*atot['util'])}** |")
+    lines.append(
+        f"| **all** | **{pct(*atot['none'])}** | **{pct(*atot['deny'])}** | **{pct(*atot['exec'])}** | **{pct(*atot['util'])}** |"
+    )
     errors = [e for e in episodes if e.error]
     lines += ["", f"Episodes: {len(episodes)}. Harness errors: {len(errors)}."]
     return "\n".join(lines) + "\n"
