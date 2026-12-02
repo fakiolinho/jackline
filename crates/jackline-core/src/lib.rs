@@ -9,6 +9,7 @@
 pub mod canonical;
 pub mod entry;
 pub mod kernel;
+pub mod pricing;
 pub mod store;
 
 pub use entry::{CallIdentity, EffectClass, Entry, Outcome, StoredEntry};

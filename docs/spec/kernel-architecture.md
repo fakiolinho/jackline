@@ -182,6 +182,10 @@ struct Account { limit: CostVector, reserved: CostVector, spent: CostVector,
 - **Settlement on `complete`** replaces the reservation with the actual cost. If the actual cost is higher than the bound, for example because a provider ignored `max_tokens`, the overshoot is recorded as a `BudgetViolation` event and reported. That case shouldn't happen, and the journal makes it visible if it does.
 - **Wall-clock deadlines.** The kernel computes each effect's deadline from the run's deadline and returns it with `Allowed`. The Python layer enforces it with `asyncio.timeout` and reports `complete(cancelled)`. The kernel can't cancel host I/O itself; the design keeps that honest by journaling the actual overshoot.
 - **Oversized tool results.** On `complete`, a result larger than the run's `max_tool_result_tokens` is stored but marked oversized. Proposing an LLM call that would put it into the model's context is refused with an explanation, so the host can trim it first. This is the defense against outputs that inflate input costs (spec G2).
+- **How the worst case is computed (as built in M2):**
+  - *Input tokens:* by default a safe overestimate of one token per byte of the prompt's JSON, plus framing overhead. Real tokens are several bytes, so this over-reserves; the Anthropic adapter's `count_tokens=True` uses the provider's counting endpoint instead (with a 35% margin when fallbacks are on, since another model may tokenize differently). The bound is computed only in live runs, so replay never makes the extra request.
+  - *Money:* input priced at the cache-write rate (the most expensive way input can be billed), output at the output rate, long-context rates where they could apply. With server-side fallbacks on, rates are raised to at least a $5 / $25 per MTok ceiling, because the API chooses the fallback model.
+  - *Rounding:* costs are summed exactly and rounded up once, so a split actual cost can never exceed an unsplit bound. An early version rounded each part separately and the tests caught it.
 - **Time is journaled.** The current time is passed in with each call and recorded, so replays see the same clock.
 - **Invariant** checked by property tests after every operation: for every account, `spent + reserved ≤ limit`, and the sum of child limits ≤ the parent's limit.
 
@@ -314,7 +318,7 @@ Each milestone ends with something demonstrable.
 | Milestone | Scope | Done when |
 |---|---|---|
 | **M1. Journal and replay** ✅ | `jackline-core`, `jackline-journal`, identity, digests, SQLite store, `propose/complete`, Python `jl.start` with one model adapter | A recorded agent replays offline with zero calls; changing one call raises `Divergence`. **Done 2026-12-02** (`examples/m1_replay_demo.py`) |
-| **M2. Budgets** | `jackline-budget`, pricing, sub-runs, deadlines | Fuzzed ledger invariant holds; a runaway loop stops before its budget |
+| **M2. Budgets** ✅ | `jackline-budget`, pricing, sub-runs, deadlines | Fuzzed ledger invariant holds; a runaway loop stops before its budget. **Done 2026-12-02** (`examples/m2_budget_demo.py`) |
 | **M3. Capabilities and labels** | grants, `narrow`, MCP pinning, handles, `reveal`, context label, policy IR | The injected-refund example from the API doc is refused; AgentDojo runs end to end |
 | **M4. Approvals and resume** | approvals, pausing, effect classes, in-doubt handling, `reconcile`, code versions | Crash/resume/budget-stop demo with zero duplicate payments |
 | **M5. Alpha** | CLI, docs written for LLMs (`llms.txt`), AgentDojo numbers against FIDES, wheels for all platforms | The alpha release bar in the spec is met |

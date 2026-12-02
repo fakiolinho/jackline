@@ -33,12 +33,47 @@ class Anthropic(Model):
     fallback model inside the same call. Pass ``fallbacks=None`` to turn it off.
     """
 
-    def __init__(self, client: Any, model: str = "claude-opus-5-5", max_tokens: int = 16_000, fallbacks: Any = "default"):
+    def __init__(
+        self,
+        client: Any,
+        model: str = "claude-opus-5-5",
+        max_tokens: int = 16_000,
+        fallbacks: Any = "default",
+        count_tokens: bool = False,
+    ):
         self.client = client
         self.model = model
         self.max_tokens = max_tokens
         self.fallbacks = fallbacks if model in _FALLBACK_MODELS else None
+        self.count_tokens = count_tokens
         self.target = f"anthropic:{model}"
+        self.price_key = model
+
+    async def cost_request(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Worst-case cost. By default the input bound is a safe overestimate
+        (one token per byte). With ``count_tokens=True`` it uses the API's
+        token-counting endpoint instead: tighter, at the cost of an extra
+        request per call. With fallbacks on, the count gets a 35% margin,
+        since a fallback model may tokenize differently."""
+        bound = await super().cost_request(request)
+        if self.count_tokens:
+            params = {k: request[k] for k in ("model", "messages", "system") if k in request}
+            counted = (await self.client.messages.count_tokens(**params)).input_tokens
+            bound["input_tokens"] = int(counted * 1.35) + 1 if self.fallbacks is not None else counted
+        return bound
+
+    def usage(self, result: dict[str, Any]) -> dict[str, Any] | None:
+        u = result.get("usage") or {}
+        if not u:
+            return None
+        return {
+            "input_tokens": u.get("input_tokens") or 0,
+            "output_tokens": u.get("output_tokens") or 0,
+            "cache_write_tokens": u.get("cache_creation_input_tokens") or 0,
+            "cache_read_tokens": u.get("cache_read_input_tokens") or 0,
+            # A server-side fallback may have answered: price what actually ran.
+            "served_model": result.get("model"),
+        }
 
     def request(self, messages: list[dict[str, Any]], options: dict[str, Any]) -> dict[str, Any]:
         # Leading system messages become the top-level `system` parameter.

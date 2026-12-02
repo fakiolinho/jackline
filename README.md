@@ -9,9 +9,11 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 - **policy-checked on data flow:** untrusted or secret data can't reach the tools the policy forbids;
 - **journaled:** recorded before and after it runs, so runs can be resumed safely, audited and replayed as tests.
 
-> **Status: early prototype, milestone M1 of 5.** Recording and offline replay work. Budgets, permissions, data-flow labels and approvals are designed but not built yet. Not for production use.
+> **Status: early prototype, milestone M2 of 5.** Recording, offline replay and hard budgets work. Permissions, data-flow labels and approvals are designed but not built yet. Not for production use.
 
-## What works today (M1)
+## What works today
+
+### Recording and replay (M1)
 
 - **Every effect is journaled before it runs.** LLM calls, tool calls, clock reads and random numbers go through the Rust kernel. Each intent is written durably to a hash-chained SQLite journal before the call is allowed.
 - **Any recorded run replays offline** with zero model or tool calls, and returns the same result.
@@ -35,7 +37,22 @@ result = await jl.start(agent, "1042", run_id="t-77", journal="runs.db")
 again  = await jl.replay(agent, "t-77", journal="runs.db")   # no network, same result
 ```
 
-Run the full demo with `python examples/m1_replay_demo.py`.
+### Hard budgets (M2)
+
+- **A run can never overspend.** Before every LLM or tool call, the kernel reserves its worst-case cost: input tokens priced at the most expensive rate they could be billed, plus `max_tokens` of output. If that doesn't fit what's left, the call is refused before anything is sent.
+- **Several dimensions at once:** money, input tokens, output tokens, number of calls, and a wall-clock deadline that also cuts off calls still running.
+- **Sub-agents get a slice.** `run.spawn(jl.Budget(usd=0.25))` carves a budget out of the parent; the sub-agent can't exceed it, and whatever it doesn't use returns.
+- **Oversized tool results stay out of prompts,** and a per-call input limit stops runaway context growth.
+- **Money is computed in Rust** from a versioned price table of Claude models, with `prices=` for other models. Answers from a server-side fallback are priced at the model that actually answered.
+- **Refusals are journaled and replay identically,** and `run.remaining` shows the model what's left.
+- **The guarantee has conditions** (spec G2): the price table must be right, the provider must honour `max_tokens`, and tools must declare what they cost. If a provider ever bills more than the reservation, the overspend is charged, flagged in the journal and reported, never hidden.
+
+```python
+result = await jl.start(agent, budget=jl.Budget(usd=2.00, minutes=5, steps=50))
+result.spent   # {"usd": 1.90, "input_tokens": 25200, "output_tokens": 84000, "steps": 27}
+```
+
+Demos: `python examples/m1_replay_demo.py` and `python examples/m2_budget_demo.py` (no API key needed).
 
 ### Developing
 
@@ -51,7 +68,8 @@ uv venv --python 3.12 && uv pip install maturin pytest pytest-asyncio pydantic a
 
 | Path | Contents |
 |---|---|
-| `crates/jackline-core` | Canonical encoding, journal entries and hash chain, the run state machine |
+| `crates/jackline-core` | Canonical encoding, journal entries and hash chain, price table, the run state machine |
+| `crates/jackline-budget` | The budget ledger (property-tested) |
 | `crates/jackline-journal` | SQLite journal store |
 | `crates/jackline-py` | Python binding (PyO3) |
 | `python/jackline` | The Python package |

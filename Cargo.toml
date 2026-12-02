@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/jackline-core", "crates/jackline-journal", "crates/jackline-py"]
+members = ["crates/jackline-budget","crates/jackline-core", "crates/jackline-journal", "crates/jackline-py"]
 exclude = ["name-reservation"]
 
 [workspace.package]

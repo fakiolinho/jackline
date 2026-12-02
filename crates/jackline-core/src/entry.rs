@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::canonical::{self, Digest};
+use crate::pricing::PriceBook;
+pub use jackline_budget::{CostVector, Limits};
 
 /// Where an effect sits in the program: the task that issued it and its
 /// position within that task. Stable across runs, whatever order parallel
@@ -48,6 +50,36 @@ pub enum Outcome {
     Error { error_type: String, message: String },
 }
 
+/// A run's or sub-run's budget (spec G2).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetConfig {
+    #[serde(default)]
+    pub limits: Limits,
+    /// Absolute wall-clock deadline, milliseconds since the Unix epoch.
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
+    /// Largest input any single LLM call may have.
+    #[serde(default)]
+    pub max_call_input_tokens: Option<u64>,
+    /// Tool results larger than this are kept out of model context.
+    #[serde(default)]
+    pub max_tool_result_tokens: Option<u64>,
+}
+
+/// Why the kernel refused an effect. Journaled, and repeated identically in replay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    /// `budget`, `deadline`, `no_price`, `context_too_large` or `oversized_input`.
+    pub code: String,
+    pub message: String,
+    #[serde(default)]
+    pub dimension: Option<String>,
+    #[serde(default)]
+    pub needed: Option<u64>,
+    #[serde(default)]
+    pub available: Option<u64>,
+}
+
 /// One record in a run's journal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -57,6 +89,12 @@ pub enum Entry {
         code_version: Option<String>,
         jackline_version: String,
         started_at_ms: u64,
+        #[serde(default)]
+        budget: BudgetConfig,
+        #[serde(default)]
+        price_table: String,
+        #[serde(default)]
+        prices: PriceBook,
     },
     /// Written durably before the effect executes (spec G6).
     Intent {
@@ -69,16 +107,51 @@ pub enum Entry {
         effect_class: EffectClass,
         idempotency_key: String,
         mocked: bool,
+        #[serde(default)]
+        account: u32,
+        /// The worst-case cost reserved before execution.
+        #[serde(default)]
+        cost_bound: CostVector,
     },
     Result {
         effect_id: u64,
         outcome: Outcome,
+        /// The actual cost charged.
+        #[serde(default)]
+        cost: CostVector,
+        /// The actual cost exceeded the reserved bound (should never happen; reported if it does).
+        #[serde(default)]
+        overshoot: bool,
+        /// A tool result too large to put into model context.
+        #[serde(default)]
+        oversized: bool,
+    },
+    Refused {
+        identity: CallIdentity,
+        effect_kind: String,
+        target: String,
+        args: Value,
+        digest: String,
+        refusal: Refusal,
+    },
+    SubRunStarted {
+        identity: CallIdentity,
+        parent_account: u32,
+        account: u32,
+        budget: BudgetConfig,
+        digest: String,
+    },
+    SubRunEnded {
+        account: u32,
+        spent: CostVector,
     },
     RunEnded {
         status: String,
         output: Option<Value>,
         output_digest: Option<String>,
         error: Option<String>,
+        #[serde(default)]
+        spent: CostVector,
     },
 }
 
@@ -138,15 +211,30 @@ mod tests {
             "r",
             0,
             [0; 32],
-            Entry::RunStarted { input: json!({"q": 1}), code_version: None, jackline_version: "t".into(), started_at_ms: 1 },
+            Entry::RunStarted {
+                input: json!({"q": 1}),
+                code_version: None,
+                jackline_version: "t".into(),
+                started_at_ms: 1,
+                budget: BudgetConfig::default(),
+                price_table: String::new(),
+                prices: PriceBook::default(),
+            },
         );
         let e1 = StoredEntry::new(
             "r",
             1,
             e0.hash,
-            Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!("hi") } },
+            Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!("hi") }, cost: CostVector::default(), overshoot: false, oversized: false },
         );
         vec![e0, e1]
+    }
+
+    #[test]
+    fn m1_journal_entries_still_load() {
+        let old = r#"{"kind":"result","effect_id":0,"outcome":{"status":"ok","value":1}}"#;
+        let entry: Entry = serde_json::from_str(old).unwrap();
+        assert!(matches!(entry, Entry::Result { overshoot: false, .. }));
     }
 
     #[test]
@@ -157,7 +245,7 @@ mod tests {
     #[test]
     fn edited_entry_is_detected() {
         let mut entries = sample();
-        entries[1].entry = Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!("bye") } };
+        entries[1].entry = Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!("bye") }, cost: CostVector::default(), overshoot: false, oversized: false };
         assert_eq!(verify_chain(&entries), Err(1));
     }
 
@@ -166,7 +254,7 @@ mod tests {
         // Regression: without serde_json's `float_roundtrip`, values like this
         // parsed back as a neighbouring f64 and broke the hash chain.
         for f in [0.09522146649246999_f64, 0.1 + 0.2, 1e-300, 1.7976931348623157e308, 1764667183.1234567] {
-            let entry = Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!(f) } };
+            let entry = Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!(f) }, cost: CostVector::default(), overshoot: false, oversized: false };
             let stored = StoredEntry::new("r", 0, [0; 32], entry);
             let text = serde_json::to_string(&stored.entry).unwrap();
             let back: Entry = serde_json::from_str(&text).unwrap();

@@ -1,4 +1,9 @@
-//! The run state machine (M1: live recording and offline replay).
+//! The run state machine.
+//!
+//! M1: live recording and offline replay. M2: budgets (spec G2) — every
+//! effect reserves its worst-case cost before it runs, sub-runs are carved
+//! from their parent, deadlines are enforced, oversized tool results are kept
+//! out of model context. Refusals are journaled and repeated in replay.
 //!
 //! The kernel is sans-IO: it never calls a model or a tool. The host proposes
 //! an effect, the kernel answers, the host executes it if allowed and reports
@@ -7,10 +12,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use jackline_budget::{AccountId, CostVector, Ledger, LedgerError, ReservationId};
 use serde_json::{json, Value};
 
 use crate::canonical::{self, hex};
-use crate::entry::{verify_chain, CallIdentity, EffectClass, Entry, Outcome, StoredEntry};
+use crate::entry::{verify_chain, BudgetConfig, CallIdentity, EffectClass, Entry, Outcome, Refusal, StoredEntry};
+use crate::pricing::{PriceBook, Usage, PRICE_TABLE_VERSION};
 use crate::store::{JournalStore, StoreError};
 
 pub const JACKLINE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -93,12 +100,33 @@ pub enum KernelError {
     UnknownEffect(u64),
     #[error("value {0} does not exist in this run")]
     UnknownValue(u64),
+    #[error("account {0} does not exist or has ended")]
+    UnknownAccount(u32),
     #[error("the journal for run `{run_id}` is damaged or was edited, starting at entry {seq}")]
     ChainBroken { run_id: String, seq: u64 },
     #[error("replay diverged {0}")]
     Divergence(Divergence),
+    /// Starting a sub-run was refused (its budget doesn't fit).
+    #[error("{}", .0.message)]
+    Refused(Refusal),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+/// What an effect may cost, as estimated by the host's adapter. The kernel
+/// turns token counts into money with its own price table.
+#[derive(Debug, Clone, Default)]
+pub struct CostRequest {
+    /// Price-table key for LLM calls, e.g. `claude-opus-5-5`. `None` for tools and mocks.
+    pub model: Option<String>,
+    /// Upper bound on input tokens.
+    pub input_tokens: u64,
+    /// Upper bound on output tokens (`max_tokens`).
+    pub output_tokens: u64,
+    /// Fixed money cost declared by a tool.
+    pub usd_micros: u64,
+    /// Server-side fallbacks may route the call to another model.
+    pub fallback: bool,
 }
 
 /// What the host asks to do.
@@ -110,15 +138,22 @@ pub struct EffectRequest {
     pub args: Value,
     pub effect_class: EffectClass,
     pub mocked: bool,
+    pub account: AccountId,
+    pub cost: CostRequest,
+    /// Values (by ID) whose content flows into this effect, e.g. handles in a prompt.
+    pub inputs: Vec<u64>,
+    pub now_ms: u64,
 }
 
 /// The kernel's answer to a proposal.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Proposal {
     /// Execute the effect, then call `complete` with its outcome.
-    Allowed { effect_id: u64, identity: CallIdentity, idempotency_key: String },
+    Allowed { effect_id: u64, identity: CallIdentity, idempotency_key: String, deadline_ms: Option<u64> },
     /// Replay: don't execute; here is what happened in the recording.
     Replayed { identity: CallIdentity, result: Replayed },
+    /// Not allowed. Journaled; replay refuses the same way.
+    Refused { identity: CallIdentity, refusal: Refusal },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,18 +162,62 @@ pub enum Replayed {
     Error { error_type: String, message: String },
 }
 
+/// The status of one account, for `run.remaining`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountStatus {
+    pub remaining: [Option<u64>; 4],
+    pub spent: CostVector,
+    pub deadline_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Live,
     Replay,
 }
 
-struct Recorded {
+enum Recorded {
+    Effect {
+        effect_kind: String,
+        target: String,
+        args: Value,
+        digest: String,
+        cost_bound: CostVector,
+        result: Option<(Outcome, CostVector, bool)>,
+    },
+    Refused { effect_kind: String, target: String, args: Value, digest: String, refusal: Refusal },
+    SubRun { digest: String, budget: BudgetConfig },
+}
+
+impl Recorded {
+    fn target(&self) -> (&str, &str, &Value, &str) {
+        match self {
+            Recorded::Effect { effect_kind, target, args, digest, .. }
+            | Recorded::Refused { effect_kind, target, args, digest, .. } => (effect_kind, target, args, digest),
+            Recorded::SubRun { digest, .. } => ("spawn", "sub-run", &Value::Null, digest),
+        }
+    }
+}
+
+/// Per-account settings beyond the ledger's limits.
+#[derive(Debug, Clone, Default)]
+struct Settings {
+    deadline_ms: Option<u64>,
+    max_call_input_tokens: Option<u64>,
+    max_tool_result_tokens: Option<u64>,
+}
+
+struct Pending {
+    reservation: ReservationId,
+    bound: CostVector,
+    model: Option<String>,
     effect_kind: String,
-    target: String,
-    args: Value,
-    digest: String,
-    outcome: Option<Outcome>,
+    account: AccountId,
+}
+
+struct StoredValue {
+    value: Value,
+    oversized: bool,
 }
 
 struct RunState {
@@ -147,9 +226,12 @@ struct RunState {
     last_hash: [u8; 32],
     task_seq: HashMap<String, u64>,
     next_effect_id: u64,
-    pending: HashMap<u64, CallIdentity>,
-    values: Vec<Value>,
+    pending: HashMap<u64, Pending>,
+    values: Vec<StoredValue>,
     ended: bool,
+    ledger: Ledger,
+    settings: HashMap<AccountId, Settings>,
+    prices: PriceBook,
     // Replay only.
     recorded: BTreeMap<CallIdentity, Recorded>,
     consumed: HashSet<CallIdentity>,
@@ -157,7 +239,16 @@ struct RunState {
 }
 
 impl RunState {
-    fn new(mode: Mode) -> Self {
+    fn new(mode: Mode, budget: &BudgetConfig, prices: PriceBook) -> Self {
+        let mut settings = HashMap::new();
+        settings.insert(
+            Ledger::ROOT,
+            Settings {
+                deadline_ms: budget.deadline_ms,
+                max_call_input_tokens: budget.max_call_input_tokens,
+                max_tool_result_tokens: budget.max_tool_result_tokens,
+            },
+        );
         Self {
             mode,
             next_seq: 0,
@@ -167,6 +258,9 @@ impl RunState {
             pending: HashMap::new(),
             values: Vec::new(),
             ended: false,
+            ledger: Ledger::new(budget.limits),
+            settings,
+            prices,
             recorded: BTreeMap::new(),
             consumed: HashSet::new(),
             recorded_output_digest: None,
@@ -180,9 +274,33 @@ impl RunState {
         id
     }
 
-    fn store_value(&mut self, v: Value) -> u64 {
-        self.values.push(v);
+    fn store_value(&mut self, value: Value, oversized: bool) -> u64 {
+        self.values.push(StoredValue { value, oversized });
         (self.values.len() - 1) as u64
+    }
+
+    fn settings(&self, account: AccountId) -> Result<&Settings, KernelError> {
+        match self.ledger.account(account) {
+            Some(a) if !a.closed => self.settings.get(&account).ok_or(KernelError::UnknownAccount(account)),
+            _ => Err(KernelError::UnknownAccount(account)),
+        }
+    }
+
+    /// Does any account on the way to the root limit money?
+    fn money_limited(&self, account: AccountId) -> bool {
+        let mut cur = Some(account);
+        while let Some(id) = cur {
+            match self.ledger.account(id) {
+                Some(a) => {
+                    if a.limits.usd_micros.is_some() {
+                        return true;
+                    }
+                    cur = a.parent;
+                }
+                None => return false,
+            }
+        }
+        false
     }
 }
 
@@ -194,6 +312,43 @@ pub fn effect_digest(effect_kind: &str, target: &str, args: &Value) -> String {
 fn idempotency_key(run_id: &str, identity: &CallIdentity) -> String {
     let d = blake3::hash(format!("{run_id}\u{0}{identity}").as_bytes());
     hex(d.as_bytes())[..32].to_string()
+}
+
+/// A rough token estimate for a value: one token per three bytes of JSON.
+/// Used only for the oversized-result cap, never for money.
+fn estimate_tokens(v: &Value) -> u64 {
+    (v.to_string().len() as u64).div_ceil(3)
+}
+
+fn counts_as_step(effect_kind: &str) -> bool {
+    matches!(effect_kind, "llm" | "tool")
+}
+
+fn refusal(code: &str, message: String) -> Refusal {
+    Refusal { code: code.into(), message, dimension: None, needed: None, available: None }
+}
+
+fn ledger_refusal(e: LedgerError, what: &str) -> Refusal {
+    match e {
+        LedgerError::Exceeded(x) => {
+            let (needed, available, unit) = if x.dimension == "usd_micros" {
+                (format!("${:.6}", x.needed as f64 / 1e6), format!("${:.6}", x.available as f64 / 1e6), "money")
+            } else {
+                (x.needed.to_string(), x.available.to_string(), x.dimension)
+            };
+            Refusal {
+                code: "budget".into(),
+                message: format!(
+                    "budget exceeded ({unit}): {what} needs up to {needed} in the worst case, only {available} left{}",
+                    if x.account == Ledger::ROOT { String::new() } else { format!(" in sub-run account {}", x.account) }
+                ),
+                dimension: Some(x.dimension.into()),
+                needed: Some(x.needed),
+                available: Some(x.available),
+            }
+        }
+        other => refusal("budget", other.to_string()),
+    }
 }
 
 pub struct Kernel {
@@ -229,16 +384,21 @@ impl Kernel {
         input: Value,
         code_version: Option<String>,
         now_ms: u64,
+        budget: BudgetConfig,
+        prices: PriceBook,
     ) -> Result<(), KernelError> {
         if self.runs.contains_key(run_id) || !self.store.read(run_id)?.is_empty() {
             return Err(KernelError::RunExists(run_id.into()));
         }
-        let mut run = RunState::new(Mode::Live);
+        let mut run = RunState::new(Mode::Live, &budget, prices.clone());
         let entry = Entry::RunStarted {
             input,
             code_version,
             jackline_version: JACKLINE_VERSION.into(),
             started_at_ms: now_ms,
+            budget,
+            price_table: PRICE_TABLE_VERSION.into(),
+            prices,
         };
         Self::append(self.store.as_ref(), run_id, &mut run, entry)?;
         self.runs.insert(run_id.into(), run);
@@ -254,122 +414,395 @@ impl Kernel {
         }
         verify_chain(&entries).map_err(|seq| KernelError::ChainBroken { run_id: run_id.into(), seq })?;
 
-        let mut run = RunState::new(Mode::Replay);
+        let mut run: Option<RunState> = None;
         let mut input = Value::Null;
+        let mut recorded = BTreeMap::new();
         let mut by_effect: HashMap<u64, CallIdentity> = HashMap::new();
+        let mut output_digest = None;
         for stored in entries {
             match stored.entry {
-                Entry::RunStarted { input: i, .. } => input = i,
-                Entry::Intent { effect_id, identity, effect_kind, target, args, digest, .. } => {
-                    by_effect.insert(effect_id, identity.clone());
-                    run.recorded.insert(identity, Recorded { effect_kind, target, args, digest, outcome: None });
+                Entry::RunStarted { input: i, budget, prices, .. } => {
+                    input = i;
+                    run = Some(RunState::new(Mode::Replay, &budget, prices));
                 }
-                Entry::Result { effect_id, outcome } => {
-                    if let Some(identity) = by_effect.get(&effect_id) {
-                        if let Some(rec) = run.recorded.get_mut(identity) {
-                            rec.outcome = Some(outcome);
-                        }
+                Entry::Intent { effect_id, identity, effect_kind, target, args, digest, cost_bound, .. } => {
+                    by_effect.insert(effect_id, identity.clone());
+                    recorded.insert(identity, Recorded::Effect { effect_kind, target, args, digest, cost_bound, result: None });
+                }
+                Entry::Result { effect_id, outcome, cost, oversized, .. } => {
+                    if let Some(Recorded::Effect { result, .. }) = by_effect.get(&effect_id).and_then(|id| recorded.get_mut(id)) {
+                        *result = Some((outcome, cost, oversized));
                     }
                 }
-                Entry::RunEnded { output_digest, .. } => run.recorded_output_digest = output_digest,
+                Entry::Refused { identity, effect_kind, target, args, digest, refusal } => {
+                    recorded.insert(identity, Recorded::Refused { effect_kind, target, args, digest, refusal });
+                }
+                Entry::SubRunStarted { identity, budget, digest, .. } => {
+                    recorded.insert(identity, Recorded::SubRun { digest, budget });
+                }
+                Entry::SubRunEnded { .. } => {}
+                Entry::RunEnded { output_digest: d, .. } => output_digest = d,
             }
         }
+        let mut run = run.ok_or_else(|| KernelError::RunNotFound(run_id.into()))?;
+        run.recorded = recorded;
+        run.recorded_output_digest = output_digest;
         self.runs.insert(replay_key.into(), run);
         Ok(input)
+    }
+
+    /// Look up the recording at `identity` and check it matches this call.
+    fn match_recorded<'a>(
+        run: &'a RunState,
+        identity: &CallIdentity,
+        effect_kind: &str,
+        target: &str,
+        args: &Value,
+        digest: &str,
+    ) -> Result<&'a Recorded, KernelError> {
+        let rec = run.recorded.get(identity).ok_or_else(|| {
+            KernelError::Divergence(Divergence::Missing {
+                identity: identity.clone(),
+                effect_kind: effect_kind.into(),
+                target: target.into(),
+            })
+        })?;
+        let (rec_kind, rec_target, rec_args, rec_digest) = rec.target();
+        if rec_digest != digest || rec_kind != effect_kind {
+            return Err(KernelError::Divergence(Divergence::Changed {
+                identity: identity.clone(),
+                recorded_target: rec_target.into(),
+                target: target.into(),
+                recorded_args: rec_args.clone(),
+                args: args.clone(),
+            }));
+        }
+        Ok(rec)
+    }
+
+    /// The worst-case cost of an effect, or why it can't be priced.
+    fn bound(run: &RunState, req: &EffectRequest) -> Result<CostVector, Refusal> {
+        let mut usd = req.cost.usd_micros;
+        if let Some(model) = &req.cost.model {
+            match run.prices.bound(model, req.cost.input_tokens, req.cost.output_tokens, req.cost.fallback) {
+                Some(u) => usd = usd.saturating_add(u),
+                None if run.money_limited(req.account) => {
+                    return Err(refusal(
+                        "no_price",
+                        format!("no price is known for model `{model}`, so a money budget can't be enforced; add it with prices={{...}}"),
+                    ))
+                }
+                None => {}
+            }
+        }
+        Ok(CostVector {
+            usd_micros: usd,
+            input_tokens: req.cost.input_tokens,
+            output_tokens: req.cost.output_tokens,
+            steps: u64::from(counts_as_step(&req.effect_kind)),
+        })
+    }
+
+    /// Every check that can refuse a live effect, in order (spec G1).
+    fn check_live(run: &mut RunState, req: &EffectRequest) -> Result<(CostVector, ReservationId, Option<u64>), Refusal> {
+        let settings = run.settings(req.account).map_err(|e| refusal("budget", e.to_string()))?.clone();
+        if let Some(deadline) = settings.deadline_ms {
+            if req.now_ms >= deadline {
+                return Err(refusal("deadline", format!("the run's deadline passed {} ms ago", req.now_ms - deadline)));
+            }
+        }
+        if req.effect_kind == "llm" {
+            if let Some(&id) = req.inputs.iter().find(|&&id| run.values.get(id as usize).is_some_and(|v| v.oversized)) {
+                return Err(refusal(
+                    "oversized_input",
+                    format!(
+                        "a tool result (value {id}) is larger than max_tool_result_tokens ({}) and can't go into model context; trim it first",
+                        settings.max_tool_result_tokens.unwrap_or(0)
+                    ),
+                ));
+            }
+            if let Some(max) = settings.max_call_input_tokens {
+                if req.cost.input_tokens > max {
+                    return Err(Refusal {
+                        code: "context_too_large".into(),
+                        message: format!("this call's input may reach {} tokens, above the per-call limit of {max}", req.cost.input_tokens),
+                        dimension: Some("input_tokens".into()),
+                        needed: Some(req.cost.input_tokens),
+                        available: Some(max),
+                    });
+                }
+            }
+        }
+        let bound = Self::bound(run, req)?;
+        let what = format!("`{}`", req.target);
+        let reservation = run.ledger.reserve(req.account, bound, false).map_err(|e| ledger_refusal(e, &what))?;
+        Ok((bound, reservation, settings.deadline_ms))
     }
 
     /// Ask to perform an effect.
     pub fn propose(&mut self, run_id: &str, req: EffectRequest) -> Result<Proposal, KernelError> {
         let store = self.store.clone();
         let run = self.run_mut(run_id)?;
+        run.settings(req.account)?;
         let identity = run.next_identity(&req.task_path);
         let digest = effect_digest(&req.effect_kind, &req.target, &req.args);
 
         match run.mode {
             Mode::Replay => {
-                let rec = run.recorded.get(&identity).ok_or_else(|| {
-                    KernelError::Divergence(Divergence::Missing {
+                let rec = Self::match_recorded(run, &identity, &req.effect_kind, &req.target, &req.args, &digest)?;
+                let answer = match rec {
+                    Recorded::Refused { refusal, .. } => Ok(Proposal::Refused { identity: identity.clone(), refusal: refusal.clone() }),
+                    Recorded::Effect { cost_bound, result: Some((outcome, cost, oversized)), .. } => {
+                        let (bound, outcome, cost, oversized) = (*cost_bound, outcome.clone(), *cost, *oversized);
+                        // Replay the ledger exactly, so `remaining` matches the recording.
+                        let rid = run.ledger.reserve(req.account, bound, true).map_err(|_| KernelError::UnknownAccount(req.account))?;
+                        run.ledger.settle(rid, cost).map_err(|_| KernelError::UnknownAccount(req.account))?;
+                        let result = match outcome {
+                            Outcome::Ok { value } => Replayed::Ok { value_id: run.store_value(value, oversized) },
+                            Outcome::Error { error_type, message } => Replayed::Error { error_type, message },
+                        };
+                        Ok(Proposal::Replayed { identity: identity.clone(), result })
+                    }
+                    Recorded::Effect { result: None, target, .. } => {
+                        Err(KernelError::Divergence(Divergence::Incomplete { identity: identity.clone(), target: target.clone() }))
+                    }
+                    Recorded::SubRun { .. } => unreachable!("digest kinds differ"),
+                };
+                run.consumed.insert(identity);
+                answer
+            }
+            Mode::Live => match Self::check_live(run, &req) {
+                Err(refusal) => {
+                    let entry = Entry::Refused {
+                        identity: identity.clone(),
+                        effect_kind: req.effect_kind,
+                        target: req.target,
+                        args: req.args,
+                        digest,
+                        refusal: refusal.clone(),
+                    };
+                    Self::append(store.as_ref(), run_id, run, entry)?;
+                    Ok(Proposal::Refused { identity, refusal })
+                }
+                Ok((bound, reservation, deadline_ms)) => {
+                    let effect_id = run.next_effect_id;
+                    run.next_effect_id += 1;
+                    let key = idempotency_key(run_id, &identity);
+                    let entry = Entry::Intent {
+                        effect_id,
                         identity: identity.clone(),
                         effect_kind: req.effect_kind.clone(),
-                        target: req.target.clone(),
-                    })
-                })?;
-                if rec.digest != digest || rec.effect_kind != req.effect_kind {
-                    return Err(KernelError::Divergence(Divergence::Changed {
-                        identity,
-                        recorded_target: rec.target.clone(),
                         target: req.target,
-                        recorded_args: rec.args.clone(),
                         args: req.args,
-                    }));
+                        digest,
+                        effect_class: req.effect_class,
+                        idempotency_key: key.clone(),
+                        mocked: req.mocked,
+                        account: req.account,
+                        cost_bound: bound,
+                    };
+                    // Write-ahead: the intent is durable before the host may act (spec G6).
+                    if let Err(e) = Self::append(store.as_ref(), run_id, run, entry) {
+                        let _ = run.ledger.settle(reservation, CostVector::default());
+                        return Err(e);
+                    }
+                    run.pending.insert(
+                        effect_id,
+                        Pending {
+                            reservation,
+                            bound,
+                            model: req.cost.model,
+                            effect_kind: req.effect_kind,
+                            account: req.account,
+                        },
+                    );
+                    Ok(Proposal::Allowed { effect_id, identity, idempotency_key: key, deadline_ms })
                 }
-                let outcome = rec.outcome.clone().ok_or_else(|| {
-                    KernelError::Divergence(Divergence::Incomplete { identity: identity.clone(), target: req.target.clone() })
-                })?;
-                run.consumed.insert(identity.clone());
-                let result = match outcome {
-                    Outcome::Ok { value } => Replayed::Ok { value_id: run.store_value(value) },
-                    Outcome::Error { error_type, message } => Replayed::Error { error_type, message },
-                };
-                Ok(Proposal::Replayed { identity, result })
-            }
-            Mode::Live => {
-                let effect_id = run.next_effect_id;
-                run.next_effect_id += 1;
-                let key = idempotency_key(run_id, &identity);
-                let entry = Entry::Intent {
-                    effect_id,
-                    identity: identity.clone(),
-                    effect_kind: req.effect_kind,
-                    target: req.target,
-                    args: req.args,
-                    digest,
-                    effect_class: req.effect_class,
-                    idempotency_key: key.clone(),
-                    mocked: req.mocked,
-                };
-                // Write-ahead: the intent is durable before the host may act (spec G6).
-                Self::append(store.as_ref(), run_id, run, entry)?;
-                run.pending.insert(effect_id, identity.clone());
-                Ok(Proposal::Allowed { effect_id, identity, idempotency_key: key })
-            }
+            },
         }
     }
 
-    /// Report what happened to an allowed effect. Returns the value's ID on success.
-    pub fn complete(&mut self, run_id: &str, effect_id: u64, outcome: Outcome) -> Result<Option<u64>, KernelError> {
+    /// Report what happened to an allowed effect. `usage` is the provider's
+    /// token report for LLM calls (and `served_model`, if a fallback answered).
+    /// Without usage, the worst-case bound is charged. Returns the value's ID on success.
+    pub fn complete(
+        &mut self,
+        run_id: &str,
+        effect_id: u64,
+        outcome: Outcome,
+        usage: Option<(Usage, Option<String>)>,
+    ) -> Result<Option<u64>, KernelError> {
         let store = self.store.clone();
         let run = self.run_mut(run_id)?;
-        run.pending.remove(&effect_id).ok_or(KernelError::UnknownEffect(effect_id))?;
-        Self::append(store.as_ref(), run_id, run, Entry::Result { effect_id, outcome: outcome.clone() })?;
+        let p = run.pending.remove(&effect_id).ok_or(KernelError::UnknownEffect(effect_id))?;
+
+        let cost = match &usage {
+            Some((u, served)) => {
+                let priced = p.model.as_deref().and_then(|model| {
+                    served.as_deref().and_then(|s| run.prices.actual(s, u)).or_else(|| run.prices.actual(model, u))
+                });
+                CostVector {
+                    // Unknown price (or a tool's declared cost): charge the bound's money rather than guess low.
+                    usd_micros: priced.unwrap_or(p.bound.usd_micros),
+                    input_tokens: u.total_input(),
+                    output_tokens: u.output_tokens,
+                    steps: p.bound.steps,
+                }
+            }
+            // A tool's declared cost is its actual cost; an LLM call with no
+            // usage report is charged its worst case.
+            None => p.bound,
+        };
+        let settlement = run.ledger.settle(p.reservation, cost).map_err(|_| KernelError::UnknownAccount(p.account))?;
+
+        let oversized = match (&outcome, run.settings.get(&p.account).and_then(|s| s.max_tool_result_tokens)) {
+            (Outcome::Ok { value }, Some(max)) if p.effect_kind == "tool" => estimate_tokens(value) > max,
+            _ => false,
+        };
+        let entry = Entry::Result { effect_id, outcome: outcome.clone(), cost, overshoot: settlement.overshoot, oversized };
+        Self::append(store.as_ref(), run_id, run, entry)?;
         Ok(match outcome {
-            Outcome::Ok { value } => Some(run.store_value(value)),
+            Outcome::Ok { value } => Some(run.store_value(value, oversized)),
             Outcome::Error { .. } => None,
+        })
+    }
+
+    /// Start a sub-run with its own budget, carved from `parent`'s (spec G2).
+    pub fn spawn(
+        &mut self,
+        run_id: &str,
+        task_path: &str,
+        parent: AccountId,
+        mut budget: BudgetConfig,
+    ) -> Result<AccountId, KernelError> {
+        let store = self.store.clone();
+        let run = self.run_mut(run_id)?;
+        let parent_settings = run.settings(parent)?.clone();
+        // A sub-run can't outlive its parent, and inherits caps it doesn't set.
+        budget.deadline_ms = match (budget.deadline_ms, parent_settings.deadline_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        budget.max_call_input_tokens = budget.max_call_input_tokens.or(parent_settings.max_call_input_tokens);
+        budget.max_tool_result_tokens = budget.max_tool_result_tokens.or(parent_settings.max_tool_result_tokens);
+        let identity = run.next_identity(task_path);
+        let args = serde_json::to_value(&budget.limits).expect("limits serialize");
+        let digest = effect_digest("spawn", "sub-run", &args);
+
+        let account = match run.mode {
+            Mode::Replay => {
+                let rec = Self::match_recorded(run, &identity, "spawn", "sub-run", &args, &digest)?;
+                if let Recorded::Refused { refusal, .. } = rec {
+                    let refusal = refusal.clone();
+                    run.consumed.insert(identity);
+                    return Err(KernelError::Refused(refusal));
+                }
+                if let Recorded::SubRun { budget: recorded, .. } = rec {
+                    // Use the recorded deadline, so time-based checks replay identically.
+                    budget.deadline_ms = recorded.deadline_ms;
+                }
+                run.consumed.insert(identity);
+                run.ledger.open_child(parent, budget.limits, true).map_err(|_| KernelError::UnknownAccount(parent))?
+            }
+            Mode::Live => match run.ledger.open_child(parent, budget.limits, false) {
+                Ok(account) => {
+                    let entry = Entry::SubRunStarted {
+                        identity,
+                        parent_account: parent,
+                        account,
+                        budget: budget.clone(),
+                        digest,
+                    };
+                    Self::append(store.as_ref(), run_id, run, entry)?;
+                    account
+                }
+                Err(e) => {
+                    let refusal = ledger_refusal(e, "this sub-run's budget");
+                    let entry = Entry::Refused {
+                        identity,
+                        effect_kind: "spawn".into(),
+                        target: "sub-run".into(),
+                        args,
+                        digest,
+                        refusal: refusal.clone(),
+                    };
+                    Self::append(store.as_ref(), run_id, run, entry)?;
+                    return Err(KernelError::Refused(refusal));
+                }
+            },
+        };
+        run.settings.insert(
+            account,
+            Settings {
+                deadline_ms: budget.deadline_ms,
+                max_call_input_tokens: budget.max_call_input_tokens,
+                max_tool_result_tokens: budget.max_tool_result_tokens,
+            },
+        );
+        Ok(account)
+    }
+
+    /// End a sub-run: unused budget returns to its parent. Ending one that
+    /// already ended (for example, because its parent ended) does nothing.
+    pub fn end_sub_run(&mut self, run_id: &str, account: AccountId) -> Result<CostVector, KernelError> {
+        let store = self.store.clone();
+        let run = self.run_mut(run_id)?;
+        match run.ledger.account(account) {
+            Some(a) if a.closed => return Ok(a.spent),
+            None => return Err(KernelError::UnknownAccount(account)),
+            _ => {}
+        }
+        let spent = run.ledger.close_child(account).map_err(|_| KernelError::UnknownAccount(account))?;
+        if run.mode == Mode::Live {
+            Self::append(store.as_ref(), run_id, run, Entry::SubRunEnded { account, spent })?;
+        }
+        Ok(spent)
+    }
+
+    /// Remaining budget, spend and deadline for an account.
+    pub fn account_status(&self, run_id: &str, account: AccountId) -> Result<AccountStatus, KernelError> {
+        let run = self.runs.get(run_id).ok_or_else(|| KernelError::UnknownRun(run_id.into()))?;
+        let a = run.ledger.account(account).ok_or(KernelError::UnknownAccount(account))?;
+        Ok(AccountStatus {
+            remaining: run.ledger.remaining(account),
+            spent: a.spent,
+            deadline_ms: run.settings.get(&account).and_then(|s| s.deadline_ms),
         })
     }
 
     /// Read a stored value.
     pub fn reveal(&self, run_id: &str, value_id: u64) -> Result<Value, KernelError> {
         let run = self.runs.get(run_id).ok_or_else(|| KernelError::UnknownRun(run_id.into()))?;
-        run.values.get(value_id as usize).cloned().ok_or(KernelError::UnknownValue(value_id))
+        run.values.get(value_id as usize).map(|v| v.value.clone()).ok_or(KernelError::UnknownValue(value_id))
     }
 
-    /// Finish a run. In replay, checks every recorded call was made and the
-    /// output matches.
+    /// Finish a run. Open sub-runs are ended first. In replay, checks every
+    /// recorded call was made and the output matches.
     pub fn end_run(
         &mut self,
         run_id: &str,
         status: &str,
         output: Option<Value>,
         error: Option<String>,
-    ) -> Result<(), KernelError> {
+    ) -> Result<CostVector, KernelError> {
         let store = self.store.clone();
         let run = self.run_mut(run_id)?;
+        let mut child = 1;
+        while let Some(a) = run.ledger.account(child) {
+            if a.parent == Some(Ledger::ROOT) && !a.closed {
+                let spent = run.ledger.close_child(child).map_err(|_| KernelError::UnknownAccount(child))?;
+                if run.mode == Mode::Live {
+                    Self::append(store.as_ref(), run_id, run, Entry::SubRunEnded { account: child, spent })?;
+                }
+            }
+            child += 1;
+        }
         run.ended = true;
+        let spent = run.ledger.account(Ledger::ROOT).map(|a| a.spent).unwrap_or_default();
         let output_digest = output.as_ref().map(|o| hex(&canonical::digest(o)));
         match run.mode {
             Mode::Live => {
-                let entry = Entry::RunEnded { status: status.into(), output, output_digest, error };
+                let entry = Entry::RunEnded { status: status.into(), output, output_digest, error, spent };
                 Self::append(store.as_ref(), run_id, run, entry)?;
             }
             Mode::Replay => {
@@ -384,7 +817,7 @@ impl Kernel {
                 }
             }
         }
-        Ok(())
+        Ok(spent)
     }
 
     /// Release a finished run's in-memory state.
@@ -408,135 +841,4 @@ impl Kernel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::store::MemoryStore;
-
-    fn req(task: &str, target: &str, args: Value) -> EffectRequest {
-        EffectRequest {
-            task_path: task.into(),
-            effect_kind: "tool".into(),
-            target: target.into(),
-            args,
-            effect_class: EffectClass::ReadOnly,
-            mocked: false,
-        }
-    }
-
-    /// Record a small run: two tool calls in the root task, one in a branch.
-    fn record(k: &mut Kernel) {
-        k.start_run("r1", json!({"q": "hi"}), None, 0).unwrap();
-        for (task, target, out) in [("root", "search", "a"), ("root/0/1", "search", "b"), ("root", "fetch", "c")] {
-            let Proposal::Allowed { effect_id, .. } = k.propose("r1", req(task, target, json!({"x": out}))).unwrap() else {
-                panic!("expected Allowed")
-            };
-            k.complete("r1", effect_id, Outcome::Ok { value: json!(out) }).unwrap();
-        }
-        k.end_run("r1", "completed", Some(json!("done")), None).unwrap();
-        k.close("r1");
-    }
-
-    fn kernel() -> Kernel {
-        Kernel::new(Arc::new(MemoryStore::default()))
-    }
-
-    #[test]
-    fn replay_returns_recorded_results_in_any_task_order() {
-        let mut k = kernel();
-        record(&mut k);
-        assert_eq!(k.open_replay("r1", "replay").unwrap(), json!({"q": "hi"}));
-        // The branch's call is proposed first this time; identity still matches.
-        for (task, target, out) in [("root/0/1", "search", "b"), ("root", "search", "a"), ("root", "fetch", "c")] {
-            let Proposal::Replayed { result: Replayed::Ok { value_id }, .. } =
-                k.propose("replay", req(task, target, json!({"x": out}))).unwrap()
-            else {
-                panic!("expected Replayed")
-            };
-            assert_eq!(k.reveal("replay", value_id).unwrap(), json!(out));
-        }
-        k.end_run("replay", "completed", Some(json!("done")), None).unwrap();
-    }
-
-    #[test]
-    fn changed_arguments_diverge_with_both_versions() {
-        let mut k = kernel();
-        record(&mut k);
-        k.open_replay("r1", "replay").unwrap();
-        let err = k.propose("replay", req("root", "search", json!({"x": "CHANGED"}))).unwrap_err();
-        let KernelError::Divergence(d @ Divergence::Changed { .. }) = err else { panic!("{err}") };
-        let msg = d.to_string();
-        assert!(msg.contains("root#0") && msg.contains("\"a\"") && msg.contains("CHANGED"), "{msg}");
-    }
-
-    #[test]
-    fn calling_a_different_tool_diverges() {
-        let mut k = kernel();
-        record(&mut k);
-        k.open_replay("r1", "replay").unwrap();
-        k.propose("replay", req("root", "search", json!({"x": "a"}))).unwrap();
-        // The recording's root#1 is `fetch`; this run calls `delete` instead.
-        let err = k.propose("replay", req("root", "delete", json!({"x": "c"}))).unwrap_err();
-        assert!(err.to_string().contains("the recording called `fetch`, this run called `delete`"), "{err}");
-    }
-
-    #[test]
-    fn a_call_the_recording_never_made_diverges() {
-        let mut k = kernel();
-        record(&mut k);
-        k.open_replay("r1", "replay").unwrap();
-        let err = k.propose("replay", req("root/7/0", "search", json!({"x": "z"}))).unwrap_err();
-        assert!(matches!(err, KernelError::Divergence(Divergence::Missing { .. })), "{err}");
-    }
-
-    #[test]
-    fn unmade_recorded_calls_are_reported_at_the_end() {
-        let mut k = kernel();
-        record(&mut k);
-        k.open_replay("r1", "replay").unwrap();
-        k.propose("replay", req("root", "search", json!({"x": "a"}))).unwrap();
-        let err = k.end_run("replay", "completed", Some(json!("done")), None).unwrap_err();
-        assert!(matches!(err, KernelError::Divergence(Divergence::Unconsumed { ref identities }) if identities.len() == 2), "{err}");
-    }
-
-    #[test]
-    fn a_different_output_diverges() {
-        let mut k = kernel();
-        record(&mut k);
-        k.open_replay("r1", "replay").unwrap();
-        for (task, target, out) in [("root", "search", "a"), ("root/0/1", "search", "b"), ("root", "fetch", "c")] {
-            k.propose("replay", req(task, target, json!({"x": out}))).unwrap();
-        }
-        let err = k.end_run("replay", "completed", Some(json!("something else")), None).unwrap_err();
-        assert!(matches!(err, KernelError::Divergence(Divergence::OutputChanged)));
-    }
-
-    #[test]
-    fn intent_is_written_before_the_effect_is_allowed() {
-        let store = Arc::new(MemoryStore::default());
-        let mut k = Kernel::new(store.clone());
-        k.start_run("r", json!(null), None, 0).unwrap();
-        k.propose("r", req("root", "pay", json!({"amount": 5}))).unwrap();
-        let entries = store.read("r").unwrap();
-        assert!(matches!(entries.last().unwrap().entry, Entry::Intent { .. }));
-    }
-
-    #[test]
-    fn crashed_call_replays_as_incomplete() {
-        let store = Arc::new(MemoryStore::default());
-        let mut k = Kernel::new(store.clone());
-        k.start_run("r", json!(null), None, 0).unwrap();
-        k.propose("r", req("root", "pay", json!({"amount": 5}))).unwrap();
-        // Crash: no complete, no end_run.
-        let mut k2 = Kernel::new(store);
-        k2.open_replay("r", "replay").unwrap();
-        let err = k2.propose("replay", req("root", "pay", json!({"amount": 5}))).unwrap_err();
-        assert!(matches!(err, KernelError::Divergence(Divergence::Incomplete { .. })));
-    }
-
-    #[test]
-    fn run_ids_cannot_be_reused() {
-        let mut k = kernel();
-        record(&mut k);
-        assert!(matches!(k.start_run("r1", json!(null), None, 0), Err(KernelError::RunExists(_))));
-    }
-}
+mod tests;
