@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.1
       - name: Docs
         run: uvx --with-requirements docs/requirements.txt mkdocs build --strict --site-dir site
       - name: llms.txt for coding agents
