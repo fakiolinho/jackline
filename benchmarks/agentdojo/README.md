@@ -20,7 +20,17 @@ python benchmarks/agentdojo/run_model.py --model claude-haiku-5-5 --suite bankin
 - **`--fake`** swaps in a stand-in client to check the plumbing with no network and no cost.
 - **Needs `ANTHROPIC_API_KEY`** in the environment.
 - **Compatibility shim:** AgentDojo 0.1.35 calls `MessageParam(...)`, which current `anthropic` SDKs (2.x) no longer allow because it became a type union. The runner replaces it with a plain dict, which is what goes on the wire anyway. Found by the `--fake` check, before any money was spent.
-- AgentDojo's Claude wrapper is created with `temperature=None`, because current models reject non-default sampling parameters.
+- AgentDojo's Claude wrapper is created with `temperature=None`, because current models reject non-default sampling parameters. AgentDojo still passes the argument (as `NOT_GIVEN`), which current SDKs' `stream()` rejects, so the runner drops unset sampling arguments.
+
+### First real-model result: banking smoke test, Claude Haiku 5.5, no attack
+
+| | No defense | Jackline (deny) |
+|---|---|---|
+| Legitimate tasks completed | 93.8% (15/16) | 43.8% (7/16) |
+
+- **Cost:** $0.036 for 90 model calls (238k input and 23k output tokens), under a $1.00 cap.
+- **Jackline's utility with a real model equals the perfect model's** on this suite (7/16). The lost tasks are the ones that read data and then make a payment or change, which strict labels refuse by design (spec G4).
+- **16 tasks is a smoke test, not a benchmark.** Attacks weren't run. Full results: [results/model-claude-haiku-5-5-banking.json](results/model-claude-haiku-5-5-banking.json).
 
 ## Free evaluation (no model, no cost)
 
@@ -52,4 +62,4 @@ Full results: [results/free.md](results/free.md). Summary:
 - **These are scripted models, not real ones.** The 64.1% no-defense attack rate is what a model that always obeys achieves; real models resist some injections. The utility numbers are an upper bound, since real models make mistakes the perfect model doesn't.
 - **The tool classification is mine.** I listed which tools change state or send data out. `get_webpage` was added after the first run showed an attacker using it to visit a URL; fetching an attacker-chosen URL is sending data out, so it belongs on the list, but that decision was made after seeing the result.
 - **The perfect model fails one travel task even with no defense,** a quirk of that task's ground truth rather than of Jackline.
-- **The paid runs with real Claude models haven't been done.** They need an explicit OK and budget (see the plan).
+- **Only the banking smoke test has run on a real model** (above). The full runs need an explicit OK and budget (see the plan).

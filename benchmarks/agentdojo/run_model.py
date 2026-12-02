@@ -98,6 +98,11 @@ class RecordingClient:
         self.last_usage: Any = None
 
     def stream(self, **kwargs: Any):
+        # AgentDojo always passes temperature (NOT_GIVEN when None); current SDKs
+        # reject the argument outright, so drop sampling arguments that are unset.
+        from anthropic import NOT_GIVEN
+
+        kwargs = {k: v for k, v in kwargs.items() if not (k in ("temperature", "top_p", "top_k") and (v is None or v is NOT_GIVEN))}
         outer = self
 
         class Ctx:
