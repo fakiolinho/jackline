@@ -1,4 +1,4 @@
-# Kedge vs its closest competitors
+# Jackline vs its closest competitors
 
 **Date:** 2026-12-02
 **Compared against:** the guarantee spec, [`docs/spec/guarantees.md`](spec/guarantees.md) (G1–G9)
@@ -6,16 +6,16 @@
 
 ## Bottom line
 
-**None of the closest competitors does what Kedge promises,** and among the tools a Python team can adopt today, the gaps are the same everywhere:
+**None of the closest competitors does what Jackline promises,** and among the tools a Python team can adopt today, the gaps are the same everywhere:
 
 - **Budgets** are counters checked after spending, or flat estimates. None reserves the worst case before a call. (The ETAS research prototype does, but only inside its own language.)
 - **Resume can repeat side effects.** Every competitor either re-runs in-flight calls ("at-least-once") or has no resume at all, so a crash during a payment can pay twice.
 - **Nobody tracks data flow** in a product you can install today. It exists only in research systems (CaMeL, FIDES, ETAS) that own the whole agent loop or language.
 - **Approvals show the model's own description,** or can be cached and widened for the rest of the run.
 
-**Replay is the one area where competitors are strong** (Nudge, Chidori), so Kedge shouldn't lead with "durable and replayable". It should lead with enforcement, and with the sharpest contrast: **zero duplicate payments on resume.**
+**Replay is the one area where competitors are strong** (Nudge, Chidori), so Jackline shouldn't lead with "durable and replayable". It should lead with enforcement, and with the sharpest contrast: **zero duplicate payments on resume.**
 
-**For decision D6, the relationship with BAML and Nudge: complement them.** Both could run on top of Kedge as front ends, with Kedge enforcing underneath.
+**For decision D6, the relationship with BAML and Nudge: complement them.** Both could run on top of Jackline as front ends, with Jackline enforcing underneath.
 
 ## Feature matrix
 
@@ -38,20 +38,20 @@
 
 ## Each competitor in one paragraph
 
-**Nudge** ([repo](https://github.com/NekomyaDev/nudge)). Advertises itself as a "typed, replayable, budget-aware language for LLM agents", but its headline claims go further than its code. Budgets aren't enforced in its default runtime, the Python runtime charges after spending, and the TypeScript one charges a flat $0.001 per call. Permissions are one allowlist that allows everything when empty. Approvals show the reviewer a model-written summary. Its replay is solid and close to Kedge's design. It is essentially one person (246 of about 250 human commits), with 20 stars, and its licence changed from MIT to proprietary to Apache-2.0 in two months. Its generated Python sends every effect through a handful of runtime functions, so a Kedge-backed runtime could run Nudge programs unmodified.
+**Nudge** ([repo](https://github.com/NekomyaDev/nudge)). Advertises itself as a "typed, replayable, budget-aware language for LLM agents", but its headline claims go further than its code. Budgets aren't enforced in its default runtime, the Python runtime charges after spending, and the TypeScript one charges a flat $0.001 per call. Permissions are one allowlist that allows everything when empty. Approvals show the reviewer a model-written summary. Its replay is solid and close to Jackline's design. It is essentially one person (246 of about 250 human commits), with 20 stars, and its licence changed from MIT to proprietary to Apache-2.0 in two months. Its generated Python sends every effect through a handful of runtime functions, so a Jackline-backed runtime could run Nudge programs unmodified.
 
-**BAML** ([repo](https://github.com/boundaryml/baml)). The large download numbers are almost all the old version, now in maintenance. The agent features (agent loop, MCP, a journal, recordings, green threads) are in a new, pre-release language. It has deadlines and retry limits, but no token, money or context budgets. It has no data-flow labels or approvals, and neither is on the roadmap. Its durability pull request is a stalled draft that snapshots the VM and admits effects can run more than once. A proposed sandbox would gate every external call inside BAML programs, which is stronger than Kedge can be as a library. BoundaryML earns from its hosted monitoring and is considering a hosted "effect proxy for idempotency, policy, secrets, and unified billing". That's close to Kedge's commercial idea, so it is a complement now and could become a competitor.
+**BAML** ([repo](https://github.com/boundaryml/baml)). The large download numbers are almost all the old version, now in maintenance. The agent features (agent loop, MCP, a journal, recordings, green threads) are in a new, pre-release language. It has deadlines and retry limits, but no token, money or context budgets. It has no data-flow labels or approvals, and neither is on the roadmap. Its durability pull request is a stalled draft that snapshots the VM and admits effects can run more than once. A proposed sandbox would gate every external call inside BAML programs, which is stronger than Jackline can be as a library. BoundaryML earns from its hosted monitoring and is considering a hosted "effect proxy for idempotency, policy, secrets, and unified billing". That's close to Jackline's commercial idea, so it is a complement now and could become a competitor.
 
 **Chidori** (ThousandBirdsInc). One Rust binary with its own JavaScript engine; agents must be written in TypeScript, and its Python and TypeScript SDKs are HTTP clients only. "Byte-for-byte replay" is a per-call journal plus a fixed clock and seeded randomness, and it is genuinely strong: zero-token replay, a `verify` command for CI, resume from any point. But its own code says in-flight calls re-run after a crash "by design (at-least-once)", with no idempotency keys or in-doubt state. Budgets are advisory, there are no data-flow labels, and approvals can be widened to "all further" calls. It has 1,373 stars but one main contributor, and commits dropped from about 60 a month to 3.
 
-**ETAS** (arXiv 2607.17780, plus a public `etas-project` codebase). A large research prototype (about 837k lines of Rust, one author) in its own language, with no Python embedding. It independently reaches several of Kedge's design choices: hard budgets, `Untrusted` and `Secret` types, approvals tied to an input hash, and a rule never to retry an unknown write on resume. Its proofs cover the order of operations, not arguments or data flow, and aren't machine-checked. The headline "67.8% fewer tokens" comes from 12 synthetic workflows and one model; the repo's own live test of the lossy part measured 4.46%. It is worth citing as related work, but not something a Python team can adopt.
+**ETAS** (arXiv 2607.17780, plus a public `etas-project` codebase). A large research prototype (about 837k lines of Rust, one author) in its own language, with no Python embedding. It independently reaches several of Jackline's design choices: hard budgets, `Untrusted` and `Secret` types, approvals tied to an input hash, and a rule never to retry an unknown write on resume. Its proofs cover the order of operations, not arguments or data flow, and aren't machine-checked. The headline "67.8% fewer tokens" comes from 12 synthetic workflows and one model; the repo's own live test of the lossy part measured 4.46%. It is worth citing as related work, but not something a Python team can adopt.
 
-**CaMeL** (arXiv 2503.18813, Google DeepMind and others) **with FIDES and Progent.** The strongest research on stopping prompt injection by design. CaMeL runs the agent's plan in its own Python interpreter, so it sees every branch; FIDES owns the agent loop. Both are research code, not products. Two lessons changed Kedge's spec (see below). Also, CaMeL's released policies contain bugs: one check is inverted, and another checks the wrong argument. That is evidence that hand-written Python policies are error-prone and that Kedge's policies need a declarative, checkable core.
+**CaMeL** (arXiv 2503.18813, Google DeepMind and others) **with FIDES and Progent.** The strongest research on stopping prompt injection by design. CaMeL runs the agent's plan in its own Python interpreter, so it sees every branch; FIDES owns the agent loop. Both are research code, not products. Two lessons changed Jackline's spec (see below). Also, CaMeL's released policies contain bugs: one check is inverted, and another checks the wrong argument. That is evidence that hand-written Python policies are error-prone and that Jackline's policies need a declarative, checkable core.
 
 ## What changed in the spec (draft 0.2)
 
-1. **Data flow (G4) now uses labelled handles.** The CaMeL read found a real hole. As a library, Kedge can't see host Python, so labels would be lost on any string operation, and a call like `if "refund" in answer: issue_refund(100)` would pass even though the attacker decided it. Results now come back as opaque handles, readable only through a journaled `reveal()`. Every reveal raises a run-level context label, and every tool call carries it, whether the model or the host issued it.
-2. **Honest numbers for what strict labels cost.** FIDES measured almost exactly Kedge's design on AgentDojo: 41–45% of tasks solved against 79–83% undefended. The spec's earlier comparison to CaMeL's 77% wasn't like-for-like, because CaMeL measured with its policies switched off, and they would have fired on 27–53% of solved tasks.
+1. **Data flow (G4) now uses labelled handles.** The CaMeL read found a real hole. As a library, Jackline can't see host Python, so labels would be lost on any string operation, and a call like `if "refund" in answer: issue_refund(100)` would pass even though the attacker decided it. Results now come back as opaque handles, readable only through a journaled `reveal()`. Every reveal raises a run-level context label, and every tool call carries it, whether the model or the host issued it.
+2. **Honest numbers for what strict labels cost.** FIDES measured almost exactly Jackline's design on AgentDojo: 41–45% of tasks solved against 79–83% undefended. The spec's earlier comparison to CaMeL's 77% wasn't like-for-like, because CaMeL measured with its policies switched off, and they would have fired on 27–53% of solved tasks.
 3. **Confidentiality is "explicit secrecy".** Leaks through which calls happen, their order, refusals or timing are not covered. New non-guarantees N9 (implicit flows) and N10 (label correctness) say so.
 4. **"Approve all similar calls" counts as widening a permission** (from Chidori).
 5. **Replay always fails on a call missing from the journal,** and mocked effects in tests pass the same checks and are journaled (from Chidori and ETAS).
@@ -76,7 +76,7 @@
 | A `verify` command for CI; resume up to a chosen call; retry only the failed call | Chidori | G7, G8 |
 | OpenTelemetry spans linked to replayable runs | Chidori | tracing |
 | Ordering rules checked by a runtime monitor ("approval before apply") | ETAS | G5 |
-| A later best-effort `kedge check` lint over Python agent code | ETAS | N1 |
+| A later best-effort `jackline check` lint over Python agent code | ETAS | N1 |
 | Refuse agent loops that have no budget | ETAS | G2 |
 | Encrypt journals and checkpoints at rest | ETAS | G6 |
 | Labels with named sources and permitted readers, per field of structured results | CaMeL, FIDES | G4 |
@@ -84,9 +84,9 @@
 
 ## Recommendations
 
-1. **Lead with enforcement, not durability.** Chidori and Nudge already own "replayable". Kedge's message is budgets, permissions, data-flow rules and action-bound approvals, with "zero duplicate payments on resume" as the demo.
-2. **D6: complement BAML and Nudge rather than compete.** The cheapest first integration is an adapter for BAML's current version: BAML builds the request, Kedge runs and checks it, BAML parses the result. Nudge's generated Python could run on a Kedge-backed runtime. Both turn potential rivals into distribution.
-3. **Watch BoundaryML.** If it ships its sandbox and a hosted effect proxy, it moves onto Kedge's ground. Python-first users who don't want a new language, and the data-flow and approval guarantees nobody else has, are where Kedge stays distinct.
+1. **Lead with enforcement, not durability.** Chidori and Nudge already own "replayable". Jackline's message is budgets, permissions, data-flow rules and action-bound approvals, with "zero duplicate payments on resume" as the demo.
+2. **D6: complement BAML and Nudge rather than compete.** The cheapest first integration is an adapter for BAML's current version: BAML builds the request, Jackline runs and checks it, BAML parses the result. Nudge's generated Python could run on a Jackline-backed runtime. Both turn potential rivals into distribution.
+3. **Watch BoundaryML.** If it ships its sandbox and a hosted effect proxy, it moves onto Jackline's ground. Python-first users who don't want a new language, and the data-flow and approval guarantees nobody else has, are where Jackline stays distinct.
 4. **Benchmark honestly.** Compare against FIDES's taint-tracking baseline, which is like-for-like for G4, and report approvals per solved task alongside attack success.
 
 ## Sources

@@ -1,0 +1,13 @@
+[package]
+name = "jackline"
+version = "0.0.1"
+edition = "2021"
+description = "A safety line for AI agents: budgets, permissions, data-flow policy and a replayable journal. Planning stage, not usable yet."
+license = "MIT"
+authors = ["Marios Fakiolas"]
+repository = "https://github.com/fakiolinho/jackline"
+readme = "README.md"
+keywords = ["ai", "agents", "llm", "security", "budget"]
+categories = ["development-tools"]
+
+[dependencies]

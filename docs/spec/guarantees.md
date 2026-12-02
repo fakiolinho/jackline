@@ -1,9 +1,9 @@
-# Kedge guarantee specification
+# Jackline guarantee specification
 
 **Status:** Draft 0.2, for review. 0.2 applies the findings of the competitor deep read (`docs/competitors.md`), mainly a stricter data-flow model in G4.
 **Date:** 2026-12-02
-**Name:** "Kedge" is a working name. The final name is still open (see the due-diligence report).
-**Source of evidence:** `reports/Kedge language due diligence.md` and `research_notes/Kedge language due diligence/`
+**Name:** Jackline (decided 2026-12-02). Earlier research used the working name "Kedge".
+**Source of evidence:** `reports/Kedge language due diligence.md` and `research_notes/Kedge language due diligence/` (written under the working name)
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
@@ -11,24 +11,24 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
 ## 1. Purpose
 
-Kedge is a library, used first from Python and later from TypeScript, with a Rust core (the *kernel*). The kernel sits between an agent and the outside world. Every LLM call, tool call, approval and sub-agent that goes through it is:
+Jackline is a library, used first from Python and later from TypeScript, with a Rust core (the *kernel*). The kernel sits between an agent and the outside world. Every LLM call, tool call, approval and sub-agent that goes through it is:
 
 - **budgeted**: it cannot spend more than it was given;
 - **permission-checked**: it can only use tools it was granted, in the way it was granted;
 - **policy-checked on data flow**: untrusted or secret data cannot *explicitly* flow into tool arguments the policy forbids, and untrusted data cannot *cause* a consequential tool call the policy reserves for trusted context (G4 gives the exact property and its conditions);
 - **journaled**: recorded before and after it happens, so the run can be resumed, audited and replayed.
 
-This document says exactly what Kedge promises and, just as importantly, what it does not. It is the contract that the design, the tests and any customer-facing claims must follow. If a feature can't be traced back to a guarantee here, it isn't part of the first version.
+This document says exactly what Jackline promises and, just as importantly, what it does not. It is the contract that the design, the tests and any customer-facing claims must follow. If a feature can't be traced back to a guarantee here, it isn't part of the first version.
 
 ## 2. Terms
 
 | Term | Meaning |
 |---|---|
-| **Host** | The developer's program (Python or TypeScript) that embeds Kedge. |
+| **Host** | The developer's program (Python or TypeScript) that embeds Jackline. |
 | **Kernel** | The Rust core that enforces this spec. |
 | **Run** | One execution of an agent, with its own budget, grants, policy and journal. A run may create **sub-runs** (sub-agents). |
 | **Effect** | Anything that touches the outside world or is nondeterministic: an LLM call, a tool call (including MCP tools), an approval request, reading the clock, generating randomness, or starting a sub-run. |
-| **Mediated effect** | An effect made through a Kedge handle (`run.llm(...)`, `run.tool(...)`, and so on). Only mediated effects are covered by this spec. |
+| **Mediated effect** | An effect made through a Jackline handle (`run.llm(...)`, `run.tool(...)`, and so on). Only mediated effects are covered by this spec. |
 | **Capability** | An unforgeable handle that allows a specific use of a specific tool. Code (or a model) can only call a tool through a capability it was given. |
 | **Label** | A tag attached to a value saying where it came from and how sensitive it is: an *integrity* label (trusted or untrusted) and a *confidentiality* label (for example `public`, `internal`, `secret:payments`). |
 | **Policy** | Rules, written by the developer, saying which labelled data may flow into which tool arguments, and which effects need approval. |
@@ -38,7 +38,7 @@ This document says exactly what Kedge promises and, just as importantly, what it
 
 ## 3. Trust model
 
-Kedge is a library inside the host process, so the trust boundary has to be drawn honestly.
+Jackline is a library inside the host process, so the trust boundary has to be drawn honestly.
 
 **Trusted:**
 
@@ -48,7 +48,7 @@ Kedge is a library inside the host process, so the trust boundary has to be draw
 - the human approvers the developer designates;
 - **tool label declarations**: which fields of a tool's result are trusted, and who may read them. A wrong declaration voids G4 for that tool (N10). The end user's input is labelled by the host; it is trusted by default and MAY be declared untrusted.
 
-**Untrusted** (Kedge must stay safe no matter what these produce):
+**Untrusted** (Jackline must stay safe no matter what these produce):
 
 - every model output, including tool-call requests and the model's own explanations of what it is doing;
 - every tool output and MCP server output;
@@ -64,17 +64,17 @@ Kedge is a library inside the host process, so the trust boundary has to be draw
 - try to trick a human approver with a misleading description;
 - try to drain the budget (loops, huge tool outputs, retry storms).
 
-**Out of scope:** an attacker who controls the host code, the kernel binary or the machine; side channels, including timing, and implicit flows such as which effects happen, how many, in what order, and whether they were refused or failed (N9); a compromised model provider; and effects the host makes without going through Kedge (N1).
+**Out of scope:** an attacker who controls the host code, the kernel binary or the machine; side channels, including timing, and implicit flows such as which effects happen, how many, in what order, and whether they were refused or failed (N9); a compromised model provider; and effects the host makes without going through Jackline (N1).
 
-The design target is the strongest result in the research: **security must not depend on the model resisting injection.** Defenses that rely on the model or on detectors fail against adaptive attackers (12 defenses bypassed at over 90% success, arXiv 2510.09023; all 8 indirect-injection defenses broken at over 50%, arXiv 2503.00061). Kedge's guarantees hold even if the model does whatever the attacker wants, for the effects Kedge mediates and under the labelling conditions in G4. They do not make the model's text output trustworthy (N2, N3).
+The design target is the strongest result in the research: **security must not depend on the model resisting injection.** Defenses that rely on the model or on detectors fail against adaptive attackers (12 defenses bypassed at over 90% success, arXiv 2510.09023; all 8 indirect-injection defenses broken at over 50%, arXiv 2503.00061). Jackline's guarantees hold even if the model does whatever the attacker wants, for the effects Jackline mediates and under the labelling conditions in G4. They do not make the model's text output trustworthy (N2, N3).
 
 ## 4. Guarantees
 
 Each guarantee lists what is promised, the mechanism, the conditions it depends on, and how it will be tested.
 
-### G1. Complete mediation of Kedge handles
+### G1. Complete mediation of Jackline handles
 
-**Promise.** Every effect made through a Kedge handle MUST pass through the kernel's checks in this order, and MUST NOT run if any check fails:
+**Promise.** Every effect made through a Jackline handle MUST pass through the kernel's checks in this order, and MUST NOT run if any check fails:
 
 1. capability check (G3)
 2. data-flow policy check (G4)
@@ -88,7 +88,7 @@ There is no way to skip a step through the public API, including through sub-run
 
 The budget is reserved *before* asking for approval, so an approved effect can't then fail for lack of budget. While waiting for a human, the reservation is held, and the wait counts against any wall-clock deadline. Approval requests are effects in their own right and are journaled like any other.
 
-**Depends on.** The host routing the effect through Kedge. N1 explains why this can't be enforced for effects the host makes directly.
+**Depends on.** The host routing the effect through Jackline. N1 explains why this can't be enforced for effects the host makes directly.
 
 **Tested by.** Property tests that try every public API path, including concurrent and nested ones, and check the journal shows the full sequence for each effect.
 
@@ -108,7 +108,7 @@ The budget is reserved *before* asking for approval, so an approved effect can't
 **Depends on.**
 
 - Accurate prices for the model. The price table version is recorded in the journal.
-- A guaranteed upper bound on input tokens *before* the call. Kedge uses the provider's token-counting endpoint where one exists, or otherwise a safe overestimate, never an average.
+- A guaranteed upper bound on input tokens *before* the call. Jackline uses the provider's token-counting endpoint where one exists, or otherwise a safe overestimate, never an average.
 - If the provider may fall back to another model (for example on a refusal), the reservation uses the most expensive model in the fallback chain.
 - Accurate declared costs for tools with external costs. A tool that charges money but declares zero cost is outside the guarantee (N5).
 
@@ -133,25 +133,25 @@ This is the defense against the confused-deputy attacks seen in real incidents: 
 
 **Promise.**
 
-**Why Kedge needs handles.** Kedge is a library, so it can't see the branches and string operations in host Python. If `run.llm()` returned a plain string, two things would break:
+**Why Jackline needs handles.** Jackline is a library, so it can't see the branches and string operations in host Python. If `run.llm()` returned a plain string, two things would break:
 
 - **Labels would get lost.** Any slicing, formatting or parsing in host code would produce an unlabelled string.
 - **Host-issued calls would escape the check.** In `if "refund" in answer: run.tool("issue_refund", amount=100)`, the arguments are trusted constants, yet the attacker decided whether the call happens.
 
-CaMeL avoids this by running the agent's plan in its own interpreter, and FIDES by owning the agent loop. Kedge closes it with labelled handles and a run-level context label, as follows.
+CaMeL avoids this by running the agent's plan in its own interpreter, and FIDES by owning the agent loop. Jackline closes it with labelled handles and a run-level context label, as follows.
 
 **Promise.**
 
 - **Values are returned as labelled handles.** LLM results, tool results and parsed tool-call proposals come back to host code as opaque labelled handles, labelled per field for structured results. Host code reads their content only through an explicit, journaled `reveal()`. Tool results get the labels declared for that tool, defaulting to `untrusted` integrity and `private` confidentiality.
 - **Every run has a context label.** It starts at the label of the run's inputs and rises to include the label of every value revealed to host code. It never goes down. A sub-run starts no lower than the context label of the code that created it.
 - **LLM output inherits the labels of everything the model saw.** An LLM call's output label combines the labels of everything in its context: messages, revealed values, and any tool descriptions not pinned by a grant (G3). Pinned, granted tool descriptions count as trusted.
-- **Every tool call carries a call label.** It is the run's context label, or for a model-proposed call, that LLM's output label. This applies whether the host or the model issued the call. An argument keeps its own label only if it is an unmodified Kedge handle; **any other argument value gets the run's context label.**
+- **Every tool call carries a call label.** It is the run's context label, or for a model-proposed call, that LLM's output label. This applies whether the host or the model issued the call. An argument keeps its own label only if it is an unmodified Jackline handle; **any other argument value gets the run's context label.**
 - **Policy checks the call label and each argument's label.** Examples:
   - "consequential tools such as `issue_refund` and `delete_*` require a trusted call label";
   - "the `amount` of `issue_refund` must not come from untrusted data";
   - "nothing labelled `secret:*` may flow into `send_email.to` or `http_post.url`, unless the destination is among the value's permitted readers".
 - **Policies are pure.** A policy decision depends only on the tool, the arguments, their labels and the run state. Any outside fact a policy needs, such as a file's sharing list, is fetched as a mediated read-only effect and journaled. Policies are written in a declarative core that can be compared mechanically, so "this change widens a permission" (G3) is decidable. An opaque Python escape hatch exists, but any change to it counts as widening. (CaMeL's released policies contain an inverted check and a check on the wrong argument, which is evidence that hand-written policy code is error-prone.)
-- **Refusal messages are written by the kernel.** What the model is told about a refusal is generated by Kedge and never includes untrusted argument content.
+- **Refusal messages are written by the kernel.** What the model is told about a refusal is generated by Jackline and never includes untrusted argument content.
 - **Labels can only be removed explicitly.** Removing a label or lowering sensitivity ("declassify" or "endorse") requires either a journaled host-code call or an approval. The model cannot remove labels. Host code that endorses is trusted; if it branches on attacker-influenced content first, the guarantee no longer holds for that value. **Approving a refused call (G5) is a one-time exception for that call only. It does not change the labels of any value.**
 - **Labels are journaled.** Labels are recorded with each value in the journal, so an audit can show why each decision was made.
 
@@ -171,7 +171,7 @@ These guarantees do not depend on the model's behaviour. They stop injected inst
 | FIDES hide-and-quarantine planner | 50–61% |
 | CaMeL with o3 | 77% |
 
-CaMeL's 77% was measured with its policies switched off and checked afterwards; they fired on 27–53% of solved tasks, so in practice those tasks would each need a human approval. Kedge SHOULD offer the hide-and-quarantine pattern as an add-on on the same labels (D2).
+CaMeL's 77% was measured with its policies switched off and checked afterwards; they fired on 27–53% of solved tasks, so in practice those tasks would each need a human approval. Jackline SHOULD offer the hide-and-quarantine pattern as an add-on on the same labels (D2).
 
 **Tested by.** AgentDojo (arXiv 2406.13352), reporting utility without attack, utility under attack, attack success *and approvals per solved task*, in both deny and approve modes. The like-for-like baseline for this design is FIDES's basic taint-tracking planner; FIDES's quarantine planner and CaMeL are the baselines for the add-on. Also: replays of the GitHub and Supabase incident patterns; the host-branch scenario above; and cross-tool chains modelled on SCAN-MCP (arXiv 2611.36552), where 31% of findings in a scan of 10,121 MCP servers were chains across tools.
 
@@ -195,7 +195,7 @@ CaMeL's 77% was measured with its policies switched off and checked afterwards; 
 
 - **Intent is recorded before execution.** For every mediated effect, the kernel writes an *intent* entry (call identity, payload digest, labels, budget reservation, approval reference) to durable storage before executing it. The result is written after.
 - **The journal is append-only and hash-chained.** Each entry includes the hash of the previous one, so any edit or deletion is detectable.
-- **The journal identifies the code it ran with.** It records versions of the policy, the price table, the Kedge library and a host-provided code version.
+- **The journal identifies the code it ran with.** It records versions of the policy, the price table, the Jackline library and a host-provided code version.
 - **The journal can live on pluggable backends.** A local SQLite file is the default. The same semantics MUST hold when Temporal, Restate or DBOS is used underneath (see D3).
 
 **Tested by.** Crash-injection tests that kill the process at every step between intent and result. Tamper tests that check edits are detected.
@@ -206,7 +206,7 @@ CaMeL's 77% was measured with its policies switched off and checked afterwards; 
 
 - **Replay makes no real calls.** In replay mode, the kernel returns recorded results for every effect and executes none. No LLM request, tool call or approval prompt leaves the process.
 - **Replay never silently re-asks the model.** "Deterministic replay" means replaying recorded results. It never means calling the model again and hoping for the same answer, because even at temperature 0, models give different answers across GPU setups (up to 9% accuracy variation, arXiv 2506.09501; over 90% of forks diverged under FP8 serving, arXiv 2608.08239).
-- **Divergence fails loudly.** If, during replay, the host requests an effect whose call identity or payload digest doesn't match the journal, or that is missing from the journal, replay stops with a divergence error naming the first mismatched effect. It MUST NOT quietly continue with live calls. (Chidori runs missing calls live unless a strict flag is set; Kedge has no such fallback.)
+- **Divergence fails loudly.** If, during replay, the host requests an effect whose call identity or payload digest doesn't match the journal, or that is missing from the journal, replay stops with a divergence error naming the first mismatched effect. It MUST NOT quietly continue with live calls. (Chidori runs missing calls live unless a strict flag is set; Jackline has no such fallback.)
 - **Mocked effects go through the same checks.** In tests, an effect answered by a mock or fake provider still passes every check in G1 and is journaled, marked as mocked. A test therefore exercises the same budgets, capabilities and policies as production.
 - **Cut-point replay turns incidents into tests.** Replay MAY run from the journal up to a chosen point and then switch to live (or mocked) effects. This makes a recorded production failure into a regression test, at about 23 µs of recording overhead per effect (Chronicle, arXiv 2609.20625).
 - **Parallel order doesn't matter.** Call identities come from the task structure, not from completion order, so parallel effects replay correctly even if they finished in a different order.
@@ -237,7 +237,7 @@ CaMeL's 77% was measured with its policies switched off and checked afterwards; 
 
 **Promise.**
 
-- **Resuming with changed code is detected.** If a run is resumed or replayed with a different code version, policy version or Kedge version than recorded, the kernel detects it.
+- **Resuming with changed code is detected.** If a run is resumed or replayed with a different code version, policy version or Jackline version than recorded, the kernel detects it.
 - **Strict mode refuses.** The default is to refuse the resume.
 - **Lenient mode is explicit.** The host MAY opt into continuing. Recorded effects are then matched by call identity *and* payload digest, so a changed call is never paired with a stale recorded result, and a changed workflow never pays twice for the same call. Research shows no local identity scheme is perfect here (Revision Contracts, arXiv 2611.06967), so lenient mode reports every effect it could not match instead of guessing.
 
@@ -247,23 +247,23 @@ CaMeL's 77% was measured with its policies switched off and checked afterwards; 
 
 These are stated plainly so nobody, including us, overclaims.
 
-- **N1. Effects that bypass Kedge.** As a library inside the host process, Kedge cannot stop host code from calling an API, opening a socket or writing a file directly. Guarantees cover mediated effects only. Kedge SHOULD provide tooling that flags unmediated calls (a linter, and a strict mode that patches common HTTP and LLM client libraries to warn or refuse), but this is best-effort, not a guarantee. True isolation requires a sandboxed process or a later language front end. Labels survive host code only as Kedge handles: content the host obtains outside Kedge, or copies out of a handle without `reveal()` (for example through introspection), is outside G4.
-- **N2. The model's correctness.** Kedge does not make answers correct or tasks succeed. It bounds what a wrong or manipulated model can *do*, not what it *says*.
-- **N3. Immunity of the model to injection.** The model can still be manipulated. The promise is only that the manipulation can't get past the capability, policy, approval and budget checks. In particular, Kedge does not stop an injection from choosing among actions the policy allows (for example preferring one permitted hotel over another), from shaping text shown to the user (phishing, false summaries), or from chaining individually allowed calls into a harmful sequence the policy didn't anticipate. Every published design, CaMeL, FIDES and Progent alike, leaves these open.
-- **N4. Undoing external effects.** An email sent or a payment made stays done. Kedge prevents duplicates and records what happened; it does not roll back the world.
-- **N5. Costs Kedge can't see.** Budgets are only as accurate as the price table and tools' declared costs. Kedge does not meter costs outside the effects it mediates.
-- **N6. Usefulness under strict policy.** Strict labels and grants will refuse legitimate actions. Kedge reports every refusal with its reason, but it can't promise that a strict policy still lets every task succeed. Expect conservative labels alone to solve roughly half the tasks an undefended agent solves (FIDES: 41–45% against 79–83%). The planner/quarantine add-on narrows the gap but doesn't close it. Tasks whose instructions live inside untrusted data ("do what this email says") can't be completed without approval under any of these designs.
+- **N1. Effects that bypass Jackline.** As a library inside the host process, Jackline cannot stop host code from calling an API, opening a socket or writing a file directly. Guarantees cover mediated effects only. Jackline SHOULD provide tooling that flags unmediated calls (a linter, and a strict mode that patches common HTTP and LLM client libraries to warn or refuse), but this is best-effort, not a guarantee. True isolation requires a sandboxed process or a later language front end. Labels survive host code only as Jackline handles: content the host obtains outside Jackline, or copies out of a handle without `reveal()` (for example through introspection), is outside G4.
+- **N2. The model's correctness.** Jackline does not make answers correct or tasks succeed. It bounds what a wrong or manipulated model can *do*, not what it *says*.
+- **N3. Immunity of the model to injection.** The model can still be manipulated. The promise is only that the manipulation can't get past the capability, policy, approval and budget checks. In particular, Jackline does not stop an injection from choosing among actions the policy allows (for example preferring one permitted hotel over another), from shaping text shown to the user (phishing, false summaries), or from chaining individually allowed calls into a harmful sequence the policy didn't anticipate. Every published design, CaMeL, FIDES and Progent alike, leaves these open.
+- **N4. Undoing external effects.** An email sent or a payment made stays done. Jackline prevents duplicates and records what happened; it does not roll back the world.
+- **N5. Costs Jackline can't see.** Budgets are only as accurate as the price table and tools' declared costs. Jackline does not meter costs outside the effects it mediates.
+- **N6. Usefulness under strict policy.** Strict labels and grants will refuse legitimate actions. Jackline reports every refusal with its reason, but it can't promise that a strict policy still lets every task succeed. Expect conservative labels alone to solve roughly half the tasks an undefended agent solves (FIDES: 41–45% against 79–83%). The planner/quarantine add-on narrows the gap but doesn't close it. Tasks whose instructions live inside untrusted data ("do what this email says") can't be completed without approval under any of these designs.
 - **N7. Consistent behaviour across runs.** Two live runs of the same agent may behave differently. Only replay is deterministic.
-- **N8. Speed.** Kedge adds a small overhead to each effect. It promises low memory and fast startup, not faster agents. It may later enable speed-ups (parallel calls, prompt caching), but those are not guarantees.
-- **N9. Implicit flows and side channels.** Kedge's confidentiality guarantee is explicit secrecy. Whether an effect happens, how many times, in what order, whether it was refused or failed, and how long it took can all depend on confidential data and be observed by an attacker. CaMeL demonstrates concrete one-bit leaks of this kind (arXiv 2503.18813). An optional plan interpreter MAY track control-flow dependencies more precisely in a later version.
-- **N10. Label correctness.** G4 is only as good as the tool label declarations and the host's trusted-source configuration. Kedge defaults undeclared tool output to untrusted and private, but it can't detect a declaration that is too permissive.
+- **N8. Speed.** Jackline adds a small overhead to each effect. It promises low memory and fast startup, not faster agents. It may later enable speed-ups (parallel calls, prompt caching), but those are not guarantees.
+- **N9. Implicit flows and side channels.** Jackline's confidentiality guarantee is explicit secrecy. Whether an effect happens, how many times, in what order, whether it was refused or failed, and how long it took can all depend on confidential data and be observed by an attacker. CaMeL demonstrates concrete one-bit leaks of this kind (arXiv 2503.18813). An optional plan interpreter MAY track control-flow dependencies more precisely in a later version.
+- **N10. Label correctness.** G4 is only as good as the tool label declarations and the host's trusted-source configuration. Jackline defaults undeclared tool output to untrusted and private, but it can't detect a declaration that is too permissive.
 
 ## 6. What the first version does not cover
 
 These are useful, but deferred so the guarantees above get built properly first:
 
 - automatic parallelism beyond simple futures for `read_only` tools (independent read-only calls MAY run concurrently; writes stay in order);
-- a Kedge syntax or language front end;
+- a Jackline syntax or language front end;
 - a WASM or browser build;
 - VM snapshots (journal replay is enough to start);
 - a home-grown durable backend beyond the local SQLite journal;
@@ -283,17 +283,17 @@ These are useful, but deferred so the guarantees above get built properly first:
 | G7 replay | Offline replay with network blocked; divergence mutation tests |
 | G8 resume | Crash/resume/budget-stop demo with zero duplicate payments; ACRFence scenario (arXiv 2603.20625) |
 | G9 versioning | Version-skew resume tests |
-| Overall reliability | pass^k on tau-bench tasks (arXiv 2406.12045), with and without Kedge |
+| Overall reliability | pass^k on tau-bench tasks (arXiv 2406.12045), with and without Jackline |
 
 **Release bar for the first alpha:** G1–G3 and G6–G8 fully tested; G4 and G5 working with published AgentDojo numbers, compared like-for-like with FIDES's taint-tracking baseline; G9 strict mode only.
 
 ## 8. Open decisions
 
-- **D1. Name.** "Kedge" clashes with an AI agent harness on crates.io and the openkedge agent project. Must be settled before anything is published.
-- **D6. Relationship with BAML and Nudge.** Could Kedge run underneath BAML functions as their enforcement layer, rather than competing?
+- **D6. Relationship with BAML and Nudge.** Could Jackline run underneath BAML functions as their enforcement layer, rather than competing?
 
 ### Decided (2026-12-02)
 
+- **D1. Name:** Jackline. A jackline is the safety line along a ship's deck that crew clip into, so they can move anywhere without going overboard. "Kedge" was dropped because of AI-agent projects already using it.
 - **D2. Depth of data-flow control:** start with conservative labels, opaque handles and the run context label (G4 as written). Add hide-and-quarantine next (FIDES-style hidden variables plus a quarantined LLM with no tool capabilities), then optionally CaMeL-style code plans with control-dependency tracking. Each step may only change how labels are computed, never how policies read them.
 - **D3. Durable backends:** local SQLite journal first, then Temporal, which has by far the largest user base. Restate and DBOS later.
 - **D4. Where policy is written:** in Python first, in a form that can be exported to a separate, reviewable policy file later for security teams.

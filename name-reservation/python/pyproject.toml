@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "jackline"
+version = "0.0.1"
+description = "A safety line for AI agents: budgets, permissions, data-flow policy and a replayable journal. Planning stage, not usable yet."
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Marios Fakiolas" }]
+requires-python = ">=3.10"
+classifiers = ["Development Status :: 1 - Planning"]
+
+[project.urls]
+Homepage = "https://github.com/fakiolinho/jackline"

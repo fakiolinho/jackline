@@ -1,0 +1,11 @@
+{
+  "name": "jackline",
+  "version": "0.0.1",
+  "description": "A safety line for AI agents: budgets, permissions, data-flow policy and a replayable journal. Planning stage, not usable yet.",
+  "main": "index.js",
+  "license": "MIT",
+  "author": "Marios Fakiolas",
+  "homepage": "https://github.com/fakiolinho/jackline",
+  "repository": { "type": "git", "url": "git+https://github.com/fakiolinho/jackline.git" },
+  "keywords": ["ai", "agents", "llm", "security", "budget"]
+}
