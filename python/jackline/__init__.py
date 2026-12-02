@@ -8,14 +8,35 @@ M2: hard budgets. Every effect reserves its worst-case cost (money, tokens,
 steps) before it runs and is refused if that doesn't fit. Sub-runs are carved
 from their parent's budget; deadlines and oversized tool results are enforced.
 
-Capabilities, data-flow labels and approvals arrive in M3–M4.
+M3: capabilities and data flow. Tools are called through capabilities that
+can only narrow; every value carries labels; reading a value raises the run's
+context label; every tool call is checked against a declarative policy.
+
+Approvals and crash-safe resume arrive in M4.
 See https://github.com/fakiolinho/jackline/tree/main/docs/spec
 """
 
-from . import journal, mock, models
+from . import journal, mcp, mock, models
+from .policy import (
+    LabelSpec,
+    Policy,
+    approve_if_untrusted,
+    at_least,
+    at_most,
+    equals,
+    fields,
+    no_flow,
+    one_of,
+    prefix,
+    readers,
+    requires_trusted,
+    trusted,
+    untrusted,
+)
 from ._jackline import __version__
 from ._run import (
     Budget,
+    Capability,
     EffectContext,
     Handle,
     Model,
@@ -31,7 +52,12 @@ from ._run import (
     user,
 )
 from .errors import (
+    ApprovalRequired,
     BudgetExceeded,
+    CapabilityError,
+    EndorsementFailed,
+    ManifestChanged,
+    PolicyViolation,
     ContextTooLarge,
     DeadlineExceeded,
     Divergence,
@@ -54,6 +80,22 @@ __all__ = [
     "SubRun",
     "RunResult",
     "Budget",
+    "Capability",
+    "Policy",
+    "LabelSpec",
+    "requires_trusted",
+    "no_flow",
+    "approve_if_untrusted",
+    "trusted",
+    "untrusted",
+    "fields",
+    "readers",
+    "at_most",
+    "at_least",
+    "one_of",
+    "equals",
+    "prefix",
+    "mcp",
     "Handle",
     "Tool",
     "tool",
@@ -78,4 +120,9 @@ __all__ = [
     "NoPrice",
     "ContextTooLarge",
     "OversizedInput",
+    "CapabilityError",
+    "ManifestChanged",
+    "PolicyViolation",
+    "ApprovalRequired",
+    "EndorsementFailed",
 ]

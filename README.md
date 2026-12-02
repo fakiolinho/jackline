@@ -9,7 +9,7 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 - **policy-checked on data flow:** untrusted or secret data can't reach the tools the policy forbids;
 - **journaled:** recorded before and after it runs, so runs can be resumed safely, audited and replayed as tests.
 
-> **Status: early prototype, milestone M2 of 5.** Recording, offline replay and hard budgets work. Permissions, data-flow labels and approvals are designed but not built yet. Not for production use.
+> **Status: early prototype, milestone M3 of 5.** Recording, offline replay, hard budgets, capabilities and data-flow policy work. Human approvals and crash-safe resume are designed but not built yet. Not for production use.
 
 ## What works today
 
@@ -52,7 +52,21 @@ result = await jl.start(agent, budget=jl.Budget(usd=2.00, minutes=5, steps=50))
 result.spent   # {"usd": 1.90, "input_tokens": 25200, "output_tokens": 84000, "steps": 27}
 ```
 
-Demos: `python examples/m1_replay_demo.py` and `python examples/m2_budget_demo.py` (no API key needed).
+### Capabilities and data-flow policy (M3)
+
+- **Tools are called through capabilities** that can only be narrowed: `run.grant(issue_refund).narrow(max_calls=1, args={"amount": jl.at_most(200)})`. Sub-agents get only the capabilities passed to them. `jl.start(grants=[...])` limits which tools a run may use at all.
+- **Every value carries a label:** trusted or untrusted, who may read it, tags such as `secret:payroll`, and where it came from. Tools declare their output's label; model output inherits the labels of everything the model read; a tool called with untrusted arguments returns untrusted data.
+- **Reading a value has consequences.** `run.reveal(handle)` raises the run's context label, so if your code branches on untrusted text, every later call carries that label. Passing a handle along without reading it keeps the context clean.
+- **A declarative policy is checked on every tool call:** `jl.requires_trusted(...)`, `jl.no_flow(...)`, `jl.approve_if_untrusted(...)`. Refusals explain which rule fired and trace the data back to its source. Policies export to a file for review.
+- **Checked endorsements:** `run.endorse(value, check=order_belongs_to, ...)` makes a value trusted only if a trusted verifier says so, and only that exact value.
+- **MCP tools are pinned when granted.** If a server later changes a tool's description or schema (a "rug pull"), calls are refused until it's granted again.
+- **Typed model output** with `run.llm(..., output=PydanticModel)`, using the provider's structured outputs.
+
+Run `python examples/m3_injection_demo.py` to watch a fully compromised model try four injection attacks on a refund agent. One genuine refund goes through; the other three are refused.
+
+**Honest limits:** Jackline is a library, so it can't stop your own code from calling an API directly (spec N1). Strict labels refuse some legitimate work: research on a similar design solved about half the tasks an undefended agent did (spec G4). Policy rules that ask for a human (`otherwise="approve"`) refuse until approvals arrive in M4. The MCP adapter has been tested against a fake session only.
+
+Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py` and `python examples/m3_injection_demo.py` (no API key needed).
 
 ### Developing
 
@@ -70,6 +84,7 @@ uv venv --python 3.12 && uv pip install maturin pytest pytest-asyncio pydantic a
 |---|---|
 | `crates/jackline-core` | Canonical encoding, journal entries and hash chain, price table, the run state machine |
 | `crates/jackline-budget` | The budget ledger (property-tested) |
+| `crates/jackline-policy` | Labels, policy rules and capability constraints |
 | `crates/jackline-journal` | SQLite journal store |
 | `crates/jackline-py` | Python binding (PyO3) |
 | `python/jackline` | The Python package |

@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use crate::canonical::{self, Digest};
 use crate::pricing::PriceBook;
 pub use jackline_budget::{CostVector, Limits};
+pub use jackline_policy::{Constraint, Finding, Label, LabelSpec, Policy, Readers, ValueLabels};
 
 /// Where an effect sits in the program: the task that issued it and its
 /// position within that task. Stable across runs, whatever order parallel
@@ -78,6 +79,9 @@ pub struct Refusal {
     pub needed: Option<u64>,
     #[serde(default)]
     pub available: Option<u64>,
+    /// For policy refusals: each rule that fired and why.
+    #[serde(default)]
+    pub findings: Vec<Finding>,
 }
 
 /// One record in a run's journal.
@@ -95,6 +99,11 @@ pub enum Entry {
         price_table: String,
         #[serde(default)]
         prices: PriceBook,
+        #[serde(default)]
+        policy: Policy,
+        /// Tools that may be granted (globs). `None`: any declared tool.
+        #[serde(default)]
+        allowed_tools: Option<Vec<String>>,
     },
     /// Written durably before the effect executes (spec G6).
     Intent {
@@ -112,6 +121,11 @@ pub enum Entry {
         /// The worst-case cost reserved before execution.
         #[serde(default)]
         cost_bound: CostVector,
+        /// The run's context label when the call was made (spec G4).
+        #[serde(default)]
+        call_label: Option<Label>,
+        #[serde(default)]
+        capability: Option<u32>,
     },
     Result {
         effect_id: u64,
@@ -125,6 +139,35 @@ pub enum Entry {
         /// A tool result too large to put into model context.
         #[serde(default)]
         oversized: bool,
+        /// The result's labels (spec G4).
+        #[serde(default)]
+        labels: Option<ValueLabels>,
+    },
+    GrantIssued {
+        capability: u32,
+        tool: String,
+        account: u32,
+        parent: Option<u32>,
+        max_calls: Option<u32>,
+        expires_ms: Option<u64>,
+        #[serde(default)]
+        constraints: std::collections::BTreeMap<String, Vec<Constraint>>,
+        manifest_digest: Option<String>,
+    },
+    /// Host code read a value; the account's context label rose to include it.
+    Reveal {
+        account: u32,
+        label: Label,
+    },
+    /// An explicit endorsement or declassification (spec G4).
+    Relabel {
+        account: u32,
+        /// `endorse` or `declassify`.
+        action: String,
+        reason: String,
+        evidence: Option<String>,
+        before: Label,
+        after: Label,
     },
     Refused {
         identity: CallIdentity,
@@ -219,13 +262,15 @@ mod tests {
                 budget: BudgetConfig::default(),
                 price_table: String::new(),
                 prices: PriceBook::default(),
+                policy: Policy::default(),
+                allowed_tools: None,
             },
         );
         let e1 = StoredEntry::new(
             "r",
             1,
             e0.hash,
-            Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!("hi") }, cost: CostVector::default(), overshoot: false, oversized: false },
+            Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!("hi") }, cost: CostVector::default(), overshoot: false, oversized: false, labels: None },
         );
         vec![e0, e1]
     }
@@ -245,7 +290,7 @@ mod tests {
     #[test]
     fn edited_entry_is_detected() {
         let mut entries = sample();
-        entries[1].entry = Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!("bye") }, cost: CostVector::default(), overshoot: false, oversized: false };
+        entries[1].entry = Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!("bye") }, cost: CostVector::default(), overshoot: false, oversized: false, labels: None };
         assert_eq!(verify_chain(&entries), Err(1));
     }
 
@@ -254,7 +299,7 @@ mod tests {
         // Regression: without serde_json's `float_roundtrip`, values like this
         // parsed back as a neighbouring f64 and broke the hash chain.
         for f in [0.09522146649246999_f64, 0.1 + 0.2, 1e-300, 1.7976931348623157e308, 1764667183.1234567] {
-            let entry = Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!(f) }, cost: CostVector::default(), overshoot: false, oversized: false };
+            let entry = Entry::Result { effect_id: 0, outcome: Outcome::Ok { value: json!(f) }, cost: CostVector::default(), overshoot: false, oversized: false, labels: None };
             let stored = StoredEntry::new("r", 0, [0; 32], entry);
             let text = serde_json::to_string(&stored.entry).unwrap();
             let back: Entry = serde_json::from_str(&text).unwrap();

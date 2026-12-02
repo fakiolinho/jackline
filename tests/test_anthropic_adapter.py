@@ -122,3 +122,34 @@ async def test_exact_token_counting_tightens_the_bound(fallbacks, expected):
     assert plain.counted[0] == {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "Hi"}], "system": "Be brief."}
     intent = next(e for e in jl.journal.entries("r", journal=db) if e["kind"] == "intent")
     assert intent["cost_bound"]["input_tokens"] == expected
+
+
+# ---------------------------------------------------------------- M3: structured output
+
+
+async def test_typed_output_uses_structured_outputs_and_validates():
+    from typing import Literal
+
+    from pydantic import BaseModel
+
+    class Triage(BaseModel):
+        category: Literal["refund", "other"]
+
+    class JsonMessages(FakeMessages):
+        async def create(self, **kwargs):
+            resp = await super().create(**kwargs)
+            resp.content = [SimpleNamespace(type="text", text='{"category": "refund"}')]
+            return resp
+
+    plain = JsonMessages()
+    client = SimpleNamespace(messages=plain, beta=SimpleNamespace(messages=JsonMessages()))
+    claude = jl.models.anthropic(client, fallbacks=None)
+
+    async def agent(run):
+        triage = await run.llm(claude, [jl.user("My order broke")], output=Triage)
+        return run.reveal(triage.category)
+
+    result = await jl.start(agent, run_id="r", journal=jl.journal.memory())
+    assert result.value == "refund", result.error
+    fmt = plain.calls[0]["output_config"]["format"]
+    assert fmt["type"] == "json_schema" and fmt["schema"]["additionalProperties"] is False

@@ -1,0 +1,170 @@
+"""Labels, policies and capability constraints (spec G3, G4).
+
+Everything here builds plain data that the Rust kernel enforces. Policies are
+declarative, so they can be exported for review and loaded back identically.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Literal
+
+__all__ = [
+    "readers",
+    "trusted",
+    "untrusted",
+    "fields",
+    "LabelSpec",
+    "Policy",
+    "requires_trusted",
+    "no_flow",
+    "approve_if_untrusted",
+    "at_most",
+    "at_least",
+    "one_of",
+    "equals",
+    "prefix",
+]
+
+
+# ---------------------------------------------------------------- readers and labels
+
+
+class readers:
+    """Who may receive a value."""
+
+    public: dict[str, Any] = {"kind": "public"}
+    private: dict[str, Any] = {"kind": "only", "principals": []}
+
+    @staticmethod
+    def only(*principals: str) -> dict[str, Any]:
+        return {"kind": "only", "principals": sorted(set(principals))}
+
+
+def _label(integrity: str, readers_: dict[str, Any], tags: Iterable[str]) -> dict[str, Any]:
+    return {"integrity": integrity, "readers": readers_, "tags": sorted(set(tags)), "sources": []}
+
+
+@dataclass(frozen=True)
+class LabelSpec:
+    """What a tool declares about its output. Trusted configuration (spec N10)."""
+
+    base: dict[str, Any]
+    fields: dict[str, dict[str, Any]] = field(default_factory=dict)
+    independent_of_args: bool = False
+
+    def to_kernel(self) -> dict[str, Any]:
+        return {"base": self.base, "fields": self.fields, "independent_of_args": self.independent_of_args}
+
+
+def trusted(readers: dict[str, Any] = readers.public, tags: Iterable[str] = (), independent_of_args: bool = False) -> LabelSpec:
+    """Output the agent may act on: from your own systems, or a verifier.
+
+    A result is never more trusted than the call that produced it: if the tool
+    is called with untrusted arguments, its result is untrusted too. Set
+    ``independent_of_args=True`` only for tools whose answer is reliable
+    whatever input they get, such as a check that an order belongs to a customer.
+    """
+    return LabelSpec(_label("trusted", readers, tags), independent_of_args=independent_of_args)
+
+
+def untrusted(readers: dict[str, Any] = readers.private, tags: Iterable[str] = ()) -> LabelSpec:
+    """Output from the outside world. The default for every tool."""
+    return LabelSpec(_label("untrusted", readers, tags))
+
+
+def fields(default: LabelSpec | None = None, **per_field: LabelSpec) -> LabelSpec:
+    """Different labels for different top-level fields of a structured result,
+    e.g. ``fields(customer_id=trusted(), body=untrusted())``."""
+    base = default or untrusted()
+    return LabelSpec(base.base, {k: v.base for k, v in per_field.items()}, base.independent_of_args)
+
+
+# ---------------------------------------------------------------- policies
+
+
+def requires_trusted(*tools: str, args: list[str] | None = None, otherwise: Literal["refuse", "approve"] = "refuse") -> dict[str, Any]:
+    """These tools may only be called from a trusted context. With ``args``,
+    those arguments must come from trusted data instead.
+
+    ``otherwise="approve"`` asks a human instead of refusing (approvals arrive
+    in M4; until then the call is refused with ``ApprovalRequired``).
+    Tool names may use ``*`` wildcards.
+    """
+    return {"rule": "requires_trusted", "tools": list(tools), "args": args, "otherwise": otherwise}
+
+
+def no_flow(tags: str, into: list[str], destination: str | None = None) -> dict[str, Any]:
+    """Values tagged ``tags`` (wildcards allowed, e.g. ``secret:*``) may not
+    flow into these ``tool.arg`` selectors, unless the value of the
+    ``destination`` argument is one of the value's permitted readers."""
+    return {"rule": "no_flow", "tags": tags, "into": list(into), "destination_arg": destination}
+
+
+def approve_if_untrusted(*tools: str) -> dict[str, Any]:
+    """Calls to these tools from an untrusted context need a human's approval."""
+    return {"rule": "approve_if_untrusted", "tools": list(tools)}
+
+
+@dataclass
+class Policy:
+    """A list of rules, evaluated by the kernel on every tool call.
+
+    Every rule is checked and the strictest outcome wins: refuse, then ask for
+    approval, then allow.
+    """
+
+    rules: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"rules": self.rules}
+
+    def export(self, path: str | Path) -> None:
+        """Write the policy for review. ``.yaml``/``.yml`` uses PyYAML if it is
+        installed; otherwise the file is JSON (which is also valid YAML)."""
+        path = Path(path)
+        if path.suffix in (".yaml", ".yml"):
+            try:
+                import yaml  # type: ignore[import-untyped]
+
+                path.write_text(yaml.safe_dump(self.to_dict(), sort_keys=False))
+                return
+            except ImportError:
+                pass
+        path.write_text(json.dumps(self.to_dict(), indent=2) + "\n")
+
+    @classmethod
+    def load(cls, path: str | Path) -> Policy:
+        text = Path(path).read_text()
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            import yaml  # type: ignore[import-untyped]
+
+            data = yaml.safe_load(text)
+        return cls(list(data.get("rules", [])))
+
+
+# ---------------------------------------------------------------- capability constraints
+
+
+def at_most(value: float) -> dict[str, Any]:
+    return {"op": "at_most", "value": value}
+
+
+def at_least(value: float) -> dict[str, Any]:
+    return {"op": "at_least", "value": value}
+
+
+def one_of(values: Iterable[Any]) -> dict[str, Any]:
+    return {"op": "one_of", "values": list(values)}
+
+
+def equals(value: Any) -> dict[str, Any]:
+    return {"op": "equals", "value": value}
+
+
+def prefix(value: str) -> dict[str, Any]:
+    return {"op": "prefix", "value": value}

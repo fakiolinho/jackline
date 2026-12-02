@@ -58,6 +58,9 @@ fn kind_name(entry: &Entry) -> &'static str {
         Entry::Refused { .. } => "refused",
         Entry::SubRunStarted { .. } => "sub_run_started",
         Entry::SubRunEnded { .. } => "sub_run_ended",
+        Entry::GrantIssued { .. } => "grant_issued",
+        Entry::Reveal { .. } => "reveal",
+        Entry::Relabel { .. } => "relabel",
         Entry::RunEnded { .. } => "run_ended",
     }
 }
@@ -122,9 +125,8 @@ mod tests {
     use super::*;
     use jackline_core::entry::verify_chain;
     use jackline_core::entry::BudgetConfig;
-    use jackline_core::kernel::CostRequest;
     use jackline_core::pricing::PriceBook;
-    use jackline_core::{EffectClass, EffectRequest, Kernel, Outcome, Proposal};
+    use jackline_core::{EffectRequest, Kernel, Outcome, Proposal};
     use serde_json::json;
     use std::sync::Arc;
 
@@ -137,19 +139,8 @@ mod tests {
 
         {
             let mut k = Kernel::new(Arc::new(SqliteStore::open(&path).unwrap()));
-            k.start_run("r", json!({"in": 1}), Some("git:abc".into()), 0, BudgetConfig::default(), PriceBook::default()).unwrap();
-            let req = EffectRequest {
-                task_path: "root".into(),
-                effect_kind: "tool".into(),
-                target: "search".into(),
-                args: json!({"q": "x"}),
-                effect_class: EffectClass::ReadOnly,
-                mocked: false,
-                account: 0,
-                cost: CostRequest::default(),
-                inputs: vec![],
-                now_ms: 0,
-            };
+            k.start_run("r", json!({"in": 1}), Some("git:abc".into()), 0, BudgetConfig::default(), PriceBook::default(), Default::default(), None).unwrap();
+            let req = EffectRequest::basic("root", "host", "search", json!({"q": "x"}));
             let Proposal::Allowed { effect_id, .. } = k.propose("r", req).unwrap() else { panic!() };
             k.complete("r", effect_id, Outcome::Ok { value: json!(["hit"]) }, None).unwrap();
             k.end_run("r", "completed", Some(json!("ok")), None).unwrap();

@@ -1,9 +1,9 @@
-"""Runs, handles, tools, budgets and the effect protocol.
+"""Runs, handles, tools, capabilities, budgets and the effect protocol.
 
 Every interaction with the outside world goes through ``Run``. Each one is
-proposed to the kernel, which checks it against the budget and records it.
-It runs only if allowed, and its outcome is recorded. In replay, nothing is
-executed: recorded outcomes (and recorded refusals) are returned instead.
+proposed to the kernel, which checks it (capability, policy, budget) and
+records it. It runs only if allowed, and its outcome is recorded with labels.
+In replay, nothing is executed: recorded outcomes (and refusals) are returned.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from typing import Any, Awaitable, Callable, Literal, TypeVar
 
 from . import _jackline
 from .errors import DeadlineExceeded, Divergence, EffectFailed, HandleMisuse, refused_error
+from .policy import LabelSpec, Policy, readers
 
 EffectClass = Literal["read_only", "idempotent", "irreversible"]
 T = TypeVar("T")
@@ -34,18 +35,22 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _refused(exc: _jackline.KernelRefused) -> Exception:
+    return refused_error(exc.args[1])
+
+
 # ---------------------------------------------------------------- values
 
 
-def _to_data(value: Any, run: Run | None = None, inputs: list[int] | None = None) -> Any:
-    """Convert a value to plain recordable data. Handles are resolved, and
-    their value IDs collected into ``inputs`` so the kernel knows what flows
-    into an effect."""
+def _to_data(value: Any, run: Run | None = None, inputs: list[list[Any]] | None = None) -> Any:
+    """Convert a value to plain recordable data. Handles are resolved, and a
+    reference to each is collected into ``inputs`` so the kernel knows what
+    flows into an effect."""
     if isinstance(value, Handle):
         if run is None or value._run._key != run._key:
             raise HandleMisuse("a handle can only be used inside the run that produced it")
         if inputs is not None:
-            inputs.append(value._value_id)
+            inputs.append(value._ref())
         return value._resolve()
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
@@ -64,11 +69,14 @@ def _to_data(value: Any, run: Run | None = None, inputs: list[int] | None = None
 
 
 class Handle:
-    """A value from the outside world, held by the kernel.
+    """A value from the outside world, held by the kernel with its labels.
 
-    Read it with ``run.reveal(handle)``. Pass it into prompts and tool
-    arguments without revealing it. Take parts of it with ``handle.field("x")``,
-    ``handle["x"]`` or ``handle.x``.
+    - Pass it into prompts and tool arguments **without revealing it**: its
+      label travels with it and your run's context stays clean.
+    - Take parts of it with ``handle.field("x")``, ``handle["x"]`` or ``handle.x``.
+    - Read it with ``run.reveal(handle)``. From then on, everything the run
+      does carries the handle's label, because your code may have been
+      steered by what it read (spec G4).
     """
 
     __slots__ = ("_run", "_value_id", "_path")
@@ -89,11 +97,26 @@ class Handle:
             raise AttributeError(name)
         return self.field(name)
 
-    def _resolve(self) -> Any:
-        value = self._run._kernel.reveal(self._run._key, self._value_id)
-        for key in self._path:
+    @property
+    def label(self) -> dict[str, Any]:
+        """This value's label: ``integrity``, ``readers``, ``tags``, ``sources``."""
+        return self._run._kernel.label(self._run._key, self._value_id, self._label_field())
+
+    def _label_field(self) -> str | None:
+        # Labels are kept per top-level field.
+        return self._path[0] if self._path and isinstance(self._path[0], str) else None
+
+    def _ref(self) -> list[Any]:
+        return [self._value_id, self._label_field()]
+
+    def _navigate(self, value: Any, start: int) -> Any:
+        for key in self._path[start:]:
             value = value[key]
         return value
+
+    def _resolve(self) -> Any:
+        """Read for the library itself (building a request). Labels are unchanged."""
+        return self._navigate(self._run._kernel.value(self._run._key, self._value_id), 0)
 
     def __repr__(self) -> str:
         path = "".join(f"[{k!r}]" for k in self._path)
@@ -163,7 +186,7 @@ def _cost_from_kernel(c: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------- tools
+# ---------------------------------------------------------------- tools and capabilities
 
 
 @dataclass
@@ -174,6 +197,9 @@ class Tool:
     effect: EffectClass
     ctx_param: str | None
     cost_usd: float = 0.0
+    output: LabelSpec | None = None
+    #: For tools with a manifest (MCP): returns the current manifest, for pinning.
+    manifest: Callable[[], dict[str, Any]] | None = None
 
     async def _invoke(self, kwargs: dict[str, Any], ctx: EffectContext) -> Any:
         if self.ctx_param:
@@ -183,6 +209,9 @@ class Tool:
             result = await result
         return result
 
+    def _manifest_digest(self) -> str | None:
+        return None if self.manifest is None else _jackline.manifest_digest(self.manifest())
+
 
 def tool(
     fn: Callable[..., Any] | None = None,
@@ -190,15 +219,16 @@ def tool(
     name: str | None = None,
     effect: EffectClass = "irreversible",
     cost: float = 0.0,
+    output: LabelSpec | None = None,
 ):
     """Declare a function as a tool.
 
-    ``effect`` says what happens if the call has to be repeated (spec G8):
-    ``read_only`` (safe to repeat), ``idempotent`` (safe with the same key) or
-    ``irreversible`` (the default, and the safe assumption).
-
-    ``cost`` is what one call costs in dollars (for example a paid API), and
-    counts against the run's money budget.
+    - ``effect``: what happens if the call has to be repeated (spec G8):
+      ``read_only`` (safe to repeat), ``idempotent`` (safe with the same key) or
+      ``irreversible`` (the default, and the safe assumption).
+    - ``cost``: dollars per call (for example a paid API), counted against the budget.
+    - ``output``: the label of what it returns. Default: ``jl.untrusted()``.
+      Use ``jl.trusted()`` for your own systems, ``jl.fields(...)`` for per-field labels.
     """
 
     if effect not in ("read_only", "idempotent", "irreversible"):
@@ -210,9 +240,40 @@ def tool(
             ann = param.annotation
             if ann is EffectContext or ann in ("EffectContext", "jl.EffectContext", "jackline.EffectContext"):
                 ctx_param = pname
-        return Tool(f, name or f.__name__, inspect.getdoc(f) or "", effect, ctx_param, cost)
+        return Tool(f, name or f.__name__, inspect.getdoc(f) or "", effect, ctx_param, cost, output)
 
     return wrap(fn) if fn is not None else wrap
+
+
+class Capability:
+    """Permission to call one tool, possibly narrowed (spec G3). Get one with
+    ``run.grant(tool)``; narrow it with ``.narrow(...)``. Narrowing can only
+    remove permissions: every ancestor's limits still apply."""
+
+    def __init__(self, run: Run, cap_id: int, tool_: Tool):
+        self._run = run
+        self.id = cap_id
+        self.tool = tool_
+
+    def narrow(
+        self,
+        *,
+        max_calls: int | None = None,
+        args: dict[str, dict[str, Any] | list[dict[str, Any]]] | None = None,
+        expires: float | None = None,
+    ) -> Capability:
+        """A narrower capability. ``args`` maps argument names to constraints,
+        e.g. ``{"amount": jl.at_most(200)}``. ``expires`` is in seconds."""
+        constraints = {k: (v if isinstance(v, list) else [v]) for k, v in (args or {}).items()}
+        expires_ms = None if expires is None else _now_ms() + round(expires * 1000)
+        try:
+            cap_id = self._run._kernel.narrow(self._run._key, self._run._account, self.id, max_calls, expires_ms, constraints)
+        except _jackline.KernelRefused as exc:
+            raise _refused(exc) from None
+        return Capability(self._run, cap_id, self.tool)
+
+    def __repr__(self) -> str:
+        return f"<jackline.Capability #{self.id} for {self.tool.name}>"
 
 
 # ---------------------------------------------------------------- models
@@ -258,6 +319,18 @@ class Model:
         raise NotImplementedError
 
 
+def _strict_schema(schema: Any) -> Any:
+    """JSON Schema for structured outputs: objects allow no extra properties."""
+    if isinstance(schema, dict):
+        out = {k: _strict_schema(v) for k, v in schema.items()}
+        if out.get("type") == "object":
+            out.setdefault("additionalProperties", False)
+        return out
+    if isinstance(schema, list):
+        return [_strict_schema(v) for v in schema]
+    return schema
+
+
 def user(content: Any) -> dict[str, Any]:
     return {"role": "user", "content": content}
 
@@ -292,6 +365,7 @@ class Run:
         self._account = account
         self._root_path = root_path
         self._counters: dict[str, int] = {}
+        self._implicit: dict[str, Capability] = {}
         self._ended = False
 
     # -- task paths
@@ -346,7 +420,11 @@ class Run:
         mocked: bool = False,
         cost: Callable[[], Awaitable[dict[str, Any]]] | None = None,
         usage: Callable[[Any], dict[str, Any] | None] | None = None,
-        inputs: list[int] | None = None,
+        inputs: list[list[Any]] | None = None,
+        capability: int | None = None,
+        arg_sources: dict[str, Any] | None = None,
+        output_label: LabelSpec | None = None,
+        manifest_digest: str | None = None,
     ) -> Handle:
         inputs = list(inputs or [])
         args = _to_data(args, self, inputs)
@@ -354,6 +432,7 @@ class Run:
         proposal = self._kernel.propose(
             self._key, self._path(), kind, target, args, effect_class, mocked,
             self._account, cost_req, inputs, _now_ms(),
+            capability, arg_sources, None if output_label is None else output_label.to_kernel(), manifest_digest,
         )
         if self._check(proposal):
             return Handle(self, proposal["value_id"])
@@ -376,56 +455,152 @@ class Run:
 
     def _sync_effect(self, target: str, produce: Callable[[], Any]) -> Any:
         proposal = self._kernel.propose(
-            self._key, self._path(), "host", target, {}, "read_only", False, self._account, None, [], _now_ms()
+            self._key, self._path(), "host", target, {}, "read_only", False, self._account, None, None, _now_ms()
         )
         if self._check(proposal):
-            return self._kernel.reveal(self._key, proposal["value_id"])
+            return self._kernel.value(self._key, proposal["value_id"])
         value = produce()
         self._finish(proposal, value)
         return value
 
-    # -- public API
+    # -- public API: models and tools
 
-    async def llm(self, model: Model, messages: list[dict[str, Any]], **options: Any) -> Handle:
-        """Call a model. Returns a handle to ``{"text", "stop_reason", "model", "usage", "raw"}``."""
-        # Handles in the prompt are resolved here; their IDs go to the kernel so
-        # it can check what flows into the model (oversized results, later labels).
-        inputs: list[int] = []
-        request = model.request(_to_data(messages, self, inputs), _to_data(options, self, inputs))
-        return await self._effect(
-            "llm", model.target, request,
-            lambda _ctx: model.execute(request), "read_only",
+    async def llm(self, model: Model, messages: list[dict[str, Any]], *, output: type | None = None, **options: Any) -> Handle:
+        """Call a model. Returns a handle to ``{"text", "stop_reason", "model", "usage", "raw"}``.
+
+        With ``output=SomePydanticModel``, the model must return that shape
+        (structured output), and the handle points at the validated object.
+        The result carries the labels of everything the model read (spec G4).
+        """
+        inputs: list[list[Any]] = []
+        data_options = _to_data(options, self, inputs)
+        if output is not None:
+            data_options["output_schema"] = _strict_schema(output.model_json_schema())
+        request = model.request(_to_data(messages, self, inputs), data_options)
+
+        async def execute(_ctx: EffectContext) -> dict[str, Any]:
+            result = await model.execute(request)
+            if output is not None:
+                parsed = result.get("parsed")
+                if parsed is None:
+                    parsed = json.loads(result.get("text") or "null")
+                result = {**result, "parsed": output.model_validate(parsed).model_dump(mode="json")}
+            return result
+
+        handle = await self._effect(
+            "llm", model.target, request, execute, "read_only",
             mocked=model.mocked,
             cost=lambda: model.cost_request(request),
             usage=model.usage,
             inputs=inputs,
         )
+        return handle.field("parsed") if output is not None else handle
 
-    async def call(self, tool_: Tool, /, **kwargs: Any) -> Handle:
-        """Call a tool. Arguments must be passed by keyword."""
-        if not isinstance(tool_, Tool):
-            raise TypeError("run.call() takes a tool declared with @jl.tool")
-        args = _to_data(kwargs, self)
+    def grant(self, tool_: Tool) -> Capability:
+        """Permission to call a tool (spec G3). Only tools allowed by
+        ``jl.start(grants=...)`` can be granted, and only by the top-level run;
+        sub-runs use the capabilities passed to them."""
+        try:
+            cap_id = self._kernel.grant(self._key, self._account, tool_.name, tool_._manifest_digest())
+        except _jackline.KernelRefused as exc:
+            raise _refused(exc) from None
+        return Capability(self, cap_id, tool_)
+
+    async def call(self, tool_or_cap: Tool | Capability, /, **kwargs: Any) -> Handle:
+        """Call a tool through a capability. Passing a tool grants it first.
+        Arguments must be passed by keyword. Each argument that is an
+        unmodified handle keeps its own label; anything else carries the
+        run's context label."""
+        if isinstance(tool_or_cap, Capability):
+            cap = tool_or_cap
+        elif isinstance(tool_or_cap, Tool):
+            cap = self._implicit.get(tool_or_cap.name)
+            if cap is None:
+                cap = self._implicit[tool_or_cap.name] = self.grant(tool_or_cap)
+        else:
+            raise TypeError("run.call() takes a tool declared with @jl.tool, or a capability")
+        tool_ = cap.tool
+
+        args: dict[str, Any] = {}
+        sources: dict[str, Any] = {}
+        for name, value in kwargs.items():
+            nested: list[list[Any]] = []
+            args[name] = _to_data(value, self, nested)
+            if isinstance(value, Handle):
+                sources[name] = {"bare": value._ref(), "nested": []}
+            elif nested:
+                sources[name] = {"bare": None, "nested": nested}
         usd_micros = round(tool_.cost_usd * 1_000_000)
 
         async def cost() -> dict[str, Any]:
             return {"usd_micros": usd_micros}
 
         return await self._effect(
-            "tool", tool_.name, kwargs, lambda ctx: tool_._invoke(dict(args), ctx), tool_.effect, cost=cost
+            "tool", tool_.name, args, lambda ctx: tool_._invoke(dict(args), ctx), tool_.effect,
+            cost=cost,
+            capability=cap.id,
+            arg_sources=sources,
+            output_label=tool_.output,
+            manifest_digest=tool_._manifest_digest(),
         )
 
-    def grant(self, tool_: Tool) -> Tool:
-        """Grant a tool to this run. (Every tool is allowed until capabilities arrive in M3.)"""
-        return tool_
+    # -- public API: labels
 
     def reveal(self, handle: Handle) -> Any:
-        """Read a handle's value as plain data."""
+        """Read a handle's value as plain data.
+
+        Revealing untrusted data makes every later call of this run carry that
+        label, because your code may now be steered by it (spec G4). Prefer
+        passing handles along unrevealed where you can.
+        """
         if not isinstance(handle, Handle):
             raise TypeError("run.reveal() takes a Handle")
         if handle._run._key != self._key:
             raise HandleMisuse("this handle belongs to a different run")
-        return handle._resolve()
+        field = handle._label_field()
+        value = self._kernel.reveal(self._key, self._account, handle._value_id, field)
+        return handle._navigate(value, 1 if field is not None else 0)
+
+    async def endorse(
+        self,
+        handle: Handle,
+        *,
+        reason: str,
+        check: Tool | Capability | None = None,
+        **check_args: Any,
+    ) -> Handle:
+        """Mark a value as trusted, after checking it (spec G4).
+
+        With ``check``, the tool is called with ``check_args`` (which may
+        include the handle) and must return ``True`` with a trusted label;
+        declare it ``output=jl.trusted(independent_of_args=True)``. Without
+        ``check``, your code vouches for the value. Either way, it's journaled.
+        """
+        evidence = None
+        if check is not None:
+            verdict = await self.call(check, **check_args)
+            if verdict._path:
+                raise TypeError("the check must return its verdict as a plain True or False")
+            evidence = verdict._value_id
+        field, rest = handle._label_field(), list(handle._path[1:] if handle._label_field() is not None else handle._path)
+        try:
+            vid = self._kernel.endorse(self._key, self._account, handle._value_id, field, rest, evidence, reason)
+        except _jackline.KernelRefused as exc:
+            raise _refused(exc) from None
+        return Handle(self, vid)
+
+    def declassify(self, handle: Handle, *, to: dict[str, Any] = readers.public, reason: str) -> Handle:
+        """Lower a value's sensitivity: set who may read it and drop its tags. Journaled."""
+        field, rest = handle._label_field(), list(handle._path[1:] if handle._label_field() is not None else handle._path)
+        vid = self._kernel.declassify(self._key, self._account, handle._value_id, field, rest, to, reason)
+        return Handle(self, vid)
+
+    @property
+    def context_label(self) -> dict[str, Any]:
+        """Everything this run's code has revealed, combined. Every tool call carries it."""
+        return self._kernel.account_status(self._key, self._account)["context"]
+
+    # -- public API: time and randomness
 
     def now(self) -> float:
         """The current time in seconds. Recorded, so replays see the same clock."""
@@ -454,7 +629,7 @@ class Run:
             tasks.append(asyncio.create_task(_as_coro(aw), context=ctx))
         return list(await asyncio.gather(*tasks))
 
-    # -- budgets
+    # -- public API: budgets and sub-runs
 
     @property
     def remaining(self) -> dict[str, Any]:
@@ -471,24 +646,29 @@ class Run:
         """What this run (or sub-run) has spent so far."""
         return _cost_from_kernel(self._kernel.account_status(self._key, self._account)["spent"])
 
-    def spawn(self, budget: Budget) -> SubRun:
-        """Start a sub-run with its own budget, carved from this run's.
+    def spawn(self, budget: Budget, grants: list[Capability] | None = None) -> SubRun:
+        """Start a sub-run with its own budget slice and only the capabilities
+        in ``grants`` (spec G2, G3).
 
         The sub-run can never spend more than its slice; whatever it doesn't
-        use returns when it ends. Use it with ``async with``, or call ``end()``.
-        Raises ``BudgetExceeded`` if the slice doesn't fit in what's left.
+        use returns when it ends. It starts with this run's context label.
+        Use it with ``async with``, or call ``end()``.
         """
         parent = self._path()
         n = self._next("spawn", parent)
+        caps = [c.id for c in grants or []]
         try:
-            account = self._kernel.spawn(self._key, parent, self._account, budget._to_kernel(_now_ms()))
+            account = self._kernel.spawn(self._key, parent, self._account, budget._to_kernel(_now_ms()), caps)
         except _jackline.KernelRefused as exc:
-            raise refused_error(exc.args[1]) from None
-        return SubRun(self, account, f"{parent}/s{n}")
+            raise _refused(exc) from None
+        child = SubRun(self, account, f"{parent}/s{n}")
+        for c in grants or []:
+            child._implicit[c.tool.name] = Capability(child, c.id, c.tool)
+        return child
 
 
 class SubRun(Run):
-    """A run inside a run, with its own budget slice."""
+    """A run inside a run, with its own budget slice and capabilities."""
 
     def __init__(self, parent: Run, account: int, root_path: str):
         super().__init__(parent._kernel, parent.run_id, parent._key, parent.mode, account, root_path)
@@ -580,19 +760,25 @@ async def start(
     journal: Any = "jackline.db",
     budget: Budget | None = None,
     prices: dict[str, dict[str, float]] | None = None,
+    policy: Policy | None = None,
+    grants: list[Tool | str] | None = None,
     code_version: str | None = None,
 ) -> RunResult:
     """Run an agent function, recording everything it does.
 
-    ``agent`` is ``async def agent(run, *args)``. Its arguments must be plain
-    data, so that a replay can call it again with the same input.
-
-    ``prices`` adds or overrides model prices in dollars per million tokens,
-    for example ``{"my-model": {"input": 1.0, "output": 4.0}}``.
+    - ``agent`` is ``async def agent(run, *args)``. Its arguments must be
+      plain data, so a replay can call it again with the same input.
+    - ``budget``: hard limits (``jl.Budget``).
+    - ``policy``: rules checked on every tool call (``jl.Policy``).
+    - ``grants``: the tools this run may use (tools or name patterns like
+      ``"search_*"``). ``None`` allows any tool declared with ``@jl.tool``.
+    - ``prices``: extra model prices in dollars per million tokens, e.g.
+      ``{"my-model": {"input": 1.0, "output": 4.0}}``.
     """
     kernel = _open(journal)
     run_id = run_id or f"run-{_uuid.uuid4().hex[:12]}"
     now = _now_ms()
+    allowed = None if grants is None else [g.name if isinstance(g, Tool) else str(g) for g in grants]
     kernel.start_run(
         run_id,
         {"args": _to_data(list(args))},
@@ -600,6 +786,8 @@ async def start(
         now,
         (budget or Budget())._to_kernel(now),
         prices,
+        None if policy is None else policy.to_dict(),
+        allowed,
     )
     return await _drive(kernel, Run(kernel, run_id, run_id, "live"), agent, list(args))
 
@@ -607,9 +795,9 @@ async def start(
 async def replay(agent: Callable[..., Awaitable[Any]], run_id: str, *, journal: Any = "jackline.db") -> RunResult:
     """Re-run a recorded run offline: zero model or tool calls.
 
-    Budget decisions are replayed from the recording, including refusals.
-    Raises ``Divergence`` at the first call that doesn't match the recording,
-    or at the end if recorded calls were never made or the result differs.
+    Budget and policy decisions are replayed from the recording, including
+    refusals. Raises ``Divergence`` at the first call that doesn't match the
+    recording, or at the end if recorded calls were never made or the result differs.
     """
     kernel = _open(journal)
     key = f"replay:{run_id}:{_uuid.uuid4().hex[:8]}"

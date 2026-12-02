@@ -5,8 +5,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use jackline_core::entry::{BudgetConfig, CostVector, Limits, Refusal};
-use jackline_core::kernel::{AccountStatus, CostRequest};
+use jackline_core::entry::{BudgetConfig, Constraint, CostVector, LabelSpec, Limits, Policy, Readers, Refusal};
+use jackline_core::kernel::{AccountStatus, ArgSource, CostRequest, InputRef, Narrowing};
 use jackline_core::pricing::{Price, PriceBook, Usage};
 use jackline_core::{
     canonical::hex, EffectClass, EffectRequest, Kernel as CoreKernel, KernelError, Outcome, Proposal, Replayed,
@@ -16,6 +16,8 @@ use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use std::collections::BTreeMap;
+
 use serde_json::{json, Map, Number, Value};
 
 create_exception!(_jackline, JacklineError, PyException, "Base class for Jackline errors.");
@@ -209,6 +211,39 @@ fn usage_from(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<(Usage, Option<
     Ok(Some((usage, v.get("served_model").and_then(|m| m.as_str()).map(str::to_owned))))
 }
 
+fn from_json<T: serde::de::DeserializeOwned>(v: Value, what: &str) -> PyResult<T> {
+    serde_json::from_value(v).map_err(|e| PyValueError::new_err(format!("invalid {what}: {e}")))
+}
+
+/// `[value_id, field or None]`
+fn input_ref(v: &Value) -> PyResult<InputRef> {
+    let bad = || PyValueError::new_err("a handle reference is [value_id, field or None]");
+    let arr = v.as_array().ok_or_else(bad)?;
+    let value_id = arr.first().and_then(|x| x.as_u64()).ok_or_else(bad)?;
+    let field = arr.get(1).and_then(|f| f.as_str()).map(str::to_owned);
+    Ok(InputRef { value_id, field })
+}
+
+fn input_refs(v: &Value) -> PyResult<Vec<InputRef>> {
+    v.as_array().map(|a| a.iter().map(input_ref).collect()).unwrap_or_else(|| Ok(vec![]))
+}
+
+/// `{arg: {"bare": ref or None, "nested": [ref, ...]}}`
+fn arg_sources_from(obj: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<String, ArgSource>> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = obj else { return Ok(out) };
+    let Value::Object(map) = to_json(obj)? else { return Ok(out) };
+    for (name, src) in map {
+        let bare = match src.get("bare") {
+            None | Some(Value::Null) => None,
+            Some(r) => Some(input_ref(r)?),
+        };
+        let nested = src.get("nested").map(input_refs).transpose()?.unwrap_or_default();
+        out.insert(name, ArgSource { bare, nested });
+    }
+    Ok(out)
+}
+
 fn cost_json(c: &CostVector) -> Value {
     json!({"usd_micros": c.usd_micros, "input_tokens": c.input_tokens, "output_tokens": c.output_tokens, "steps": c.steps})
 }
@@ -219,6 +254,7 @@ fn status_json(s: &AccountStatus) -> Value {
         "remaining": {"usd_micros": usd, "input_tokens": input, "output_tokens": output, "steps": steps},
         "spent": cost_json(&s.spent),
         "deadline_ms": s.deadline_ms,
+        "context": serde_json::to_value(&s.context).expect("labels serialize"),
     })
 }
 
@@ -251,7 +287,8 @@ impl Kernel {
         Ok(Self { inner: Mutex::new(CoreKernel::new(Arc::new(store))) })
     }
 
-    #[pyo3(signature = (run_id, input, code_version=None, now_ms=0, budget=None, prices=None))]
+    #[pyo3(signature = (run_id, input, code_version=None, now_ms=0, budget=None, prices=None, policy=None, allowed_tools=None))]
+    #[allow(clippy::too_many_arguments)]
     fn start_run(
         &self,
         py: Python<'_>,
@@ -261,11 +298,17 @@ impl Kernel {
         now_ms: u64,
         budget: Option<&Bound<'_, PyAny>>,
         prices: Option<&Bound<'_, PyAny>>,
+        policy: Option<&Bound<'_, PyAny>>,
+        allowed_tools: Option<Vec<String>>,
     ) -> PyResult<()> {
         let input = to_json(input)?;
         let budget = budget_from(budget)?;
         let prices = prices_from(prices)?;
-        py.detach(|| self.with(|k| k.start_run(run_id, input, code_version, now_ms, budget, prices)))
+        let policy: Policy = match policy {
+            Some(p) => from_json(to_json(p)?, "policy")?,
+            None => Policy::default(),
+        };
+        py.detach(|| self.with(|k| k.start_run(run_id, input, code_version, now_ms, budget, prices, policy, allowed_tools)))
     }
 
     /// Open a recorded run for replay under `replay_key`. Returns its recorded input.
@@ -276,7 +319,8 @@ impl Kernel {
 
     #[pyo3(signature = (
         run_id, task_path, effect_kind, target, args,
-        effect_class="irreversible", mocked=false, account=0, cost=None, inputs=Vec::new(), now_ms=0
+        effect_class="irreversible", mocked=false, account=0, cost=None, inputs=None, now_ms=0,
+        capability=None, arg_sources=None, output_label=None, manifest_digest=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn propose<'py>(
@@ -291,8 +335,12 @@ impl Kernel {
         mocked: bool,
         account: u32,
         cost: Option<&Bound<'_, PyAny>>,
-        inputs: Vec<u64>,
+        inputs: Option<&Bound<'_, PyAny>>,
         now_ms: u64,
+        capability: Option<u32>,
+        arg_sources: Option<&Bound<'_, PyAny>>,
+        output_label: Option<&Bound<'_, PyAny>>,
+        manifest_digest: Option<String>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let effect_class = EffectClass::parse(effect_class)
             .ok_or_else(|| PyValueError::new_err("effect_class must be read_only, idempotent or irreversible"))?;
@@ -305,7 +353,17 @@ impl Kernel {
             mocked,
             account,
             cost: cost_from(cost)?,
-            inputs,
+            inputs: match inputs {
+                Some(i) => input_refs(&to_json(i)?)?,
+                None => vec![],
+            },
+            arg_sources: arg_sources_from(arg_sources)?,
+            capability,
+            output_label: match output_label {
+                Some(o) if !o.is_none() => Some(from_json::<LabelSpec>(to_json(o)?, "output label")?),
+                _ => None,
+            },
+            manifest_digest,
             now_ms,
         };
         let proposal = py.detach(|| self.with(|k| k.propose(run_id, req)))?;
@@ -375,9 +433,104 @@ impl Kernel {
     }
 
     /// Start a sub-run carved from `parent`'s budget. Returns its account ID.
-    fn spawn(&self, py: Python<'_>, run_id: &str, task_path: &str, parent: u32, budget: &Bound<'_, PyAny>) -> PyResult<u32> {
+    #[pyo3(signature = (run_id, task_path, parent, budget, capabilities=Vec::new()))]
+    fn spawn(
+        &self,
+        py: Python<'_>,
+        run_id: &str,
+        task_path: &str,
+        parent: u32,
+        budget: &Bound<'_, PyAny>,
+        capabilities: Vec<u32>,
+    ) -> PyResult<u32> {
         let budget = budget_from(Some(budget))?;
-        py.detach(|| self.with(|k| k.spawn(run_id, task_path, parent, budget)))
+        py.detach(|| self.with(|k| k.spawn(run_id, task_path, parent, budget, &capabilities)))
+    }
+
+    /// Grant a tool. Returns the capability ID.
+    #[pyo3(signature = (run_id, account, tool, manifest_digest=None))]
+    fn grant(&self, py: Python<'_>, run_id: &str, account: u32, tool: &str, manifest_digest: Option<String>) -> PyResult<u32> {
+        py.detach(|| self.with(|k| k.grant(run_id, account, tool, manifest_digest)))
+    }
+
+    /// A narrower copy of a capability. `constraints` is `{arg: [constraint, ...]}`.
+    #[pyo3(signature = (run_id, account, capability, max_calls=None, expires_ms=None, constraints=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn narrow(
+        &self,
+        py: Python<'_>,
+        run_id: &str,
+        account: u32,
+        capability: u32,
+        max_calls: Option<u32>,
+        expires_ms: Option<u64>,
+        constraints: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<u32> {
+        let constraints: BTreeMap<String, Vec<Constraint>> = match constraints {
+            Some(c) => from_json(to_json(c)?, "constraints")?,
+            None => BTreeMap::new(),
+        };
+        let n = Narrowing { max_calls, expires_ms, constraints };
+        py.detach(|| self.with(|k| k.narrow(run_id, account, capability, n)))
+    }
+
+    /// Read a value as agent code: raises the account's context label (journaled).
+    #[pyo3(signature = (run_id, account, value_id, field=None))]
+    fn reveal<'py>(&self, py: Python<'py>, run_id: &str, account: u32, value_id: u64, field: Option<String>) -> PyResult<Bound<'py, PyAny>> {
+        let r = InputRef { value_id, field };
+        let value = py.detach(|| self.with(|k| k.reveal(run_id, account, &r)))?;
+        to_py(py, &value)
+    }
+
+    /// Read a value for the host library itself, without changing labels.
+    #[pyo3(signature = (run_id, value_id, field=None))]
+    fn value<'py>(&self, py: Python<'py>, run_id: &str, value_id: u64, field: Option<String>) -> PyResult<Bound<'py, PyAny>> {
+        let value = self.with(|k| k.value(run_id, &InputRef { value_id, field }))?;
+        to_py(py, &value)
+    }
+
+    #[pyo3(signature = (run_id, value_id, field=None))]
+    fn label<'py>(&self, py: Python<'py>, run_id: &str, value_id: u64, field: Option<String>) -> PyResult<Bound<'py, PyAny>> {
+        let label = self.with(|k| k.label(run_id, &InputRef { value_id, field }))?;
+        to_py(py, &serde_json::to_value(&label).expect("labels serialize"))
+    }
+
+    /// Endorse the value at `rest` (keys or indexes) inside `value_id[field]`.
+    #[pyo3(signature = (run_id, account, value_id, field, rest, evidence, reason))]
+    #[allow(clippy::too_many_arguments)]
+    fn endorse(
+        &self,
+        py: Python<'_>,
+        run_id: &str,
+        account: u32,
+        value_id: u64,
+        field: Option<String>,
+        rest: &Bound<'_, PyAny>,
+        evidence: Option<u64>,
+        reason: &str,
+    ) -> PyResult<u64> {
+        let r = InputRef { value_id, field };
+        let rest = to_json(rest)?.as_array().cloned().unwrap_or_default();
+        py.detach(|| self.with(|k| k.endorse(run_id, account, &r, &rest, evidence, reason)))
+    }
+
+    #[pyo3(signature = (run_id, account, value_id, field, rest, readers, reason))]
+    #[allow(clippy::too_many_arguments)]
+    fn declassify(
+        &self,
+        py: Python<'_>,
+        run_id: &str,
+        account: u32,
+        value_id: u64,
+        field: Option<String>,
+        rest: &Bound<'_, PyAny>,
+        readers: &Bound<'_, PyAny>,
+        reason: &str,
+    ) -> PyResult<u64> {
+        let readers: Readers = from_json(to_json(readers)?, "readers")?;
+        let r = InputRef { value_id, field };
+        let rest = to_json(rest)?.as_array().cloned().unwrap_or_default();
+        py.detach(|| self.with(|k| k.declassify(run_id, account, &r, &rest, readers, reason)))
     }
 
     /// End a sub-run. Returns what it spent.
@@ -392,10 +545,6 @@ impl Kernel {
         to_py(py, &status_json(&status))
     }
 
-    fn reveal<'py>(&self, py: Python<'py>, run_id: &str, value_id: u64) -> PyResult<Bound<'py, PyAny>> {
-        let value = self.with(|k| k.reveal(run_id, value_id))?;
-        to_py(py, &value)
-    }
 
     /// Finish a run. Returns what it spent in total.
     #[pyo3(signature = (run_id, status, output=None, error=None))]
@@ -436,10 +585,17 @@ impl Kernel {
     }
 }
 
+/// The canonical digest of a tool manifest (name, description, schema), for pinning.
+#[pyfunction]
+fn manifest_digest(manifest: &Bound<'_, PyAny>) -> PyResult<String> {
+    Ok(hex(&jackline_core::canonical::digest(&to_json(manifest)?)))
+}
+
 #[pymodule]
 fn _jackline(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add_class::<Kernel>()?;
+    m.add_function(wrap_pyfunction!(manifest_digest, m)?)?;
     m.add("JacklineError", py.get_type::<JacklineError>())?;
     m.add("Divergence", py.get_type::<Divergence>())?;
     m.add("RunExists", py.get_type::<RunExists>())?;

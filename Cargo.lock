@@ -258,6 +258,7 @@ version = "0.1.0-dev"
 dependencies = [
  "blake3",
  "jackline-budget",
+ "jackline-policy",
  "serde",
  "serde_json",
  "thiserror",
@@ -273,12 +274,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "jackline-policy"
+version = "0.1.0-dev"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jackline-py"
 version = "0.1.0-dev"
 dependencies = [
  "jackline-core",
  "jackline-journal",
  "pyo3",
+ "serde",
  "serde_json",
 ]
 

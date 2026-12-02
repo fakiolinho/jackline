@@ -20,6 +20,11 @@ __all__ = [
     "NoPrice",
     "ContextTooLarge",
     "OversizedInput",
+    "CapabilityError",
+    "ManifestChanged",
+    "PolicyViolation",
+    "ApprovalRequired",
+    "EndorsementFailed",
 ]
 
 
@@ -55,6 +60,7 @@ class Refused(JacklineError):
         self.dimension: str | None = refusal.get("dimension")
         self.needed: int | None = refusal.get("needed")
         self.available: int | None = refusal.get("available")
+        self.findings: list[dict[str, Any]] = refusal.get("findings") or []
         self.identity = identity
 
 
@@ -78,12 +84,46 @@ class OversizedInput(Refused):
     """A tool result larger than ``max_tool_result_tokens`` was passed to a model."""
 
 
+class CapabilityError(Refused):
+    """The tool wasn't granted, or the call is outside what its capability allows."""
+
+
+class ManifestChanged(CapabilityError):
+    """A pinned tool (for example from an MCP server) changed its name, description or schema."""
+
+
+class PolicyViolation(Refused):
+    """The policy refused the call. ``explain()`` says which rule and why."""
+
+    def explain(self) -> str:
+        lines = [self.message]
+        if self.findings:
+            lines.append("")
+            lines.append("To allow it: trust the data first (run.endorse with a check), get the value from a trusted")
+            lines.append("tool instead, or change the rule (for example otherwise='approve').")
+        return "\n".join(lines)
+
+
+class ApprovalRequired(PolicyViolation):
+    """The policy wants a human to approve this call. Approvals arrive in M4;
+    until then, the call is refused."""
+
+
+class EndorsementFailed(Refused):
+    """``run.endorse`` was refused: the check wasn't trusted, or didn't return True."""
+
+
 _BY_CODE = {
     "budget": BudgetExceeded,
     "deadline": DeadlineExceeded,
     "no_price": NoPrice,
     "context_too_large": ContextTooLarge,
     "oversized_input": OversizedInput,
+    "capability": CapabilityError,
+    "manifest_changed": ManifestChanged,
+    "policy": PolicyViolation,
+    "approval_required": ApprovalRequired,
+    "endorsement_failed": EndorsementFailed,
 }
 
 

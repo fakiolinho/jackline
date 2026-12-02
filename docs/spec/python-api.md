@@ -4,6 +4,8 @@
 **Date:** 2026-12-02
 **Builds on:** [`guarantees.md`](guarantees.md) (G1–G9, N1–N10, decisions D1–D5)
 
+> **Implementation status (M3).** Built: runs, replay, budgets and sub-runs, handles and labels, `reveal`, `endorse` and `declassify`, capabilities and `narrow`, policies, typed output, MCP pinning, mocks. Not yet: approvals and pausing (M4, until then `otherwise="approve"` refuses with `ApprovalRequired`), resume and in-doubt effects (M4), `run.agent()` tool loops, and the CLI (M5). Differences from this draft: `jl.no_flow(tags, into, destination="to")` names the destination argument directly; `run.endorse(value, check=tool, reason=..., **check_args)` passes the check's arguments as keywords; `jl.start(grants=None)` allows any tool declared with `@jl.tool`.
+
 This document shows what Jackline looks like to a Python developer. Every part of the API exists to deliver a guarantee from the spec. The table in section 12 maps each one.
 
 ## 1. Design principles

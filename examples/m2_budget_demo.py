@@ -31,7 +31,7 @@ async def stuck_agent(run: jl.Run) -> dict:
     calls = 0
 
     # A research sub-agent gets a fixed slice; whatever it doesn't use comes back.
-    async with run.spawn(jl.Budget(usd=0.25, steps=10)) as research:
+    async with run.spawn(jl.Budget(usd=0.25, steps=10), grants=[run.grant(paid_search)]) as research:
         for q in ["flights", "airports", "baggage", "visas", "weather", "hotels"]:
             try:
                 await research.call(paid_search, query=q)

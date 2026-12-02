@@ -90,6 +90,10 @@ class Anthropic(Model):
             req["system"] = "\n\n".join(system_parts)
         if self.fallbacks is not None:
             req["fallbacks"] = self.fallbacks
+        schema = options.pop("output_schema", None)
+        if schema is not None:
+            # Structured outputs: the model must return JSON matching the schema.
+            req["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
         req.update(options)
         return req
 

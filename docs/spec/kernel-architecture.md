@@ -144,6 +144,8 @@ struct Label {
 }
 ```
 
+**As built in M3:** labels live in their own crate, `jackline-policy`, with the rule engine and capability constraints. Per-field labels cover top-level fields only; deeper paths inherit their top-level field's label. `endorse` and `declassify` act on the exact path a handle points to, so endorsing `triage.order_id` never endorses `triage.category`. An early draft got this wrong, and it was caught in review before any test ran.
+
 **Joining two labels** takes the lower integrity, the intersection of readers, and the union of tags and sources. Structured values carry a **label tree** that mirrors their shape, so each field of a `Triage` or `Ticket` has its own label.
 
 **Labelling a result on `complete`:**
@@ -319,7 +321,7 @@ Each milestone ends with something demonstrable.
 |---|---|---|
 | **M1. Journal and replay** ✅ | `jackline-core`, `jackline-journal`, identity, digests, SQLite store, `propose/complete`, Python `jl.start` with one model adapter | A recorded agent replays offline with zero calls; changing one call raises `Divergence`. **Done 2026-12-02** (`examples/m1_replay_demo.py`) |
 | **M2. Budgets** ✅ | `jackline-budget`, pricing, sub-runs, deadlines | Fuzzed ledger invariant holds; a runaway loop stops before its budget. **Done 2026-12-02** (`examples/m2_budget_demo.py`) |
-| **M3. Capabilities and labels** | grants, `narrow`, MCP pinning, handles, `reveal`, context label, policy IR | The injected-refund example from the API doc is refused; AgentDojo runs end to end |
+| **M3. Capabilities and labels** ✅ | grants, `narrow`, MCP pinning, handles, `reveal`, context label, policy IR | The injected-refund example from the API doc is refused. **Done 2026-12-02** (`examples/m3_injection_demo.py`). AgentDojo moved to M5: it needs real model calls and a sizable integration |
 | **M4. Approvals and resume** | approvals, pausing, effect classes, in-doubt handling, `reconcile`, code versions | Crash/resume/budget-stop demo with zero duplicate payments |
 | **M5. Alpha** | CLI, docs written for LLMs (`llms.txt`), AgentDojo numbers against FIDES, wheels for all platforms | The alpha release bar in the spec is met |
 
