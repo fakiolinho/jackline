@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/jackline-core", "crates/jackline-journal", "crates/jackline-py"]
+exclude = ["name-reservation"]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/fakiolinho/jackline"

@@ -119,7 +119,8 @@ call identity = task path + sequence number within that task
 
 - **Task paths come from the Python layer.** It keeps the current path in a `contextvars` variable, which asyncio tasks inherit. `run.gather(a, b, c)` gives its branches the paths `…/n/0`, `…/n/1` and `…/n/2` by position, so the paths stay the same however the branches finish.
 - **The payload digest** is a BLAKE3 hash of the effect's canonical encoding: its kind, target, capability and arguments. Handle arguments are encoded by the digest of their value plus their label, so changing either changes the digest. The digest is computed *before* secrets are redacted for storage, so redaction never causes false divergence (borrowed from Nudge).
-- **Canonical encoding** uses deterministic CBOR (RFC 8949, section 4.2) so the same data always hashes the same, in Rust, Python and later Node. Golden test fixtures check this across languages (borrowed from Nudge).
+- **Canonical encoding** uses deterministic CBOR (RFC 8949, section 4.2) so the same data always hashes the same, in Rust, Python and later Node. Golden test fixtures check this across languages (borrowed from Nudge). One deliberate difference from RFC 8949's preferred form: non-integer numbers are always encoded as 64-bit floats, never shortened, which keeps encoders in other languages trivial.
+- **Floats must round-trip exactly** through the stored JSON, or the hash chain breaks. M1 found this the hard way: `serde_json`'s default float parser is fast but not exact, so the kernel enables its `float_roundtrip` feature, with a regression test.
 
 **On resume or replay, `propose` looks the identity up in the journal:**
 
@@ -261,14 +262,15 @@ trait JournalStore {
 | `jackline` (crates.io) | The kernel as a Rust library, and the `jackline` CLI | cargo |
 | `jackline` (npm), later | napi-rs binding over the same kernel | napi-rs |
 
-**Rust workspace layout:**
+**Rust workspace layout** (as built in M1; the entry format and `JournalStore` trait live in `jackline-core` so the state machine can use them without a circular dependency):
 
 ```text
 crates/
-  jackline-core      types, labels, values, identity, canonical encoding, the run state machine
-  jackline-budget    the ledger
-  jackline-policy    rule IR, evaluator, widening comparison, YAML export
-  jackline-journal   entry format, hash chain, JournalStore trait, SQLite store
+  jackline-core      types, labels, values, identity, canonical encoding, journal entries,
+                     hash chain, JournalStore trait, the run state machine
+  jackline-budget    the ledger                                        (M2)
+  jackline-policy    rule IR, evaluator, widening comparison, YAML export (M3)
+  jackline-journal   the SQLite store
   jackline-pricing   versioned price tables and token-bound helpers (data, updated often)
   jackline-py        PyO3 binding
   jackline-cli       runs / show / explain / replay / verify / diff / snapshot
@@ -311,7 +313,7 @@ Each milestone ends with something demonstrable.
 
 | Milestone | Scope | Done when |
 |---|---|---|
-| **M1. Journal and replay** | `jackline-core`, `jackline-journal`, identity, digests, SQLite store, `propose/complete`, Python `jl.start` with one model adapter | A recorded agent replays offline with zero calls; changing one call raises `Divergence` |
+| **M1. Journal and replay** ✅ | `jackline-core`, `jackline-journal`, identity, digests, SQLite store, `propose/complete`, Python `jl.start` with one model adapter | A recorded agent replays offline with zero calls; changing one call raises `Divergence`. **Done 2026-12-02** (`examples/m1_replay_demo.py`) |
 | **M2. Budgets** | `jackline-budget`, pricing, sub-runs, deadlines | Fuzzed ledger invariant holds; a runaway loop stops before its budget |
 | **M3. Capabilities and labels** | grants, `narrow`, MCP pinning, handles, `reveal`, context label, policy IR | The injected-refund example from the API doc is refused; AgentDojo runs end to end |
 | **M4. Approvals and resume** | approvals, pausing, effect classes, in-doubt handling, `reconcile`, code versions | Crash/resume/budget-stop demo with zero duplicate payments |

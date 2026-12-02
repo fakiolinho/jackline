@@ -1,1 +1,9 @@
 .DS_Store
+target/
+.venv/
+__pycache__/
+*.so
+*.db
+*.db-wal
+*.db-shm
+.pytest_cache/

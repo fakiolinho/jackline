@@ -9,7 +9,53 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 - **policy-checked on data flow:** untrusted or secret data can't reach the tools the policy forbids;
 - **journaled:** recorded before and after it runs, so runs can be resumed safely, audited and replayed as tests.
 
-> **Status: planning.** No code yet. This repository holds the research and the specification that the code will be built against.
+> **Status: early prototype, milestone M1 of 5.** Recording and offline replay work. Budgets, permissions, data-flow labels and approvals are designed but not built yet. Not for production use.
+
+## What works today (M1)
+
+- **Every effect is journaled before it runs.** LLM calls, tool calls, clock reads and random numbers go through the Rust kernel. Each intent is written durably to a hash-chained SQLite journal before the call is allowed.
+- **Any recorded run replays offline** with zero model or tool calls, and returns the same result.
+- **Changes are caught.** If the agent's code makes a different call, skips one or returns something else, replay raises `Divergence` naming the exact call and showing both versions.
+- **Parallel calls replay correctly** in any completion order (`run.gather`).
+- **Edited journals are detected** through the hash chain.
+- **An Anthropic adapter** uses your own `anthropic` client, with server-side refusal fallbacks on by default.
+
+```python
+import jackline as jl
+
+@jl.tool(effect="read_only")
+async def lookup_order(order_id: str) -> dict: ...
+
+async def agent(run: jl.Run, order_id: str):
+    order = await run.call(lookup_order, order_id=order_id)
+    reply = await run.llm(model, [jl.user(order)])
+    return run.reveal(reply.text)
+
+result = await jl.start(agent, "1042", run_id="t-77", journal="runs.db")
+again  = await jl.replay(agent, "t-77", journal="runs.db")   # no network, same result
+```
+
+Run the full demo with `python examples/m1_replay_demo.py`.
+
+### Developing
+
+Requires Rust (stable) and [uv](https://docs.astral.sh/uv/).
+
+```bash
+uv venv --python 3.12 && uv pip install maturin pytest pytest-asyncio pydantic anthropic
+```
+
+```bash
+.venv/bin/maturin develop --uv && .venv/bin/pytest && cargo test --workspace --exclude jackline-py
+```
+
+| Path | Contents |
+|---|---|
+| `crates/jackline-core` | Canonical encoding, journal entries and hash chain, the run state machine |
+| `crates/jackline-journal` | SQLite journal store |
+| `crates/jackline-py` | Python binding (PyO3) |
+| `python/jackline` | The Python package |
+| `tests/`, `examples/` | Python tests and demos |
 
 ## What's here
 
