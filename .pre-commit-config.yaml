@@ -43,7 +43,7 @@ repos:
         name: actionlint (GitHub Actions workflows)
         entry: actionlint
         language: python
-        additional_dependencies: [actionlint-py==1.7.12.25]
+        additional_dependencies: [actionlint-py==1.7.12.25, shellcheck-py==0.11.0.1]
         files: ^\.github/workflows/
       - id: cargo-fmt
         name: cargo fmt

@@ -23,6 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          version: "0.13.1" # pinned: resolving "latest" can time out
       - name: Docs
         run: uvx --with-requirements docs/requirements.txt mkdocs build --strict --site-dir site
       - name: llms.txt for coding agents

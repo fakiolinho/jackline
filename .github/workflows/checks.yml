@@ -28,6 +28,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          version: "0.13.1" # pinned: resolving "latest" can time out
       - name: pre-commit (rustfmt, clippy, ruff, taplo, prettier, hygiene)
         run: uvx pre-commit run --all-files --show-diff-on-failure
 
@@ -59,6 +61,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          version: "0.13.1" # pinned: resolving "latest" can time out
       - name: Build the extension
         run: |
           uv venv --python ${{ matrix.python }}
@@ -75,6 +79,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          version: "0.13.1" # pinned: resolving "latest" can time out
       - run: uvx --with-requirements docs/requirements.txt mkdocs build --strict
 
   # One status to require in branch protection.
