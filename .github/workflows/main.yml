@@ -1,0 +1,23 @@
+# A push to main runs every check, then deploys the documentation site and the
+# package index to GitHub Pages. Nothing deploys unless all checks pass.
+name: Main
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+
+  deploy:
+    name: Deploy docs and package index
+    needs: checks
+    uses: ./.github/workflows/site.yml
+    permissions:
+      contents: read
+      pages: write
+      id-token: write

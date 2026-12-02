@@ -1,0 +1,89 @@
+# Every check a change must pass. Runs on pull requests, and is reused by the
+# main-branch and release workflows before anything is deployed or published.
+name: Checks
+
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Formatters and linters
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10
+      - name: pre-commit (rustfmt, clippy, ruff, taplo, prettier, hygiene)
+        run: uvx pre-commit run --all-files --show-diff-on-failure
+
+  rust:
+    name: Rust tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --exclude jackline-py
+
+  python:
+    name: Python tests (${{ matrix.os }}, ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.11" }
+          - { os: ubuntu-latest, python: "3.13" }
+          - { os: macos-latest, python: "3.12" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10
+      - name: Build the extension
+        run: |
+          uv venv --python ${{ matrix.python }}
+          uv pip install maturin pytest pytest-asyncio pydantic anthropic
+          .venv/bin/maturin develop --uv
+      - name: Tests
+        run: .venv/bin/pytest -q
+      - name: Demos
+        run: for demo in examples/*.py; do echo "== $demo"; .venv/bin/python "$demo"; done
+
+  docs:
+    name: Docs build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uvx --with-requirements docs/requirements.txt mkdocs build --strict
+
+  # One status to require in branch protection.
+  all-checks:
+    name: All checks passed
+    if: always()
+    needs: [lint, rust, python, docs]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any check failed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
