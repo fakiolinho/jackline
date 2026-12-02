@@ -7,6 +7,7 @@ and sends it with the developer's own client.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from ._run import Model
@@ -16,6 +17,19 @@ __all__ = ["Model", "Anthropic", "anthropic", "ModelRefused"]
 # Models that accept server-side refusal fallbacks (`fallbacks="default"`).
 _FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"}
 _FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+
+def _api_message(m: dict[str, Any]) -> dict[str, Any]:
+    """Tool results must be text for the Messages API."""
+    content = m.get("content")
+    if not isinstance(content, list):
+        return m
+    blocks = []
+    for b in content:
+        if isinstance(b, dict) and b.get("type") == "tool_result" and not isinstance(b.get("content"), str):
+            b = {**b, "content": json.dumps(b.get("content"), ensure_ascii=False)}
+        blocks.append(b)
+    return {**m, "content": blocks}
 
 
 class ModelRefused(Exception):
@@ -84,7 +98,7 @@ class Anthropic(Model):
         req: dict[str, Any] = {
             "model": self.model,
             "max_tokens": options.pop("max_tokens", self.max_tokens),
-            "messages": rest,
+            "messages": [_api_message(m) for m in rest],
         }
         if system_parts:
             req["system"] = "\n\n".join(system_parts)
@@ -108,11 +122,16 @@ class Anthropic(Model):
         if response.stop_reason == "refusal":
             raise ModelRefused(f"{response.model} declined the request")
         text = "".join(block.text for block in response.content if block.type == "text")
+        # Passed back unchanged on the next turn, thinking blocks included.
+        content = [b.model_dump(mode="json", exclude_none=True) if hasattr(b, "model_dump") else dict(vars(b)) for b in response.content]
+        tool_calls = [{"id": b.id, "name": b.name, "input": b.input} for b in response.content if b.type == "tool_use"]
         return {
             "text": text,
             "stop_reason": response.stop_reason,
             "model": response.model,
             "usage": raw.get("usage"),
+            "content": content,
+            "tool_calls": tool_calls,
             "raw": raw,
         }
 

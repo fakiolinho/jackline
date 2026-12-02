@@ -14,6 +14,7 @@ __all__ = [
     "JournalTampered",
     "EffectFailed",
     "HandleMisuse",
+    "StepLimit",
     "Refused",
     "BudgetExceeded",
     "DeadlineExceeded",
@@ -47,6 +48,10 @@ class EffectFailed(JacklineError):
         self.identity = identity
 
 
+class StepLimit(JacklineError):
+    """``run.agent()`` reached ``max_steps`` while the model was still calling tools."""
+
+
 class HandleMisuse(JacklineError, TypeError):
     """A handle was used as if it were a plain value. Use ``run.reveal(handle)``."""
 
@@ -65,6 +70,8 @@ class Refused(JacklineError):
         self.needed: int | None = refusal.get("needed")
         self.available: int | None = refusal.get("available")
         self.findings: list[dict[str, Any]] = refusal.get("findings") or []
+        #: What to tell a model about this refusal: fixed text, never the arguments.
+        self.model_message: str = refusal.get("model_message") or "Refused: that action isn't allowed."
         self.identity = identity
 
 

@@ -31,7 +31,9 @@ create_exception!(_jackline, CodeChanged, JacklineError, "The run was recorded w
 create_exception!(_jackline, RunFinished, JacklineError, "The run already finished and can't be resumed.");
 
 fn refusal_json(r: &Refusal) -> Value {
-    serde_json::to_value(r).expect("refusals serialize")
+    let mut v = serde_json::to_value(r).expect("refusals serialize");
+    v["model_message"] = Value::String(jackline_core::kernel::model_message(&r.code).into());
+    v
 }
 
 fn to_py_err(e: KernelError) -> PyErr {
@@ -387,7 +389,8 @@ impl Kernel {
     #[pyo3(signature = (
         run_id, task_path, effect_kind, target, args,
         effect_class="irreversible", mocked=false, account=0, cost=None, inputs=None, now_ms=0,
-        capability=None, arg_sources=None, output_label=None, manifest_digest=None, host_approval=false
+        capability=None, arg_sources=None, output_label=None, manifest_digest=None, host_approval=false,
+        proposed_by=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn propose<'py>(
@@ -409,6 +412,7 @@ impl Kernel {
         output_label: Option<&Bound<'_, PyAny>>,
         manifest_digest: Option<String>,
         host_approval: bool,
+        proposed_by: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let effect_class = EffectClass::parse(effect_class)
             .ok_or_else(|| PyValueError::new_err("effect_class must be read_only, idempotent or irreversible"))?;
@@ -433,6 +437,10 @@ impl Kernel {
             },
             manifest_digest,
             host_approval,
+            proposed_by: match proposed_by {
+                Some(p) if !p.is_none() => Some(input_ref(&to_json(p)?)?),
+                _ => None,
+            },
             now_ms,
         };
         let proposal = py.detach(|| self.with(|k| k.propose(run_id, req)))?;

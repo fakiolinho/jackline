@@ -14,6 +14,7 @@ import dataclasses
 import inspect
 import json
 import random as _random
+import re
 import subprocess
 import time
 import uuid as _uuid
@@ -22,7 +23,7 @@ from typing import Any, Awaitable, Callable, Literal, TypeVar
 
 from . import _jackline
 from .approvals import ApprovalRequest, Approver, Receipt, _ask
-from .errors import DeadlineExceeded, Divergence, EffectFailed, HandleMisuse, refused_error
+from .errors import DeadlineExceeded, Divergence, EffectFailed, HandleMisuse, Refused, StepLimit, refused_error
 from .policy import LabelSpec, Policy, readers
 
 EffectClass = Literal["read_only", "idempotent", "irreversible"]
@@ -236,6 +237,25 @@ class Tool:
     def _manifest_digest(self) -> str | None:
         return None if self.manifest is None else _jackline.manifest_digest(self.manifest())
 
+    def input_schema(self) -> dict[str, Any]:
+        """JSON Schema for the tool's arguments, shown to models in ``run.agent()``."""
+        if self.manifest is not None:
+            return self.manifest().get("input_schema") or {"type": "object"}
+        params = {n: p for n, p in inspect.signature(self.fn).parameters.items() if n != self.ctx_param}
+        try:
+            from pydantic import create_model
+
+            fields = {
+                n: (p.annotation if p.annotation is not inspect.Parameter.empty else Any,
+                    ... if p.default is inspect.Parameter.empty else p.default)
+                for n, p in params.items()
+            }
+            schema = create_model(f"{self.name}_args", **fields).model_json_schema()
+            schema.pop("title", None)
+            return schema
+        except ImportError:
+            return {"type": "object", "properties": {n: {} for n in params}, "required": list(params)}
+
 
 def tool(
     fn: Callable[..., Any] | None = None,
@@ -365,6 +385,13 @@ def _strict_schema(schema: Any) -> Any:
     return schema
 
 
+def _tool_result(tool_use_id: str, content: Any, is_error: bool) -> dict[str, Any]:
+    block = {"type": "tool_result", "tool_use_id": tool_use_id, "content": content}
+    if is_error:
+        block["is_error"] = True
+    return block
+
+
 def user(content: Any) -> dict[str, Any]:
     return {"role": "user", "content": content}
 
@@ -375,6 +402,9 @@ def assistant(content: Any) -> dict[str, Any]:
 
 def system(content: Any) -> dict[str, Any]:
     return {"role": "system", "content": content}
+
+
+_system_message = system
 
 
 # ---------------------------------------------------------------- runs
@@ -462,6 +492,7 @@ class Run:
         manifest_digest: str | None = None,
         host_approval: bool = False,
         reconcile: Callable[..., Any] | None = None,
+        proposed_by: list[Any] | None = None,
     ) -> Handle:
         inputs = list(inputs or [])
         args = _to_data(args, self, inputs)
@@ -470,7 +501,7 @@ class Run:
             self._key, self._path(), kind, target, args, effect_class, mocked,
             self._account, cost_req, inputs, _now_ms(),
             capability, arg_sources, None if output_label is None else output_label.to_kernel(), manifest_digest,
-            host_approval,
+            host_approval, proposed_by,
         )
         proposal = await self._settle(proposal, args, reconcile)
         if self._check(proposal):
@@ -574,12 +605,72 @@ class Run:
         Arguments must be passed by keyword. Each argument that is an
         unmodified handle keeps its own label; anything else carries the
         run's context label."""
+        return await self._call(tool_or_cap, kwargs, None)
+
+    async def agent(
+        self,
+        model: Model,
+        prompt: str | Handle | list[dict[str, Any]],
+        *,
+        tools: list[Tool | Capability] = (),  # type: ignore[assignment]
+        max_steps: int = 10,
+        system: str | None = None,
+        **options: Any,
+    ) -> Handle:
+        """A tool-using loop: the model calls tools until it answers.
+
+        Every call the model proposes goes through the kernel like any other,
+        but it carries the label of everything the model has read (spec G4):
+        a model that read an attacker's email can't trigger a tool your
+        policy reserves for trusted decisions. When a call is refused, the
+        model is told so in fixed words that never repeat the arguments.
+        Returns a handle to the final reply. Raises ``StepLimit`` after
+        ``max_steps`` model calls.
+        """
+        caps = [t if isinstance(t, Capability) else self._capability(t) for t in tools]
+        by_name: dict[str, Capability] = {}
+        defs = []
+        for cap in caps:
+            name = re.sub(r"[^a-zA-Z0-9_-]", "_", cap.tool.name)[:64]
+            by_name[name] = cap
+            defs.append({"name": name, "description": cap.tool.description or cap.tool.name, "input_schema": cap.tool.input_schema()})
+        messages: list[dict[str, Any]] = list(prompt) if isinstance(prompt, list) else [user(prompt)]
+        if system is not None:
+            messages.insert(0, _system_message(system))
+        for _ in range(max_steps):
+            reply = await self.llm(model, messages, tools=defs, **options) if defs else await self.llm(model, messages, **options)
+            calls = reply._resolve().get("tool_calls") or []
+            if not calls:
+                return reply
+            messages.append(assistant(reply.content))
+            results = []
+            for call in calls:
+                cap = by_name.get(call["name"])
+                if cap is None:
+                    results.append(_tool_result(call["id"], "Refused: that tool isn't available.", True))
+                    continue
+                try:
+                    out = await self._call(cap, dict(call.get("input") or {}), reply)
+                    results.append(_tool_result(call["id"], out, False))
+                except Refused as exc:
+                    results.append(_tool_result(call["id"], exc.model_message, True))
+                except EffectFailed as exc:
+                    # Only the error type: the message may contain outside content.
+                    results.append(_tool_result(call["id"], f"The tool failed ({exc.error_type}).", True))
+            messages.append(user(results))
+        raise StepLimit(f"run.agent() made {max_steps} model calls and the model was still calling tools")
+
+    def _capability(self, tool_: Tool) -> Capability:
+        cap = self._implicit.get(tool_.name)
+        if cap is None:
+            cap = self._implicit[tool_.name] = self.grant(tool_)
+        return cap
+
+    async def _call(self, tool_or_cap: Tool | Capability, kwargs: dict[str, Any], proposed_by: Handle | None) -> Handle:
         if isinstance(tool_or_cap, Capability):
             cap = tool_or_cap
         elif isinstance(tool_or_cap, Tool):
-            cap = self._implicit.get(tool_or_cap.name)
-            if cap is None:
-                cap = self._implicit[tool_or_cap.name] = self.grant(tool_or_cap)
+            cap = self._capability(tool_or_cap)
         else:
             raise TypeError("run.call() takes a tool declared with @jl.tool, or a capability")
         tool_ = cap.tool
@@ -607,6 +698,7 @@ class Run:
             manifest_digest=tool_._manifest_digest(),
             host_approval=cap.host_approval,
             reconcile=tool_.reconcile,
+            proposed_by=None if proposed_by is None else proposed_by._ref(),
         )
 
     # -- public API: labels

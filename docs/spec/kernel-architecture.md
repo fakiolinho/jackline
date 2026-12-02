@@ -280,7 +280,8 @@ crates/
   jackline-journal   the SQLite store
   jackline-pricing   versioned price tables and token-bound helpers (data, updated often)
   jackline-py        PyO3 binding
-  jackline-cli       runs / show / explain / replay / verify / diff / snapshot
+  (CLI)              built in Python instead (python/jackline/cli.py): replay and verify must
+                     import and re-run the user's agent code. `diff` and `snapshot` aren't built yet.
 python/jackline/     the pure-Python package
 ```
 
@@ -324,7 +325,7 @@ Each milestone ends with something demonstrable.
 | **M2. Budgets** ✅ | `jackline-budget`, pricing, sub-runs, deadlines | Fuzzed ledger invariant holds; a runaway loop stops before its budget. **Done 2026-12-02** (`examples/m2_budget_demo.py`) |
 | **M3. Capabilities and labels** ✅ | grants, `narrow`, MCP pinning, handles, `reveal`, context label, policy IR | The injected-refund example from the API doc is refused. **Done 2026-12-02** (`examples/m3_injection_demo.py`). AgentDojo moved to M5: it needs real model calls and a sizable integration |
 | **M4. Approvals and resume** ✅ | approvals, pausing, effect classes, in-doubt handling, `reconcile`, code versions | Crash/resume/budget-stop demo with zero duplicate payments. **Done 2026-12-02** (`examples/m4_crash_resume_demo.py`, with a real process kill) |
-| **M5. Alpha** | CLI, docs written for LLMs (`llms.txt`), AgentDojo numbers against FIDES, wheels for all platforms | The alpha release bar in the spec is met |
+| **M5. Alpha** (in progress) | CLI, docs written for LLMs (`llms.txt`), AgentDojo numbers against FIDES, wheels for all platforms | The alpha release bar in the spec is met. **Done:** `run.agent()`, the CLI, `llms.txt`, CI with wheel builds. **Open:** AgentDojo numbers ([plan](../benchmarks/agentdojo-plan.md), needs an OK to spend), a real-API test, a PyPI release |
 
 ## 15. Open questions
 

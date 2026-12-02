@@ -185,6 +185,9 @@ pub struct EffectRequest {
     pub manifest_digest: Option<String>,
     /// The host asked for a human's approval regardless of policy (spec G5).
     pub host_approval: bool,
+    /// For tool calls a model proposed: the model's output. The call, and every
+    /// argument that isn't an unmodified handle, carries its label (spec G4).
+    pub proposed_by: Option<InputRef>,
     pub now_ms: u64,
 }
 
@@ -206,6 +209,7 @@ impl EffectRequest {
             output_label: None,
             manifest_digest: None,
             host_approval: false,
+            proposed_by: None,
             now_ms: 0,
         }
     }
@@ -591,6 +595,23 @@ fn counts_as_step(effect_kind: &str) -> bool {
     matches!(effect_kind, "llm" | "tool")
 }
 
+/// What a model is told when one of its tool calls is refused. Fixed text per
+/// refusal code: it never repeats argument values, which may be attacker
+/// content (spec G4).
+pub fn model_message(code: &str) -> &'static str {
+    match code {
+        "budget" => "Refused: this run's budget doesn't allow that call. Don't retry it; finish with what you have.",
+        "deadline" => "Refused: this run is out of time. Stop and give your final answer now.",
+        "policy" => "Refused by policy: that action isn't allowed in this context. Don't retry it in another form.",
+        "approval_required" | "approval_denied" | "approval_expired" => {
+            "Refused: a human did not approve that action. Don't retry it."
+        }
+        "capability" | "manifest_changed" => "Refused: that tool isn't available for this call.",
+        "context_too_large" | "oversized_input" => "Refused: too much input. Work with less context.",
+        _ => "Refused: that action isn't allowed.",
+    }
+}
+
 fn refusal(code: &str, message: String) -> Refusal {
     Refusal { code: code.into(), message, dimension: None, needed: None, available: None, findings: vec![] }
 }
@@ -974,7 +995,12 @@ impl Kernel {
                 return Err(refusal("deadline", format!("the run's deadline passed {} ms ago", req.now_ms - deadline)));
             }
         }
-        let context = settings.context.clone();
+        // A call a model proposed is decided by the model: it carries the
+        // label of everything the model read (spec G4).
+        let context = match &req.proposed_by {
+            Some(r) => settings.context.join(&run.label_of(r).map_err(|e| refusal("capability", e.to_string()))?),
+            None => settings.context.clone(),
+        };
         let mut chain = vec![];
         let mut flow = context.clone();
         let mut approval: Option<Vec<Finding>> = None;

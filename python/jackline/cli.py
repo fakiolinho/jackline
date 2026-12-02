@@ -1,0 +1,316 @@
+"""The ``jackline`` command line.
+
+    jackline runs                    list runs in a journal
+    jackline show RUN                a run's timeline
+    jackline explain RUN CALL        why a call was allowed or refused (CALL like root#3)
+    jackline replay module:agent RUN replay a run offline; exit 1 on divergence
+    jackline verify module:agent     replay every finished run; for CI
+    jackline check PATH...           best-effort lint for agent code
+
+Every command takes ``--journal`` (default ``jackline.db``) and ``--json``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import asyncio
+import importlib
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import journal as _journal
+from ._run import replay as _replay
+from .errors import Divergence, JacklineError
+
+# ---------------------------------------------------------------- helpers
+
+
+def _emit(data: Any, as_json: bool, render) -> None:
+    if as_json:
+        print(json.dumps(data, indent=2, ensure_ascii=False, default=str))
+    else:
+        render(data)
+
+
+def _short(v: Any, n: int = 70) -> str:
+    s = json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _identity(e: dict[str, Any]) -> str:
+    i = e.get("identity")
+    return f"{i['task_path']}#{i['seq']}" if isinstance(i, dict) else ""
+
+
+def _usd(micros: int | None) -> str:
+    return "—" if micros is None else f"${micros / 1e6:.4f}"
+
+
+def _summary(run_id: str, entries: list[dict[str, Any]]) -> dict[str, Any]:
+    ended = [e for e in entries if e["kind"] == "run_ended"]
+    resumed_after = entries and entries[-1]["kind"] == "resumed"
+    status = ended[-1]["status"] if ended and not resumed_after else ("crashed or running" if not ended else "resumed")
+    spent = ended[-1].get("spent", {}).get("usd_micros") if ended else None
+    return {
+        "run_id": run_id,
+        "status": status,
+        "effects": sum(1 for e in entries if e["kind"] == "intent"),
+        "refusals": sum(1 for e in entries if e["kind"] == "refused"),
+        "approvals": sum(1 for e in entries if e["kind"] == "approval_requested"),
+        "spent_usd_micros": spent,
+        "started_at_ms": entries[0].get("started_at_ms"),
+    }
+
+
+def _load_agent(spec: str):
+    if ":" not in spec:
+        raise SystemExit("agent must be given as module:function, e.g. myapp.agents:support")
+    module, attr = spec.split(":", 1)
+    sys.path.insert(0, str(Path.cwd()))
+    obj = importlib.import_module(module)
+    for part in attr.split("."):
+        obj = getattr(obj, part)
+    return obj
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_runs(args: argparse.Namespace) -> int:
+    rows = [_summary(r, _journal.entries(r, journal=args.journal)) for r in _journal.runs(journal=args.journal)]
+
+    def render(rows):
+        if not rows:
+            print("No runs in this journal.")
+            return
+        print(f"{'RUN':<28} {'STATUS':<20} {'CALLS':>5} {'REFUSED':>7} {'SPENT':>10}")
+        for r in rows:
+            print(f"{r['run_id']:<28} {r['status']:<20} {r['effects']:>5} {r['refusals']:>7} {_usd(r['spent_usd_micros']):>10}")
+
+    _emit(rows, args.json, render)
+    return 0
+
+
+def _describe(e: dict[str, Any]) -> str:
+    k = e["kind"]
+    if k == "run_started":
+        lim = (e.get("budget") or {}).get("limits") or {}
+        budget = ", ".join(f"{d}={v}" for d, v in lim.items() if v is not None) or "no budget"
+        return f"started ({budget}; code {e.get('code_version') or '—'})"
+    if k == "intent":
+        return f"{_identity(e):<12} {e['effect_kind']:<5} {e['target']}({_short(e['args'], 50)})  reserved {_usd(e['cost_bound']['usd_micros'])}"
+    if k == "result":
+        out = e["outcome"]
+        what = _short(out.get("value"), 50) if out["status"] == "ok" else f"error {out.get('error_type')}: {_short(out.get('message'), 40)}"
+        flag = "  ⚠ overshoot" if e.get("overshoot") else ""
+        return f"effect {e['effect_id']:<5} → {what}  cost {_usd(e['cost']['usd_micros'])}{flag}"
+    if k == "refused":
+        return f"{_identity(e):<12} REFUSED {e['target']} [{e['refusal']['code']}] {e['refusal']['message'].splitlines()[0]}"
+    if k == "approval_requested":
+        return f"{_identity(e):<12} approval requested for {e['target']}"
+    if k == "approval_decided":
+        return f"{_identity(e):<12} {'approved' if e['approved'] else 'denied'} by {e.get('by') or '—'}"
+    if k == "in_doubt_resolved":
+        return f"{_identity(e):<12} in-doubt call settled: {'it happened' if e['committed'] else 'it did not happen'} ({e.get('by') or '—'})"
+    if k == "reveal":
+        return f"host read a value → context now includes [{e['label']['integrity']}, from {', '.join(e['label'].get('sources') or []) or '—'}]"
+    if k == "relabel":
+        return f"{e['action']}: {e.get('reason', '')}"
+    if k == "grant_issued":
+        return f"capability {e['capability']} for {e['tool']}" + (f" (narrowed from {e['parent']})" if e.get("parent") is not None else "")
+    if k == "sub_run_started":
+        return f"{_identity(e):<12} sub-run {e['account']} started"
+    if k == "sub_run_ended":
+        return f"sub-run {e['account']} ended, spent {_usd(e['spent']['usd_micros'])}"
+    if k == "resumed":
+        return f"resumed (code {e.get('code_version') or '—'}{', CHANGED' if e.get('code_changed') else ''})"
+    if k == "run_ended":
+        return f"ended: {e['status']}, spent {_usd((e.get('spent') or {}).get('usd_micros'))}" + (f" — {e['error']}" if e.get("error") else "")
+    return k
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    entries = _journal.entries(args.run, journal=args.journal)
+
+    def render(entries):
+        for e in entries:
+            print(f"{e['seq']:>4}  {e['kind']:<19} {_describe(e)}")
+
+    _emit(entries, args.json, render)
+    return 0
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    entries = _journal.entries(args.run, journal=args.journal)
+    related = [e for e in entries if _identity(e) == args.call]
+    effect_ids = {e["effect_id"] for e in related if e["kind"] == "intent"}
+    related += [e for e in entries if e["kind"] == "result" and e["effect_id"] in effect_ids]
+    related.sort(key=lambda e: e["seq"])
+    if not related:
+        print(f"No call {args.call} in run {args.run}. Calls look like root#3 or root/0/1#0; see `jackline show {args.run}`.")
+        return 1
+
+    def render(related):
+        for e in related:
+            print(f"#{e['seq']} {e['kind']}")
+            if e["kind"] == "intent":
+                print(f"  {e['effect_kind']} {e['target']}  class={e['effect_class']}  key={e['idempotency_key']}")
+                print(f"  args: {_short(e['args'], 200)}")
+                if e.get("call_label"):
+                    cl = e["call_label"]
+                    print(f"  decided in context: {cl['integrity']}, from {', '.join(cl.get('sources') or []) or 'the host'}")
+                print(f"  reserved: {_usd(e['cost_bound']['usd_micros'])}, {e['cost_bound']['input_tokens']} in / {e['cost_bound']['output_tokens']} out tokens")
+            elif e["kind"] == "result":
+                labels = e.get("labels") or {}
+                base = labels.get("base") or {}
+                print(f"  outcome: {_short(e['outcome'], 200)}")
+                print(f"  label: {base.get('integrity', '—')}, from {', '.join(base.get('sources') or []) or '—'}")
+                print(f"  cost: {_usd(e['cost']['usd_micros'])}{'  (OVERSHOOT)' if e.get('overshoot') else ''}")
+            elif e["kind"] == "refused":
+                print("  " + e["refusal"]["message"].replace("\n", "\n  "))
+            elif e["kind"] == "approval_requested":
+                print("  " + e["summary"].rstrip().replace("\n", "\n  "))
+            else:
+                print(f"  {_describe(e)}")
+
+    _emit(related, args.json, render)
+    return 0
+
+
+def _replay_one(agent, run_id: str, journal: str) -> dict[str, Any]:
+    try:
+        result = asyncio.run(_replay(agent, run_id, journal=journal))
+        return {"run_id": run_id, "ok": True, "status": result.status}
+    except Divergence as exc:
+        return {"run_id": run_id, "ok": False, "divergence": str(exc)}
+    except JacklineError as exc:
+        return {"run_id": run_id, "ok": False, "error": str(exc)}
+
+
+def cmd_replay(args: argparse.Namespace) -> int:
+    out = _replay_one(_load_agent(args.agent), args.run, args.journal)
+
+    def render(o):
+        print(f"✅ {o['run_id']} replayed offline ({o['status']}), no model or tool calls" if o["ok"] else f"❌ {o['run_id']}: {o.get('divergence') or o.get('error')}")
+
+    _emit(out, args.json, render)
+    return 0 if out["ok"] else 1
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    agent = _load_agent(args.agent)
+    results = []
+    for run_id in _journal.runs(journal=args.journal):
+        if _summary(run_id, _journal.entries(run_id, journal=args.journal))["status"] in ("completed", "failed"):
+            results.append(_replay_one(agent, run_id, args.journal))
+    bad = [r for r in results if not r["ok"]]
+
+    def render(results):
+        for r in results:
+            print(("✅ " if r["ok"] else "❌ ") + r["run_id"] + ("" if r["ok"] else f": {r.get('divergence') or r.get('error')}"))
+        print(f"\n{len(results) - len(bad)}/{len(results)} runs replay cleanly")
+
+    _emit(results, args.json, render)
+    return 1 if bad else 0
+
+
+# ---------------------------------------------------------------- check
+
+_NONDETERMINISTIC = {
+    ("time", "time"): "use run.now()",
+    ("time", "monotonic"): "use run.now()",
+    ("datetime", "now"): "use run.now()",
+    ("datetime", "utcnow"): "use run.now()",
+    ("uuid", "uuid4"): "use run.uuid()",
+    ("os", "urandom"): "use run.random() or run.uuid()",
+    ("asyncio", "gather"): "use run.gather() so parallel calls replay correctly",
+}
+_UNMEDIATED_MODULES = {"requests", "httpx", "urllib", "aiohttp", "subprocess", "socket"}
+
+
+def _check_file(path: Path) -> list[dict[str, Any]]:
+    tree = ast.parse(path.read_text(), filename=str(path))
+    findings = []
+
+    def is_agent(fn: ast.AST) -> bool:
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not fn.args.args:
+            return False
+        first = fn.args.args[0]
+        ann = ast.unparse(first.annotation) if first.annotation else ""
+        return first.arg == "run" or ann.endswith("Run")
+
+    for fn in ast.walk(tree):
+        if not is_agent(fn):
+            continue
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Call):
+                continue
+            name = ast.unparse(node.func)
+            parts = name.split(".")
+            if len(parts) >= 2 and (parts[-2], parts[-1]) in _NONDETERMINISTIC:
+                findings.append({"file": str(path), "line": node.lineno, "call": name, "advice": _NONDETERMINISTIC[(parts[-2], parts[-1])]})
+            elif parts[0] == "random" and len(parts) == 2:
+                findings.append({"file": str(path), "line": node.lineno, "call": name, "advice": "use run.random()"})
+            elif parts[0] in _UNMEDIATED_MODULES:
+                findings.append({"file": str(path), "line": node.lineno, "call": name,
+                                 "advice": "calls the outside world without Jackline (spec N1); wrap it in a @jl.tool"})
+            elif name.endswith("messages.create"):
+                findings.append({"file": str(path), "line": node.lineno, "call": name,
+                                 "advice": "calls a model directly; use run.llm() so it is budgeted, labelled and recorded"})
+    return findings
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    files: list[Path] = []
+    for p in map(Path, args.paths):
+        files += sorted(p.rglob("*.py")) if p.is_dir() else [p]
+    findings = [f for path in files for f in _check_file(path)]
+
+    def render(findings):
+        for f in findings:
+            print(f"{f['file']}:{f['line']}: {f['call']} — {f['advice']}")
+        print(f"{len(findings)} finding{'s' if len(findings) != 1 else ''} in {len(files)} file{'s' if len(files) != 1 else ''} (best-effort: this can't see everything)")
+
+    _emit(findings, args.json, render)
+    return 1 if findings else 0
+
+
+# ---------------------------------------------------------------- main
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="jackline", description="Inspect, replay and check Jackline runs.")
+    parser.add_argument("--journal", default="jackline.db", help="journal file (default: jackline.db)")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("runs", help="list runs").set_defaults(fn=cmd_runs)
+    p = sub.add_parser("show", help="a run's timeline")
+    p.add_argument("run")
+    p.set_defaults(fn=cmd_show)
+    p = sub.add_parser("explain", help="why a call was allowed or refused")
+    p.add_argument("run")
+    p.add_argument("call", help="the call's identity, like root#3")
+    p.set_defaults(fn=cmd_explain)
+    p = sub.add_parser("replay", help="replay a run offline")
+    p.add_argument("agent", help="module:function")
+    p.add_argument("run")
+    p.set_defaults(fn=cmd_replay)
+    p = sub.add_parser("verify", help="replay every finished run (for CI)")
+    p.add_argument("agent", help="module:function")
+    p.set_defaults(fn=cmd_verify)
+    p = sub.add_parser("check", help="lint agent code for non-determinism and unmediated calls")
+    p.add_argument("paths", nargs="+")
+    p.set_defaults(fn=cmd_check)
+    args = parser.parse_args(argv)
+    try:
+        return args.fn(args)
+    except JacklineError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

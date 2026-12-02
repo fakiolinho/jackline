@@ -63,6 +63,7 @@ from .errors import (
     ApprovalRequired,
     CodeChanged,
     RunFinished,
+    StepLimit,
     BudgetExceeded,
     CapabilityError,
     EndorsementFailed,
@@ -149,4 +150,5 @@ __all__ = [
     "ApprovalExpired",
     "CodeChanged",
     "RunFinished",
+    "StepLimit",
 ]

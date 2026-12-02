@@ -8,7 +8,7 @@ from typing import Any, Iterable
 
 from ._run import Model
 
-__all__ = ["MockModel", "model"]
+__all__ = ["MockModel", "model", "tool_call"]
 
 
 class MockModel(Model):
@@ -43,6 +43,15 @@ class MockModel(Model):
         if isinstance(response, str):
             response = {"text": response, "stop_reason": "end_turn"}
         response = dict(response)
+        calls = response.get("tool_calls") or []
+        response.setdefault("tool_calls", calls)
+        response.setdefault(
+            "content",
+            ([{"type": "text", "text": response["text"]}] if response.get("text") else [])
+            + [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": c.get("input", {})} for c in calls],
+        )
+        response.setdefault("stop_reason", "tool_use" if calls else "end_turn")
+        response.setdefault("text", "")
         response.setdefault("model", self.price_key or self.target)
         response.setdefault("raw", None)
         if "usage" not in response:
@@ -60,3 +69,11 @@ class MockModel(Model):
 
 def model(responses: Iterable[Any], name: str = "mock", price_as: str | None = None, max_tokens: int = 1024) -> MockModel:
     return MockModel(responses, name, price_as, max_tokens)
+
+
+_ids = iter(range(1, 1_000_000))
+
+
+def tool_call(name: str, text: str = "", **input: Any) -> dict[str, Any]:
+    """A scripted reply in which the model calls one tool."""
+    return {"text": text, "tool_calls": [{"id": f"toolu_mock_{next(_ids)}", "name": name, "input": input}]}

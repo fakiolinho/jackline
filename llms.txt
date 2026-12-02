@@ -1,0 +1,132 @@
+# Jackline
+
+> A safety line for AI agents. A Python library with a Rust kernel. Every LLM call, tool call, approval and sub-agent goes through the kernel, which enforces budgets, capabilities, data-flow policy and human approvals, and writes a hash-chained journal so runs can be replayed offline and resumed safely after a crash. Status: early prototype (milestone 5 of 5 in progress). Not for production use.
+
+Install from source: `uv venv && uv pip install maturin && maturin develop`. Import as `import jackline as jl`. Everything is async.
+
+## The shape of a Jackline program
+
+```python
+import anthropic
+import jackline as jl
+
+claude = jl.models.anthropic(anthropic.AsyncAnthropic(), model="claude-opus-5-5")
+
+@jl.tool(effect="read_only")                     # read_only | idempotent | irreversible (default)
+async def search_docs(query: str) -> list[str]:
+    """Search the docs."""                         # the docstring is what the model sees
+    ...
+
+async def agent(run: jl.Run, question: str) -> str:  # first parameter is always the run
+    reply = await run.agent(claude, question, tools=[search_docs], max_steps=8)
+    return run.reveal(reply.text)
+
+result = await jl.start(agent, "How do I rotate a key?", budget=jl.Budget(usd=0.50, minutes=2))
+result.status, result.value, result.spent        # "completed", "...", {"usd": 0.01, ...}
+```
+
+## Rules an agent function must follow
+
+- Everything that touches the world goes through `run`: `run.llm`, `run.call`, `run.agent`, `run.now()`, `run.random()`, `run.uuid()`, `run.gather(...)`. Never call `time.time()`, `random`, `uuid4()`, `requests`, `asyncio.gather` or a model SDK directly inside an agent function: replay will fail with `jl.Divergence`. Run `jackline check PATH` to find these.
+- Agent arguments must be plain data (dict, list, str, int, float, bool, None). Close over models and clients instead of passing them as arguments.
+- Results are `jl.Handle`s, not values. Use `handle.field`, `handle["x"]` or `handle.x` to take parts; pass handles into prompts and tool arguments as they are; call `run.reveal(handle)` only when your code must read the value. `str(handle)` and `if handle:` raise `jl.HandleMisuse`.
+- Revealing untrusted data makes every later call of the run carry that label. Prefer passing handles along unrevealed.
+
+## Calls
+
+```python
+reply = await run.llm(model, [jl.system("Be brief."), jl.user(text_or_handle)])   # handle to {"text", "stop_reason", ...}
+triage = await run.llm(model, [jl.user(ticket.body)], output=TriagePydanticModel)  # typed output
+order = await run.call(get_order, order_id="1042")            # tool: keyword arguments only
+a, b = await run.gather(run.call(search, q="a"), run.call(search, q="b"))
+answer = await run.agent(model, "prompt", tools=[search, cap], max_steps=10)  # tool-using loop
+```
+
+## Budgets (hard limits; worst case reserved before every call)
+
+```python
+jl.Budget(usd=2.0, input_tokens=..., output_tokens=..., steps=50, minutes=5,
+          context_tokens=100_000, max_tool_result_tokens=20_000, approvals=3)
+run.remaining   # {"usd": 1.2, "steps": 40, "seconds": 210.0, ...}
+async with run.spawn(jl.Budget(usd=0.25), grants=[run.grant(search)]) as child:   # carved from the parent
+    await child.call(search, q="x")
+```
+Refusals raise `jl.BudgetExceeded` (or `DeadlineExceeded`, `ContextTooLarge`, `OversizedInput`, `NoPrice`). Unknown models need `jl.start(..., prices={"model": {"input": 1.0, "output": 4.0}})` (dollars per million tokens).
+
+## Tools, capabilities and labels
+
+```python
+@jl.tool(effect="irreversible", cost=0.02,                  # dollars per call
+         output=jl.untrusted(),                             # default; or jl.trusted(), jl.fields(a=jl.trusted(), b=jl.untrusted())
+         reconcile=check_payment)                           # irreversible tools: see "Resume"
+def pay(invoice: int, amount: float, ctx: jl.EffectContext) -> dict:
+    return bank.pay(amount, idempotency_key=ctx.idempotency_key)
+
+cap = run.grant(pay).narrow(max_calls=1, args={"amount": jl.at_most(200)}, expires=60)
+await run.call(cap, invoice=7, amount=30.0)
+await run.call(cap.requiring_approval(), invoice=8, amount=50.0)   # always ask a human
+```
+`jl.start(..., grants=[search, "read_*"])` limits which tools a run may use; sub-runs use only the capabilities passed to them. Constraint helpers: `jl.at_most`, `jl.at_least`, `jl.one_of`, `jl.equals`, `jl.prefix`. Readers: `jl.readers.public`, `jl.readers.private`, `jl.readers.only("alice@corp.com")`. A trusted tool called with untrusted arguments returns untrusted data, unless declared `jl.trusted(independent_of_args=True)` (for verifiers).
+
+```python
+order_id = await run.endorse(triage.order_id, check=order_belongs_to,
+                             order_id=triage.order_id, customer_id=ticket.customer_id,
+                             reason="order belongs to the logged-in customer")
+public = run.declassify(report, to=jl.readers.public, reason="approved for publication")
+```
+
+## Policy (checked on every tool call)
+
+```python
+policy = jl.Policy([
+    jl.requires_trusted("issue_refund", otherwise="approve"),        # untrusted context → ask a human
+    jl.requires_trusted("issue_refund", args=["amount", "order_id"]), # untrusted values → always refuse
+    jl.no_flow("secret:*", into=["send_email.body"], destination="to"),
+    jl.approve_if_untrusted("send_*"),
+])
+policy.export("policy.yaml"); jl.Policy.load("policy.yaml")
+```
+Refusals raise `jl.PolicyViolation` (`.explain()`), `jl.CapabilityError`, `jl.ApprovalRequired`, `jl.ApprovalDenied`, `jl.EndorsementFailed`, `jl.ManifestChanged`.
+
+## Approvals
+
+```python
+def approver(req: jl.ApprovalRequest):      # req.summary is written by the kernel, never the model
+    return jl.approve(by="alice")             # or jl.deny("reason"), or jl.pause()
+
+result = await jl.start(agent, policy=policy, approver=approver)
+paused = await jl.start(agent, policy=policy, approver=jl.approvals.pause())   # status "paused"
+done = await jl.resume(agent, paused.run_id, approvals={paused.pending[0].id: jl.approve(by="alice")})
+```
+
+## Resume after a crash
+
+```python
+def check_payment(args: dict, idempotency_key: str):
+    return jl.committed(receipt) if bank.has(idempotency_key) else jl.not_committed()   # or jl.unknown()
+
+result = await jl.resume(agent, "run-id", journal="runs.db", code_version="git")
+# status "in_doubt" → a person checks, then:
+jl.resolve("run-id", result.in_doubt[0]["identity"], committed=True, value=receipt, journal="runs.db")
+```
+Completed calls are reused; read-only and idempotent calls re-run with the same key; irreversible calls are never re-run automatically. Different `code_version` → `jl.CodeChanged` unless `allow_code_change=True`.
+
+## Replay and tests
+
+```python
+again = await jl.replay(agent, "run-id", journal="runs.db")      # zero model or tool calls
+model = jl.mock.model([jl.mock.tool_call("search_docs", query="x"), "final answer"], price_as="claude-opus-5-5")
+result = await jl.start(agent, "q", journal=jl.journal.memory())
+jl.journal.entries("run-id", journal="runs.db")
+```
+
+## CLI
+
+`jackline runs`, `jackline show RUN`, `jackline explain RUN root#3`, `jackline replay module:agent RUN`, `jackline verify module:agent` (CI), `jackline check PATH`. All take `--journal` and `--json`.
+
+## Docs
+
+- [Guarantee spec](docs/spec/guarantees.md): what is and isn't promised
+- [Python API](docs/spec/python-api.md)
+- [Kernel architecture](docs/spec/kernel-architecture.md)
+- [Examples](examples/): one runnable demo per milestone, no API key needed

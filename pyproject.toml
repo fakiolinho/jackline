@@ -11,6 +11,9 @@ license = "MIT"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.scripts]
+jackline = "jackline.cli:main"
+
 [project.optional-dependencies]
 anthropic = ["anthropic>=1.0"]
 

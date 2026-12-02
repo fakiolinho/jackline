@@ -9,7 +9,7 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 - **policy-checked on data flow:** untrusted or secret data can't reach the tools the policy forbids;
 - **journaled:** recorded before and after it runs, so runs can be resumed safely, audited and replayed as tests.
 
-> **Status: early prototype, milestone M4 of 5.** Recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals and crash-safe resume work. The CLI, framework adapters and published benchmark numbers are next. Not for production use.
+> **Status: early prototype, milestone M5 (alpha) in progress.** Recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI work. Still missing: published benchmark numbers ([plan](docs/benchmarks/agentdojo-plan.md)), a test against a real model API, and a PyPI release. Not for production use.
 
 ## What works today
 
@@ -76,6 +76,13 @@ Run `python examples/m3_injection_demo.py` to watch a fully compromised model tr
 
 `python examples/m4_crash_resume_demo.py` kills a payment agent with `os._exit` right after the bank charges an invoice, resumes it in another process, and hits a budget stop: three invoices paid, zero duplicates.
 
+### Agent loops, CLI and docs for coding agents (M5)
+
+- **`run.agent(model, prompt, tools=[...])`** runs a tool-using loop. Every call the model proposes carries the label of everything the model has read, so a model that read an attacker's email can't trigger a tool your policy reserves for trusted decisions. Refusals reach the model in fixed words that never repeat the attacker's text.
+- **A CLI:** `jackline runs`, `show`, `explain RUN root#3` (why a call was allowed or refused, with its data sources), `replay` and `verify` (replay recorded runs in CI), and `check` (lint agent code for non-deterministic or unmediated calls).
+- **[llms.txt](llms.txt)** is a compact reference for coding agents, and [docs/AGENTS.template.md](docs/AGENTS.template.md) can be copied into projects that use Jackline.
+- **CI** runs every test and demo on Linux and macOS, and builds wheels for Linux, macOS and Windows on version tags.
+
 Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py`, `python examples/m3_injection_demo.py` and `python examples/m4_crash_resume_demo.py` (no API key needed).
 
 ### Developing
@@ -97,7 +104,7 @@ uv venv --python 3.12 && uv pip install maturin pytest pytest-asyncio pydantic a
 | `crates/jackline-policy` | Labels, policy rules and capability constraints |
 | `crates/jackline-journal` | SQLite journal store |
 | `crates/jackline-py` | Python binding (PyO3) |
-| `python/jackline` | The Python package |
+| `python/jackline` | The Python package, including the CLI (`jackline/cli.py`) |
 | `tests/`, `examples/` | Python tests and demos |
 
 ## What's here
