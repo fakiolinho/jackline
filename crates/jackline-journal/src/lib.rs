@@ -61,6 +61,10 @@ fn kind_name(entry: &Entry) -> &'static str {
         Entry::GrantIssued { .. } => "grant_issued",
         Entry::Reveal { .. } => "reveal",
         Entry::Relabel { .. } => "relabel",
+        Entry::ApprovalRequested { .. } => "approval_requested",
+        Entry::ApprovalDecided { .. } => "approval_decided",
+        Entry::InDoubtResolved { .. } => "in_doubt_resolved",
+        Entry::Resumed { .. } => "resumed",
         Entry::RunEnded { .. } => "run_ended",
     }
 }
@@ -139,7 +143,7 @@ mod tests {
 
         {
             let mut k = Kernel::new(Arc::new(SqliteStore::open(&path).unwrap()));
-            k.start_run("r", json!({"in": 1}), Some("git:abc".into()), 0, BudgetConfig::default(), PriceBook::default(), Default::default(), None).unwrap();
+            k.start_run("r", json!({"in": 1}), Some("git:abc".into()), 0, BudgetConfig::default(), PriceBook::default(), Default::default(), None, false).unwrap();
             let req = EffectRequest::basic("root", "host", "search", json!({"q": "x"}));
             let Proposal::Allowed { effect_id, .. } = k.propose("r", req).unwrap() else { panic!() };
             k.complete("r", effect_id, Outcome::Ok { value: json!(["hit"]) }, None).unwrap();

@@ -6,7 +6,8 @@
 use std::sync::{Arc, Mutex};
 
 use jackline_core::entry::{BudgetConfig, Constraint, CostVector, LabelSpec, Limits, Policy, Readers, Refusal};
-use jackline_core::kernel::{AccountStatus, ArgSource, CostRequest, InputRef, Narrowing};
+use jackline_core::kernel::{AccountStatus, ApprovalDecision, ArgSource, CostRequest, InputRef, Narrowing};
+use jackline_core::CallIdentity;
 use jackline_core::pricing::{Price, PriceBook, Usage};
 use jackline_core::{
     canonical::hex, EffectClass, EffectRequest, Kernel as CoreKernel, KernelError, Outcome, Proposal, Replayed,
@@ -26,6 +27,8 @@ create_exception!(_jackline, RunExists, JacklineError, "A run with this ID is al
 create_exception!(_jackline, RunNotFound, JacklineError, "No run with this ID is in the journal.");
 create_exception!(_jackline, JournalTampered, JacklineError, "A journal's hash chain is broken.");
 create_exception!(_jackline, KernelRefused, JacklineError, "The kernel refused (args: message, refusal dict).");
+create_exception!(_jackline, CodeChanged, JacklineError, "The run was recorded with different code (spec G9).");
+create_exception!(_jackline, RunFinished, JacklineError, "The run already finished and can't be resumed.");
 
 fn refusal_json(r: &Refusal) -> Value {
     serde_json::to_value(r).expect("refusals serialize")
@@ -38,6 +41,8 @@ fn to_py_err(e: KernelError) -> PyErr {
         KernelError::RunExists(_) => RunExists::new_err(msg),
         KernelError::RunNotFound(_) => RunNotFound::new_err(msg),
         KernelError::ChainBroken { .. } => JournalTampered::new_err(msg),
+        KernelError::CodeChanged { .. } => CodeChanged::new_err(msg),
+        KernelError::RunFinished(..) => RunFinished::new_err(msg),
         KernelError::Refused(r) => Python::attach(|py| match to_py(py, &refusal_json(&r)) {
             Ok(d) => KernelRefused::new_err((msg, d.unbind())),
             Err(e) => e,
@@ -149,6 +154,8 @@ fn budget_from(obj: Option<&Bound<'_, PyAny>>) -> PyResult<BudgetConfig> {
         deadline_ms: opt_u64(&v, "deadline_ms")?,
         max_call_input_tokens: opt_u64(&v, "max_call_input_tokens")?,
         max_tool_result_tokens: opt_u64(&v, "max_tool_result_tokens")?,
+        max_approvals: opt_u64(&v, "max_approvals")?,
+        approval_ttl_ms: opt_u64(&v, "approval_ttl_ms")?,
     })
 }
 
@@ -258,6 +265,65 @@ fn status_json(s: &AccountStatus) -> Value {
     })
 }
 
+/// A kernel proposal as a Python dict, with a `status` key.
+fn proposal_dict(py: Python<'_>, proposal: Proposal) -> PyResult<Bound<'_, PyDict>> {
+    let out = PyDict::new(py);
+    match proposal {
+        Proposal::Allowed { effect_id, identity, idempotency_key, deadline_ms } => {
+            out.set_item("status", "allowed")?;
+            out.set_item("effect_id", effect_id)?;
+            out.set_item("identity", identity.to_string())?;
+            out.set_item("idempotency_key", idempotency_key)?;
+            out.set_item("deadline_ms", deadline_ms)?;
+        }
+        Proposal::Replayed { identity, result } => {
+            out.set_item("identity", identity.to_string())?;
+            match result {
+                Replayed::Ok { value_id } => {
+                    out.set_item("status", "replayed")?;
+                    out.set_item("value_id", value_id)?;
+                }
+                Replayed::Error { error_type, message } => {
+                    out.set_item("status", "replayed_error")?;
+                    out.set_item("error_type", error_type)?;
+                    out.set_item("message", message)?;
+                }
+            }
+        }
+        Proposal::Refused { identity, refusal } => {
+            out.set_item("status", "refused")?;
+            out.set_item("identity", identity.to_string())?;
+            out.set_item("refusal", to_py(py, &refusal_json(&refusal))?)?;
+        }
+        Proposal::NeedsApproval(r) => {
+            out.set_item("status", "needs_approval")?;
+            out.set_item("identity", r.identity.to_string())?;
+            let labels = serde_json::to_value(&r.arg_labels).expect("labels serialize");
+            let request = json!({
+                "approval_id": r.approval_id,
+                "target": r.target,
+                "args": r.args,
+                "arg_labels": labels,
+                "call_label": serde_json::to_value(&r.call_label).expect("labels serialize"),
+                "summary": r.summary,
+                "findings": serde_json::to_value(&r.findings).expect("findings serialize"),
+                "digest": r.digest,
+                "requested_at_ms": r.requested_at_ms,
+                "expires_ms": r.expires_ms,
+            });
+            out.set_item("request", to_py(py, &request)?)?;
+        }
+        Proposal::InDoubt(i) => {
+            out.set_item("status", "in_doubt")?;
+            out.set_item("identity", i.identity.to_string())?;
+            out.set_item("target", i.target)?;
+            out.set_item("args", to_py(py, &i.args)?)?;
+            out.set_item("idempotency_key", i.idempotency_key)?;
+        }
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------- the kernel
 
 #[pyclass(frozen, module = "jackline._jackline")]
@@ -287,7 +353,7 @@ impl Kernel {
         Ok(Self { inner: Mutex::new(CoreKernel::new(Arc::new(store))) })
     }
 
-    #[pyo3(signature = (run_id, input, code_version=None, now_ms=0, budget=None, prices=None, policy=None, allowed_tools=None))]
+    #[pyo3(signature = (run_id, input, code_version=None, now_ms=0, budget=None, prices=None, policy=None, allowed_tools=None, approvals_enabled=false))]
     #[allow(clippy::too_many_arguments)]
     fn start_run(
         &self,
@@ -300,6 +366,7 @@ impl Kernel {
         prices: Option<&Bound<'_, PyAny>>,
         policy: Option<&Bound<'_, PyAny>>,
         allowed_tools: Option<Vec<String>>,
+        approvals_enabled: bool,
     ) -> PyResult<()> {
         let input = to_json(input)?;
         let budget = budget_from(budget)?;
@@ -308,7 +375,7 @@ impl Kernel {
             Some(p) => from_json(to_json(p)?, "policy")?,
             None => Policy::default(),
         };
-        py.detach(|| self.with(|k| k.start_run(run_id, input, code_version, now_ms, budget, prices, policy, allowed_tools)))
+        py.detach(|| self.with(|k| k.start_run(run_id, input, code_version, now_ms, budget, prices, policy, allowed_tools, approvals_enabled)))
     }
 
     /// Open a recorded run for replay under `replay_key`. Returns its recorded input.
@@ -320,7 +387,7 @@ impl Kernel {
     #[pyo3(signature = (
         run_id, task_path, effect_kind, target, args,
         effect_class="irreversible", mocked=false, account=0, cost=None, inputs=None, now_ms=0,
-        capability=None, arg_sources=None, output_label=None, manifest_digest=None
+        capability=None, arg_sources=None, output_label=None, manifest_digest=None, host_approval=false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn propose<'py>(
@@ -341,6 +408,7 @@ impl Kernel {
         arg_sources: Option<&Bound<'_, PyAny>>,
         output_label: Option<&Bound<'_, PyAny>>,
         manifest_digest: Option<String>,
+        host_approval: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let effect_class = EffectClass::parse(effect_class)
             .ok_or_else(|| PyValueError::new_err("effect_class must be read_only, idempotent or irreversible"))?;
@@ -364,39 +432,92 @@ impl Kernel {
                 _ => None,
             },
             manifest_digest,
+            host_approval,
             now_ms,
         };
         let proposal = py.detach(|| self.with(|k| k.propose(run_id, req)))?;
-        let out = PyDict::new(py);
-        match proposal {
-            Proposal::Allowed { effect_id, identity, idempotency_key, deadline_ms } => {
-                out.set_item("status", "allowed")?;
-                out.set_item("effect_id", effect_id)?;
-                out.set_item("identity", identity.to_string())?;
-                out.set_item("idempotency_key", idempotency_key)?;
-                out.set_item("deadline_ms", deadline_ms)?;
-            }
-            Proposal::Replayed { identity, result } => {
-                out.set_item("identity", identity.to_string())?;
-                match result {
-                    Replayed::Ok { value_id } => {
-                        out.set_item("status", "replayed")?;
-                        out.set_item("value_id", value_id)?;
-                    }
-                    Replayed::Error { error_type, message } => {
-                        out.set_item("status", "replayed_error")?;
-                        out.set_item("error_type", error_type)?;
-                        out.set_item("message", message)?;
-                    }
-                }
-            }
-            Proposal::Refused { identity, refusal } => {
-                out.set_item("status", "refused")?;
-                out.set_item("identity", identity.to_string())?;
-                out.set_item("refusal", to_py(py, &refusal_json(&refusal))?)?;
-            }
-        }
-        Ok(out)
+        proposal_dict(py, proposal)
+    }
+
+    /// A human's decision on a pending approval. Returns the resulting proposal.
+    #[pyo3(signature = (run_id, approval_id, approve, by="", reason="", now_ms=0))]
+    #[allow(clippy::too_many_arguments)]
+    fn decide<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: &str,
+        approval_id: &str,
+        approve: bool,
+        by: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let d = ApprovalDecision { approve, by: by.into(), reason: reason.into() };
+        let p = py.detach(|| self.with(|k| k.decide(run_id, approval_id, d, now_ms)))?;
+        proposal_dict(py, p)
+    }
+
+    /// Supply a decision for a paused run's approval, applied when the call is reached again.
+    #[pyo3(signature = (run_id, approval_id, approve, by="", reason=""))]
+    fn supply_decision(&self, run_id: &str, approval_id: &str, approve: bool, by: &str, reason: &str) -> PyResult<()> {
+        let d = ApprovalDecision { approve, by: by.into(), reason: reason.into() };
+        self.with(|k| k.supply_decision(run_id, approval_id, d))
+    }
+
+    /// Reopen a crashed, paused or in-doubt run. Returns its recorded input.
+    #[pyo3(signature = (run_id, code_version=None, allow_code_change=false, now_ms=0))]
+    fn open_resume<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: &str,
+        code_version: Option<String>,
+        allow_code_change: bool,
+        now_ms: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let input = py.detach(|| self.with(|k| k.open_resume(run_id, code_version, allow_code_change, now_ms)))?;
+        to_py(py, &input)
+    }
+
+    /// Settle an in-doubt call during a resume. `committed`: whether it
+    /// happened; `value`: its result if it did.
+    #[pyo3(signature = (run_id, identity, committed, value=None, by=""))]
+    fn resolve_in_doubt<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: &str,
+        identity: &str,
+        committed: bool,
+        value: Option<&Bound<'_, PyAny>>,
+        by: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let value = if committed { Some(value.map(to_json).transpose()?.unwrap_or(Value::Null)) } else { None };
+        let p = py.detach(|| self.with(|k| k.resolve_in_doubt(run_id, identity, value, by)))?;
+        proposal_dict(py, p)
+    }
+
+    /// Settle an in-doubt call outside a running session (a person, after checking).
+    #[pyo3(signature = (run_id, identity, committed, value=None, by=""))]
+    fn resolve_offline(
+        &self,
+        py: Python<'_>,
+        run_id: &str,
+        identity: &str,
+        committed: bool,
+        value: Option<&Bound<'_, PyAny>>,
+        by: &str,
+    ) -> PyResult<()> {
+        let (path, seq) = identity
+            .rsplit_once('#')
+            .and_then(|(p, n)| n.parse::<u64>().ok().map(|n| (p.to_string(), n)))
+            .ok_or_else(|| PyValueError::new_err("identity looks like `root/0/1#3`"))?;
+        let id = CallIdentity { task_path: path, seq };
+        let value = if committed { Some(value.map(to_json).transpose()?.unwrap_or(Value::Null)) } else { None };
+        py.detach(|| self.with(|k| k.resolve_offline(run_id, &id, value, by)))
+    }
+
+    /// Calls that no longer matched during a resume with allow_code_change.
+    fn mismatches(&self, run_id: &str) -> PyResult<Vec<String>> {
+        self.with(|k| k.mismatches(run_id))
     }
 
     /// Record a successful outcome. Returns the value's ID.
@@ -602,6 +723,8 @@ fn _jackline(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("RunNotFound", py.get_type::<RunNotFound>())?;
     m.add("JournalTampered", py.get_type::<JournalTampered>())?;
     m.add("KernelRefused", py.get_type::<KernelRefused>())?;
+    m.add("CodeChanged", py.get_type::<CodeChanged>())?;
+    m.add("RunFinished", py.get_type::<RunFinished>())?;
     m.add("__version__", jackline_core::kernel::JACKLINE_VERSION)?;
     m.add("PRICE_TABLE_VERSION", jackline_core::pricing::PRICE_TABLE_VERSION)?;
     Ok(())

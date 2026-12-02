@@ -9,7 +9,7 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 - **policy-checked on data flow:** untrusted or secret data can't reach the tools the policy forbids;
 - **journaled:** recorded before and after it runs, so runs can be resumed safely, audited and replayed as tests.
 
-> **Status: early prototype, milestone M3 of 5.** Recording, offline replay, hard budgets, capabilities and data-flow policy work. Human approvals and crash-safe resume are designed but not built yet. Not for production use.
+> **Status: early prototype, milestone M4 of 5.** Recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals and crash-safe resume work. The CLI, framework adapters and published benchmark numbers are next. Not for production use.
 
 ## What works today
 
@@ -64,9 +64,19 @@ result.spent   # {"usd": 1.90, "input_tokens": 25200, "output_tokens": 84000, "s
 
 Run `python examples/m3_injection_demo.py` to watch a fully compromised model try four injection attacks on a refund agent. One genuine refund goes through; the other three are refused.
 
-**Honest limits:** Jackline is a library, so it can't stop your own code from calling an API directly (spec N1). Strict labels refuse some legitimate work: research on a similar design solved about half the tasks an undefended agent did (spec G4). Policy rules that ask for a human (`otherwise="approve"`) refuse until approvals arrive in M4. The MCP adapter has been tested against a fake session only.
+**Honest limits:** Jackline is a library, so it can't stop your own code from calling an API directly (spec N1). Strict labels refuse some legitimate work: research on a similar design solved about half the tasks an undefended agent did (spec G4). The MCP adapter has been tested against a fake session only, and nothing has yet run against a real model API.
 
-Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py` and `python examples/m3_injection_demo.py` (no API key needed).
+### Approvals and crash-safe resume (M4)
+
+- **Approvals are bound to the exact call.** When a policy rule or the agent's code asks for a human, your approver sees a summary the kernel wrote from the real call, with each argument's source. The model's own description is never used. An approval covers that one call only, expires, and runs can be limited in how many they ask for.
+- **Runs can pause for a human** (`approver=jl.approvals.pause()`) and continue hours later in another process with `jl.resume(..., approvals={request.id: jl.approve(by="alice")})`. If the call changed in the meantime, the old "yes" doesn't apply.
+- **Crash-safe resume.** `jl.resume` re-runs the agent: completed calls return their recorded results, budgets continue where they were, and read-only or idempotent calls cut off by the crash run again with the same idempotency key.
+- **An irreversible call cut off by a crash is never re-run automatically.** Its tool's `reconcile` function is asked whether it went through. Without a clear answer, the run stops with status `in_doubt` for a person to settle with `jl.resolve`.
+- **Changed code is caught.** Resuming with a different `code_version` is refused unless `allow_code_change=True`, and calls that no longer match are run live and reported, never paired with a stale result.
+
+`python examples/m4_crash_resume_demo.py` kills a payment agent with `os._exit` right after the bank charges an invoice, resumes it in another process, and hits a budget stop: three invoices paid, zero duplicates.
+
+Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py`, `python examples/m3_injection_demo.py` and `python examples/m4_crash_resume_demo.py` (no API key needed).
 
 ### Developing
 

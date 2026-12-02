@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ._jackline import Divergence, JacklineError, JournalTampered, RunExists, RunNotFound
+from ._jackline import CodeChanged, Divergence, JacklineError, JournalTampered, RunExists, RunFinished, RunNotFound
 
 __all__ = [
     "JacklineError",
@@ -25,6 +25,10 @@ __all__ = [
     "PolicyViolation",
     "ApprovalRequired",
     "EndorsementFailed",
+    "ApprovalDenied",
+    "ApprovalExpired",
+    "CodeChanged",
+    "RunFinished",
 ]
 
 
@@ -109,6 +113,14 @@ class ApprovalRequired(PolicyViolation):
     until then, the call is refused."""
 
 
+class ApprovalDenied(Refused):
+    """A human said no to this call."""
+
+
+class ApprovalExpired(Refused):
+    """Nobody decided before the approval request expired."""
+
+
 class EndorsementFailed(Refused):
     """``run.endorse`` was refused: the check wasn't trusted, or didn't return True."""
 
@@ -124,6 +136,8 @@ _BY_CODE = {
     "policy": PolicyViolation,
     "approval_required": ApprovalRequired,
     "endorsement_failed": EndorsementFailed,
+    "approval_denied": ApprovalDenied,
+    "approval_expired": ApprovalExpired,
 }
 
 

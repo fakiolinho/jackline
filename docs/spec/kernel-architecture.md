@@ -215,6 +215,7 @@ enum Rule {
 
 - **An approval request** contains the effect digest, a kernel-generated summary of the tool and arguments, the labels that triggered it with their provenance, and the model's note marked as untrusted (G5).
 - **The decision is bound to the digest,** which covers arguments and their labels. A decision for a different digest is rejected.
+- **As built in M4:** resume is a third kernel mode beside live and replay. It reuses recorded results, appends new entries to the same journal (continuing the hash chain), and skips re-writing bookkeeping entries (grants, reveals) while it re-runs recorded work. A decision supplied for a paused run applies only if the call's digest, which covers its arguments and their labels, matches the request the human saw. An early draft applied it regardless; review caught it before any test ran.
 - **Pausing.** When the host's approver chooses to pause, the run's state is already fully in the journal. `end_run(paused)` releases nothing: reservations stay held, as the spec requires. Resuming later re-runs the agent function from the journal and delivers the decision at the matching call identity.
 
 ## 9. The journal
@@ -322,7 +323,7 @@ Each milestone ends with something demonstrable.
 | **M1. Journal and replay** ✅ | `jackline-core`, `jackline-journal`, identity, digests, SQLite store, `propose/complete`, Python `jl.start` with one model adapter | A recorded agent replays offline with zero calls; changing one call raises `Divergence`. **Done 2026-12-02** (`examples/m1_replay_demo.py`) |
 | **M2. Budgets** ✅ | `jackline-budget`, pricing, sub-runs, deadlines | Fuzzed ledger invariant holds; a runaway loop stops before its budget. **Done 2026-12-02** (`examples/m2_budget_demo.py`) |
 | **M3. Capabilities and labels** ✅ | grants, `narrow`, MCP pinning, handles, `reveal`, context label, policy IR | The injected-refund example from the API doc is refused. **Done 2026-12-02** (`examples/m3_injection_demo.py`). AgentDojo moved to M5: it needs real model calls and a sizable integration |
-| **M4. Approvals and resume** | approvals, pausing, effect classes, in-doubt handling, `reconcile`, code versions | Crash/resume/budget-stop demo with zero duplicate payments |
+| **M4. Approvals and resume** ✅ | approvals, pausing, effect classes, in-doubt handling, `reconcile`, code versions | Crash/resume/budget-stop demo with zero duplicate payments. **Done 2026-12-02** (`examples/m4_crash_resume_demo.py`, with a real process kill) |
 | **M5. Alpha** | CLI, docs written for LLMs (`llms.txt`), AgentDojo numbers against FIDES, wheels for all platforms | The alpha release bar in the spec is met |
 
 ## 15. Open questions

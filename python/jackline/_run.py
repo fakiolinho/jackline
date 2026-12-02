@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Literal, TypeVar
 
 from . import _jackline
+from .approvals import ApprovalRequest, Approver, Receipt, _ask
 from .errors import DeadlineExceeded, Divergence, EffectFailed, HandleMisuse, refused_error
 from .policy import LabelSpec, Policy, readers
 
@@ -37,6 +38,21 @@ def _now_ms() -> int:
 
 def _refused(exc: _jackline.KernelRefused) -> Exception:
     return refused_error(exc.args[1])
+
+
+class _Paused(BaseException):
+    """Unwinds the agent when a human's decision is needed and the approver
+    chose to pause. A BaseException, so agent code can't swallow it by accident."""
+
+    def __init__(self, request: ApprovalRequest):
+        self.request = request
+
+
+class _InDoubt(BaseException):
+    """Unwinds the agent when an irreversible call's outcome is unknown after a crash."""
+
+    def __init__(self, info: dict[str, Any]):
+        self.info = info
 
 
 # ---------------------------------------------------------------- values
@@ -163,6 +179,10 @@ class Budget:
     seconds: float | None = None
     context_tokens: int | None = None
     max_tool_result_tokens: int | None = None
+    #: How many times this run may ask a human (spec G5).
+    approvals: int | None = None
+    #: How long an approval request stays valid, in seconds. Default: 24 hours.
+    approval_ttl: float | None = None
 
     def _to_kernel(self, now_ms: int) -> dict[str, Any]:
         wall = (self.minutes or 0) * 60 + (self.seconds or 0)
@@ -174,6 +194,8 @@ class Budget:
             "deadline_ms": now_ms + round(wall * 1000) if (self.minutes or self.seconds) else None,
             "max_call_input_tokens": self.context_tokens,
             "max_tool_result_tokens": self.max_tool_result_tokens,
+            "max_approvals": self.approvals,
+            "approval_ttl_ms": None if self.approval_ttl is None else round(self.approval_ttl * 1000),
         }
 
 
@@ -200,6 +222,8 @@ class Tool:
     output: LabelSpec | None = None
     #: For tools with a manifest (MCP): returns the current manifest, for pinning.
     manifest: Callable[[], dict[str, Any]] | None = None
+    #: For irreversible tools: after a crash, says whether a call went through (spec G8).
+    reconcile: Callable[..., Any] | None = None
 
     async def _invoke(self, kwargs: dict[str, Any], ctx: EffectContext) -> Any:
         if self.ctx_param:
@@ -220,6 +244,7 @@ def tool(
     effect: EffectClass = "irreversible",
     cost: float = 0.0,
     output: LabelSpec | None = None,
+    reconcile: Callable[..., Any] | None = None,
 ):
     """Declare a function as a tool.
 
@@ -229,6 +254,10 @@ def tool(
     - ``cost``: dollars per call (for example a paid API), counted against the budget.
     - ``output``: the label of what it returns. Default: ``jl.untrusted()``.
       Use ``jl.trusted()`` for your own systems, ``jl.fields(...)`` for per-field labels.
+    - ``reconcile``: for irreversible tools. If the process crashed mid-call,
+      ``jl.resume`` calls ``reconcile(args, idempotency_key)`` to ask whether
+      it went through. Return ``jl.committed(result)``, ``jl.not_committed()``
+      or ``jl.unknown()``. Without it, the run stops for a person to decide.
     """
 
     if effect not in ("read_only", "idempotent", "irreversible"):
@@ -240,7 +269,7 @@ def tool(
             ann = param.annotation
             if ann is EffectContext or ann in ("EffectContext", "jl.EffectContext", "jackline.EffectContext"):
                 ctx_param = pname
-        return Tool(f, name or f.__name__, inspect.getdoc(f) or "", effect, ctx_param, cost, output)
+        return Tool(f, name or f.__name__, inspect.getdoc(f) or "", effect, ctx_param, cost, output, reconcile=reconcile)
 
     return wrap(fn) if fn is not None else wrap
 
@@ -250,10 +279,15 @@ class Capability:
     ``run.grant(tool)``; narrow it with ``.narrow(...)``. Narrowing can only
     remove permissions: every ancestor's limits still apply."""
 
-    def __init__(self, run: Run, cap_id: int, tool_: Tool):
+    def __init__(self, run: Run, cap_id: int, tool_: Tool, host_approval: bool = False):
         self._run = run
         self.id = cap_id
         self.tool = tool_
+        self.host_approval = host_approval
+
+    def requiring_approval(self) -> Capability:
+        """The same capability, but every call asks a human first (spec G5)."""
+        return Capability(self._run, self.id, self.tool, host_approval=True)
 
     def narrow(
         self,
@@ -367,6 +401,7 @@ class Run:
         self._counters: dict[str, int] = {}
         self._implicit: dict[str, Capability] = {}
         self._ended = False
+        self._approver: Approver | None = None
 
     # -- task paths
 
@@ -425,15 +460,19 @@ class Run:
         arg_sources: dict[str, Any] | None = None,
         output_label: LabelSpec | None = None,
         manifest_digest: str | None = None,
+        host_approval: bool = False,
+        reconcile: Callable[..., Any] | None = None,
     ) -> Handle:
         inputs = list(inputs or [])
         args = _to_data(args, self, inputs)
-        cost_req = await cost() if (cost is not None and self.mode == "live") else None
+        cost_req = await cost() if (cost is not None and self.mode != "replay") else None
         proposal = self._kernel.propose(
             self._key, self._path(), kind, target, args, effect_class, mocked,
             self._account, cost_req, inputs, _now_ms(),
             capability, arg_sources, None if output_label is None else output_label.to_kernel(), manifest_digest,
+            host_approval,
         )
+        proposal = await self._settle(proposal, args, reconcile)
         if self._check(proposal):
             return Handle(self, proposal["value_id"])
         ctx = EffectContext(proposal["identity"], proposal["idempotency_key"], proposal["effect_id"])
@@ -452,6 +491,30 @@ class Run:
             self._fail(proposal, exc)
             raise EffectFailed(type(exc).__name__, str(exc), proposal["identity"]) from exc
         return Handle(self, self._finish(proposal, result, usage(result) if usage else None))
+
+    async def _settle(self, proposal: dict[str, Any], args: Any, reconcile: Callable[..., Any] | None) -> dict[str, Any]:
+        """Resolve approvals and in-doubt calls until the kernel's answer is final."""
+        while True:
+            status = proposal["status"]
+            if status == "needs_approval":
+                req = ApprovalRequest._from_kernel(proposal["request"])
+                if self.mode == "replay" or self._approver is None:
+                    raise _Paused(req)
+                decision = await _ask(self._approver, req)
+                if decision.kind == "pause":
+                    raise _Paused(req)
+                proposal = self._kernel.decide(self._key, req.id, decision.kind == "approve", decision.by, decision.reason, _now_ms())
+            elif status == "in_doubt":
+                receipt: Receipt | None = None
+                if reconcile is not None:
+                    r = reconcile(dict(proposal["args"]), proposal["idempotency_key"])
+                    receipt = await r if inspect.isawaitable(r) else r
+                if receipt is None or receipt.kind == "unknown":
+                    raise _InDoubt(dict(proposal))
+                value = _to_data(receipt.value, self) if receipt.kind == "committed" else None
+                proposal = self._kernel.resolve_in_doubt(self._key, proposal["identity"], receipt.kind == "committed", value, "reconcile")
+            else:
+                return proposal
 
     def _sync_effect(self, target: str, produce: Callable[[], Any]) -> Any:
         proposal = self._kernel.propose(
@@ -542,6 +605,8 @@ class Run:
             arg_sources=sources,
             output_label=tool_.output,
             manifest_digest=tool_._manifest_digest(),
+            host_approval=cap.host_approval,
+            reconcile=tool_.reconcile,
         )
 
     # -- public API: labels
@@ -672,6 +737,7 @@ class SubRun(Run):
 
     def __init__(self, parent: Run, account: int, root_path: str):
         super().__init__(parent._kernel, parent.run_id, parent._key, parent.mode, account, root_path)
+        self._approver = parent._approver
 
     def end(self) -> dict[str, Any]:
         """End the sub-run. Unused budget returns to the parent. Returns what it spent."""
@@ -703,11 +769,19 @@ async def _as_coro(aw: Awaitable[T]) -> T:
 @dataclass
 class RunResult:
     value: Any
-    status: Literal["completed", "failed"]
+    #: ``completed``, ``failed``, ``paused`` (waiting for a human) or
+    #: ``in_doubt`` (a crash left an irreversible call's outcome unknown).
+    status: Literal["completed", "failed", "paused", "in_doubt"]
     run_id: str
     error: BaseException | None = None
     #: Total spent: ``usd``, ``input_tokens``, ``output_tokens``, ``steps``.
     spent: dict[str, Any] = dataclasses.field(default_factory=dict)
+    #: For ``paused``: the approval requests waiting for a human.
+    pending: list[ApprovalRequest] = dataclasses.field(default_factory=list)
+    #: For ``in_doubt``: the calls a person must settle with ``jl.resolve``.
+    in_doubt: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    #: For resumes with ``allow_code_change``: calls that no longer matched.
+    mismatches: list[str] = dataclasses.field(default_factory=list)
 
 
 def _open(journal: Any) -> _jackline.Kernel:
@@ -733,6 +807,18 @@ async def _drive(kernel: _jackline.Kernel, run: Run, agent: Callable[..., Awaita
     except Divergence:
         kernel.close(run._key)
         raise
+    except _Paused as p:
+        try:
+            spent = kernel.end_run(run._key, "paused", None, None)
+        finally:
+            kernel.close(run._key)
+        return RunResult(None, "paused", run.run_id, None, _cost_from_kernel(spent), pending=[p.request])
+    except _InDoubt as d:
+        try:
+            spent = kernel.end_run(run._key, "in_doubt", None, f"in doubt: {d.info['target']} at {d.info['identity']}")
+        finally:
+            kernel.close(run._key)
+        return RunResult(None, "in_doubt", run.run_id, None, _cost_from_kernel(spent), in_doubt=[d.info])
     except Exception as exc:
         try:
             spent = kernel.end_run(run._key, "failed", None, f"{type(exc).__name__}: {exc}")
@@ -747,10 +833,13 @@ async def _drive(kernel: _jackline.Kernel, run: Run, agent: Callable[..., Awaita
         except TypeError as exc:
             spent = kernel.end_run(run._key, "failed", None, f"unrecordable return value: {exc}")
             return RunResult(None, "failed", run.run_id, exc, _cost_from_kernel(spent))
+        mismatches = list(kernel.mismatches(run._key)) if run.mode == "resume" else []
         spent = kernel.end_run(run._key, "completed", output)
+        if run.mode == "resume":
+            mismatches = list(kernel.mismatches(run._key))
     finally:
         kernel.close(run._key)
-    return RunResult(value, "completed", run.run_id, None, _cost_from_kernel(spent))
+    return RunResult(value, "completed", run.run_id, None, _cost_from_kernel(spent), mismatches=mismatches)
 
 
 async def start(
@@ -762,6 +851,7 @@ async def start(
     prices: dict[str, dict[str, float]] | None = None,
     policy: Policy | None = None,
     grants: list[Tool | str] | None = None,
+    approver: Approver | None = None,
     code_version: str | None = None,
 ) -> RunResult:
     """Run an agent function, recording everything it does.
@@ -774,6 +864,10 @@ async def start(
       ``"search_*"``). ``None`` allows any tool declared with ``@jl.tool``.
     - ``prices``: extra model prices in dollars per million tokens, e.g.
       ``{"my-model": {"input": 1.0, "output": 4.0}}``.
+    - ``approver``: asked whenever a call needs a human (spec G5). Return
+      ``jl.approve()``, ``jl.deny()`` or ``jl.pause()``. Without one, calls
+      that need approval are refused with ``ApprovalRequired``.
+    - ``code_version``: recorded, and checked on resume (``"git"`` reads the current commit).
     """
     kernel = _open(journal)
     run_id = run_id or f"run-{_uuid.uuid4().hex[:12]}"
@@ -788,8 +882,11 @@ async def start(
         prices,
         None if policy is None else policy.to_dict(),
         allowed,
+        approver is not None,
     )
-    return await _drive(kernel, Run(kernel, run_id, run_id, "live"), agent, list(args))
+    run = Run(kernel, run_id, run_id, "live")
+    run._approver = approver
+    return await _drive(kernel, run, agent, list(args))
 
 
 async def replay(agent: Callable[..., Awaitable[Any]], run_id: str, *, journal: Any = "jackline.db") -> RunResult:
@@ -803,3 +900,47 @@ async def replay(agent: Callable[..., Awaitable[Any]], run_id: str, *, journal: 
     key = f"replay:{run_id}:{_uuid.uuid4().hex[:8]}"
     recorded = kernel.open_replay(run_id, key)
     return await _drive(kernel, Run(kernel, run_id, key, "replay"), agent, list(recorded["args"]))
+
+
+async def resume(
+    agent: Callable[..., Awaitable[Any]],
+    run_id: str,
+    *,
+    journal: Any = "jackline.db",
+    approver: Approver | None = None,
+    approvals: dict[str, Any] | None = None,
+    code_version: str | None = None,
+    allow_code_change: bool = False,
+) -> RunResult:
+    """Continue a run that crashed, paused for approval, or stopped in doubt (spec G8).
+
+    The agent runs again from the start: completed calls return their
+    recorded results instantly and budgets continue where they were. Then:
+
+    - read-only and idempotent calls cut off by the crash run again (same idempotency key);
+    - an irreversible call cut off by the crash is never re-run automatically.
+      Its tool's ``reconcile`` is asked whether it went through; without an
+      answer, the run stops with status ``"in_doubt"`` (settle it with ``jl.resolve``);
+    - ``approvals`` maps approval IDs (from ``result.pending``) to decisions.
+      Each applies only if the call is exactly what the human saw.
+
+    If ``code_version`` differs from the recorded one, resuming is refused
+    unless ``allow_code_change=True``; calls that no longer match are then run
+    live and listed in ``result.mismatches`` (spec G9).
+    """
+    kernel = _open(journal)
+    recorded = kernel.open_resume(run_id, _resolve_code_version(code_version), allow_code_change, _now_ms())
+    for approval_id, decision in (approvals or {}).items():
+        if decision.kind != "pause":
+            kernel.supply_decision(run_id, approval_id, decision.kind == "approve", decision.by, decision.reason)
+    run = Run(kernel, run_id, run_id, "resume")
+    run._approver = approver
+    return await _drive(kernel, run, agent, list(recorded["args"]))
+
+
+def resolve(run_id: str, identity: str, *, committed: bool, value: Any = None, by: str = "", journal: Any = "jackline.db") -> None:
+    """Settle an in-doubt call by hand, for example after checking with the
+    payment provider (spec G8). ``identity`` comes from ``result.in_doubt``.
+    The next ``jl.resume`` uses the answer: ``committed=True`` reuses ``value``
+    as the call's result; ``committed=False`` lets it run again."""
+    _open(journal).resolve_offline(run_id, identity, committed, _to_data(value), by)

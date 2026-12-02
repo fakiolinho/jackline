@@ -65,6 +65,12 @@ pub struct BudgetConfig {
     /// Tool results larger than this are kept out of model context.
     #[serde(default)]
     pub max_tool_result_tokens: Option<u64>,
+    /// How many approvals this run may ask a human for (spec G5).
+    #[serde(default)]
+    pub max_approvals: Option<u64>,
+    /// How long an approval request stays valid. Default: 24 hours.
+    #[serde(default)]
+    pub approval_ttl_ms: Option<u64>,
 }
 
 /// Why the kernel refused an effect. Journaled, and repeated identically in replay.
@@ -104,6 +110,9 @@ pub enum Entry {
         /// Tools that may be granted (globs). `None`: any declared tool.
         #[serde(default)]
         allowed_tools: Option<Vec<String>>,
+        /// The host can ask a human; otherwise approval rules refuse.
+        #[serde(default)]
+        approvals_enabled: bool,
     },
     /// Written durably before the effect executes (spec G6).
     Intent {
@@ -158,6 +167,39 @@ pub enum Entry {
     Reveal {
         account: u32,
         label: Label,
+    },
+    /// A call needs a human's approval (spec G5). The approval is bound to `digest`.
+    ApprovalRequested {
+        identity: CallIdentity,
+        account: u32,
+        target: String,
+        digest: String,
+        summary: String,
+        #[serde(default)]
+        findings: Vec<Finding>,
+        requested_at_ms: u64,
+        expires_ms: u64,
+    },
+    ApprovalDecided {
+        identity: CallIdentity,
+        approved: bool,
+        by: String,
+        reason: String,
+        decided_at_ms: u64,
+    },
+    /// An irreversible call whose outcome was unknown after a crash was settled (spec G8).
+    InDoubtResolved {
+        identity: CallIdentity,
+        effect_id: u64,
+        committed: bool,
+        by: String,
+    },
+    /// A resumed run continued from here (spec G9).
+    Resumed {
+        code_version: Option<String>,
+        code_changed: bool,
+        jackline_version: String,
+        resumed_at_ms: u64,
     },
     /// An explicit endorsement or declassification (spec G4).
     Relabel {
@@ -264,6 +306,7 @@ mod tests {
                 prices: PriceBook::default(),
                 policy: Policy::default(),
                 allowed_tools: None,
+                approvals_enabled: false,
             },
         );
         let e1 = StoredEntry::new(

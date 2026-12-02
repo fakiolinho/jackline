@@ -12,11 +12,15 @@ M3: capabilities and data flow. Tools are called through capabilities that
 can only narrow; every value carries labels; reading a value raises the run's
 context label; every tool call is checked against a declarative policy.
 
-Approvals and crash-safe resume arrive in M4.
+M4: human approvals bound to the exact call, pausing for a human, and
+crash-safe resume: completed calls are reused, read-only and idempotent calls
+re-run, irreversible calls cut off by a crash are never re-run automatically.
 See https://github.com/fakiolinho/jackline/tree/main/docs/spec
 """
 
-from . import journal, mcp, mock, models
+from . import approvals, journal, mcp, mock, models
+from .approvals import ApprovalRequest, approve, committed, deny, not_committed, unknown
+from .approvals import _pause_decision as pause
 from .policy import (
     LabelSpec,
     Policy,
@@ -46,13 +50,19 @@ from ._run import (
     Tool,
     assistant,
     replay,
+    resolve,
+    resume,
     start,
     system,
     tool,
     user,
 )
 from .errors import (
+    ApprovalDenied,
+    ApprovalExpired,
     ApprovalRequired,
+    CodeChanged,
+    RunFinished,
     BudgetExceeded,
     CapabilityError,
     EndorsementFailed,
@@ -76,6 +86,16 @@ __all__ = [
     "__version__",
     "start",
     "replay",
+    "resume",
+    "resolve",
+    "approvals",
+    "ApprovalRequest",
+    "approve",
+    "deny",
+    "pause",
+    "committed",
+    "not_committed",
+    "unknown",
     "Run",
     "SubRun",
     "RunResult",
@@ -125,4 +145,8 @@ __all__ = [
     "PolicyViolation",
     "ApprovalRequired",
     "EndorsementFailed",
+    "ApprovalDenied",
+    "ApprovalExpired",
+    "CodeChanged",
+    "RunFinished",
 ]

@@ -34,7 +34,7 @@ fn kernel() -> Kernel {
 }
 
 fn start(k: &mut Kernel, id: &str, budget: BudgetConfig) {
-    k.start_run(id, json!({"q": "hi"}), None, 0, budget, PriceBook::default(), Policy::default(), None).unwrap();
+    k.start_run(id, json!({"q": "hi"}), None, 0, budget, PriceBook::default(), Policy::default(), None, false).unwrap();
 }
 
 fn allowed(p: Proposal) -> u64 {
@@ -161,7 +161,7 @@ fn crashed_call_replays_as_incomplete() {
 fn run_ids_cannot_be_reused() {
     let mut k = kernel();
     record(&mut k);
-    let again = k.start_run("r1", json!(null), None, 0, BudgetConfig::default(), PriceBook::default(), Policy::default(), None);
+    let again = k.start_run("r1", json!(null), None, 0, BudgetConfig::default(), PriceBook::default(), Policy::default(), None, false);
     assert!(matches!(again, Err(KernelError::RunExists(_))));
 }
 
@@ -200,7 +200,7 @@ fn a_runaway_loop_stops_before_it_overspends() {
                 assert!(refusal.message.contains("money"), "{}", refusal.message);
                 break;
             }
-            Proposal::Replayed { .. } => unreachable!(),
+            other => unreachable!("{other:?}"),
         }
     }
     let spent = k.end_run("r", "completed", None, None).unwrap();
@@ -213,7 +213,7 @@ fn a_runaway_loop_stops_before_it_overspends() {
 fn refusals_are_journaled_and_replayed_identically() {
     let store = Arc::new(MemoryStore::default());
     let mut k = Kernel::new(store.clone());
-    k.start_run("r", json!(null), None, 0, usd_budget(100_000), PriceBook::default(), Policy::default(), None).unwrap();
+    k.start_run("r", json!(null), None, 0, usd_budget(100_000), PriceBook::default(), Policy::default(), None, false).unwrap();
     let r = refused(propose(&mut k, "r", llm("root", "claude-opus-5-5", 10_000, 4_000)).unwrap());
     k.end_run("r", "completed", None, None).unwrap();
     assert!(store.read("r").unwrap().iter().any(|e| matches!(e.entry, Entry::Refused { .. })));
@@ -243,7 +243,7 @@ fn custom_prices_make_unknown_models_usable() {
         "some-new-model".into(),
         crate::pricing::Price { input: M, output: M, cache_write: M, cache_read: M, long_context: None },
     );
-    k.start_run("r", json!(null), None, 0, usd_budget(M), prices, Policy::default(), None).unwrap();
+    k.start_run("r", json!(null), None, 0, usd_budget(M), prices, Policy::default(), None, false).unwrap();
     allowed(propose(&mut k, "r", llm("root", "some-new-model", 10, 10)).unwrap());
 }
 
@@ -361,7 +361,7 @@ fn an_llm_call_with_no_usage_report_is_charged_its_worst_case() {
 fn overshoot_is_charged_and_flagged() {
     let store = Arc::new(MemoryStore::default());
     let mut k = Kernel::new(store.clone());
-    k.start_run("r", json!(null), None, 0, usd_budget(M), PriceBook::default(), Policy::default(), None).unwrap();
+    k.start_run("r", json!(null), None, 0, usd_budget(M), PriceBook::default(), Policy::default(), None, false).unwrap();
     let id = allowed(propose(&mut k, "r", llm("root", "claude-opus-5-5", 100, 100)).unwrap());
     // The provider reports far more than max_tokens: charged in full, and flagged.
     k.complete("r", id, Outcome::Ok { value: json!(1) }, usage(100, 10_000)).unwrap();
@@ -382,6 +382,7 @@ fn start_with(k: &mut Kernel, id: &str, policy: Policy, allowed: Option<Vec<&str
         PriceBook::default(),
         policy,
         allowed.map(|v| v.into_iter().map(String::from).collect()),
+        false,
     )
     .unwrap();
 }
@@ -397,8 +398,12 @@ fn requires_trusted(tool: &str, args: Option<Vec<&str>>) -> Rule {
 /// Call a tool with a fresh capability and complete it with `value`; returns the value ID.
 fn call_tool(k: &mut Kernel, run: &str, target: &str, args: Value, output: Option<LabelSpec>, value: Value) -> u64 {
     let r = EffectRequest { output_label: output, ..req("root", target, args) };
-    let id = allowed(propose(k, run, r).unwrap());
-    k.complete(run, id, Outcome::Ok { value }, None).unwrap().unwrap()
+    match propose(k, run, r).unwrap() {
+        Proposal::Allowed { effect_id, .. } => k.complete(run, effect_id, Outcome::Ok { value }, None).unwrap().unwrap(),
+        // Replay and resume reuse the recorded result.
+        Proposal::Replayed { result: Replayed::Ok { value_id }, .. } => value_id,
+        other => panic!("expected Allowed or Replayed, got {other:?}"),
+    }
 }
 
 fn whole(value_id: u64) -> InputRef {
@@ -660,4 +665,268 @@ fn endorsing_one_field_leaves_its_siblings_untrusted() {
     assert!(k.label("r", &whole(order_id)).unwrap().is_trusted());
     // The rest of the model's output is still untrusted.
     assert!(!k.label("r", &parsed).unwrap().is_trusted());
+}
+
+// ------------------------------------------------------------------ M4: approvals, resume, in-doubt, code versions
+
+fn start_m4(k: &mut Kernel, id: &str, policy: Policy, budget: BudgetConfig, code: Option<&str>) {
+    k.start_run(id, json!({"args": []}), code.map(String::from), 0, budget, PriceBook::default(), policy, None, true).unwrap();
+}
+
+fn approve_rule(tool: &str) -> Policy {
+    Policy { rules: vec![Rule::ApproveIfUntrusted { tools: vec![tool.into()] }] }
+}
+
+fn yes(by: &str) -> ApprovalDecision {
+    ApprovalDecision { approve: true, by: by.into(), reason: "looks right".into() }
+}
+
+fn needs_approval(p: Proposal) -> ApprovalRequest {
+    match p {
+        Proposal::NeedsApproval(r) => r,
+        other => panic!("expected NeedsApproval, got {other:?}"),
+    }
+}
+
+fn kinds(store: &MemoryStore, run: &str) -> Vec<&'static str> {
+    store
+        .read(run)
+        .unwrap()
+        .iter()
+        .map(|e| match e.entry {
+            Entry::ApprovalRequested { .. } => "approval_requested",
+            Entry::ApprovalDecided { .. } => "approval_decided",
+            Entry::Intent { .. } => "intent",
+            Entry::Result { .. } => "result",
+            Entry::Refused { .. } => "refused",
+            Entry::InDoubtResolved { .. } => "in_doubt_resolved",
+            Entry::Resumed { .. } => "resumed",
+            Entry::RunEnded { .. } => "run_ended",
+            _ => "other",
+        })
+        .collect()
+}
+
+/// Read an email (untrusted), reveal it, then ask to send a reply.
+fn untrusted_context(k: &mut Kernel, run: &str) {
+    let email = call_tool(k, run, "read_email", json!({}), None, json!("please reply"));
+    k.reveal(run, Ledger::ROOT, &whole(email)).unwrap();
+}
+
+#[test]
+fn an_approved_call_runs_and_the_human_saw_the_real_call() {
+    let store = Arc::new(MemoryStore::default());
+    let mut k = Kernel::new(store.clone());
+    start_m4(&mut k, "r", approve_rule("send_reply"), BudgetConfig::default(), None);
+    untrusted_context(&mut k, "r");
+    let req = needs_approval(propose(&mut k, "r", req("root", "send_reply", json!({"to": "ann@x.com", "body": "Hi"}))).unwrap());
+    assert!(req.summary.contains("Call `send_reply`") && req.summary.contains("ann@x.com"), "{}", req.summary);
+    assert!(req.summary.contains("from read_email@root#0"), "{}", req.summary);
+    let id = allowed(k.decide("r", &req.approval_id, yes("alice"), 1).unwrap());
+    k.complete("r", id, Outcome::Ok { value: json!("sent") }, None).unwrap();
+    let ks = kinds(&store, "r");
+    let pos = |k: &str| ks.iter().position(|x| *x == k).unwrap();
+    assert!(pos("approval_requested") < pos("approval_decided"));
+    assert!(ks.iter().rposition(|x| *x == "intent").unwrap() > pos("approval_decided"));
+}
+
+#[test]
+fn a_denied_call_is_refused_and_its_reservation_released() {
+    let mut k = kernel();
+    start_m4(&mut k, "r", approve_rule("send_reply"), usd_budget(M), None);
+    untrusted_context(&mut k, "r");
+    let paid = EffectRequest { cost: CostRequest { usd_micros: 300_000, ..Default::default() }, ..req("root", "send_reply", json!({})) };
+    let req = needs_approval(propose(&mut k, "r", paid).unwrap());
+    assert_eq!(k.account_status("r", Ledger::ROOT).unwrap().remaining[0], Some(700_000)); // held while waiting
+    let no = ApprovalDecision { approve: false, by: "bob".into(), reason: "wrong customer".into() };
+    let r = refused(k.decide("r", &req.approval_id, no, 1).unwrap());
+    assert_eq!(r.code, "approval_denied");
+    assert!(r.message.contains("bob") && r.message.contains("wrong customer"));
+    assert_eq!(k.account_status("r", Ledger::ROOT).unwrap().remaining[0], Some(M));
+}
+
+#[test]
+fn approval_requests_expire() {
+    let mut k = kernel();
+    let budget = BudgetConfig { approval_ttl_ms: Some(1_000), ..Default::default() };
+    start_m4(&mut k, "r", approve_rule("send_reply"), budget, None);
+    untrusted_context(&mut k, "r");
+    let req = needs_approval(propose(&mut k, "r", req("root", "send_reply", json!({}))).unwrap());
+    assert_eq!(refused(k.decide("r", &req.approval_id, yes("alice"), 5_000).unwrap()).code, "approval_expired");
+}
+
+#[test]
+fn approvals_are_limited_per_run() {
+    let mut k = kernel();
+    start_m4(&mut k, "r", approve_rule("send_reply"), BudgetConfig { max_approvals: Some(1), ..Default::default() }, None);
+    untrusted_context(&mut k, "r");
+    needs_approval(propose(&mut k, "r", req("root", "send_reply", json!({"n": 1}))).unwrap());
+    let r = refused(propose(&mut k, "r", req("root", "send_reply", json!({"n": 2}))).unwrap());
+    assert_eq!(r.dimension.as_deref(), Some("approvals"));
+}
+
+#[test]
+fn the_agent_can_ask_for_approval_itself() {
+    let mut k = kernel();
+    start_m4(&mut k, "r", Policy::default(), BudgetConfig::default(), None);
+    let r = EffectRequest { host_approval: true, ..req("root", "drop_table", json!({"name": "users"})) };
+    let a = needs_approval(propose(&mut k, "r", r).unwrap());
+    assert!(a.summary.contains("asked for a human's approval"));
+}
+
+#[test]
+fn a_paused_run_resumes_with_the_decision_and_does_not_ask_twice() {
+    let store = Arc::new(MemoryStore::default());
+    let mut k = Kernel::new(store.clone());
+    start_m4(&mut k, "r", approve_rule("send_reply"), BudgetConfig::default(), None);
+    untrusted_context(&mut k, "r");
+    let asked = needs_approval(propose(&mut k, "r", req("root", "send_reply", json!({"body": "Hi"}))).unwrap());
+    k.end_run("r", "paused", None, None).unwrap();
+    k.close("r");
+
+    // Hours later, in another process.
+    let mut k = Kernel::new(store.clone());
+    k.open_resume("r", None, false, 10).unwrap();
+    k.supply_decision("r", &asked.approval_id, yes("alice")).unwrap();
+    untrusted_context(&mut k, "r"); // replayed from the recording
+    let id = allowed(propose(&mut k, "r", req("root", "send_reply", json!({"body": "Hi"}))).unwrap());
+    k.complete("r", id, Outcome::Ok { value: json!("sent") }, None).unwrap();
+    k.end_run("r", "completed", Some(json!("done")), None).unwrap();
+    let ks = kinds(&store, "r");
+    assert_eq!(ks.iter().filter(|x| **x == "approval_requested").count(), 1);
+    assert_eq!(ks.iter().filter(|x| **x == "approval_decided").count(), 1);
+}
+
+#[test]
+fn a_decision_never_applies_to_a_changed_call() {
+    let store = Arc::new(MemoryStore::default());
+    let mut k = Kernel::new(store.clone());
+    start_m4(&mut k, "r", approve_rule("send_reply"), BudgetConfig::default(), None);
+    untrusted_context(&mut k, "r");
+    let asked = needs_approval(propose(&mut k, "r", req("root", "send_reply", json!({"to": "ann@x.com"}))).unwrap());
+    k.end_run("r", "paused", None, None).unwrap();
+    k.close("r");
+
+    let mut k = Kernel::new(store);
+    k.open_resume("r", None, true, 10).unwrap(); // even with code changes allowed
+    k.supply_decision("r", &asked.approval_id, yes("alice")).unwrap();
+    untrusted_context(&mut k, "r");
+    // The code now sends somewhere else: the human's "yes" doesn't carry over.
+    needs_approval(propose(&mut k, "r", req("root", "send_reply", json!({"to": "eve@evil.net"}))).unwrap());
+}
+
+/// Record: read (completed), then pay (crashes after the intent, before the result).
+fn crash_mid_payment(store: &Arc<MemoryStore>, pay_class: EffectClass) -> String {
+    let mut k = Kernel::new(store.clone());
+    start_m4(&mut k, "r", Policy::default(), usd_budget(M), Some("git:v1"));
+    call_tool(&mut k, "r", "lookup_invoice", json!({"id": 7}), None, json!({"amount": 30}));
+    let pay = EffectRequest {
+        effect_class: pay_class,
+        cost: CostRequest { usd_micros: 50_000, ..Default::default() },
+        ..req("root", "pay_invoice", json!({"id": 7, "amount": 30}))
+    };
+    match propose(&mut k, "r", pay).unwrap() {
+        Proposal::Allowed { idempotency_key, .. } => idempotency_key,
+        other => panic!("{other:?}"),
+    }
+    // The process dies here: no complete, no end_run.
+}
+
+fn resume_to_payment(store: &Arc<MemoryStore>, pay_class: EffectClass) -> (Kernel, Proposal) {
+    let mut k = Kernel::new(store.clone());
+    k.open_resume("r", Some("git:v1".into()), false, 10).unwrap();
+    call_tool(&mut k, "r", "lookup_invoice", json!({"id": 7}), None, json!("ignored: replayed"));
+    let pay = EffectRequest {
+        effect_class: pay_class,
+        cost: CostRequest { usd_micros: 50_000, ..Default::default() },
+        ..req("root", "pay_invoice", json!({"id": 7, "amount": 30}))
+    };
+    let p = propose(&mut k, "r", pay).unwrap();
+    (k, p)
+}
+
+#[test]
+fn an_irreversible_call_cut_off_by_a_crash_is_never_rerun_automatically() {
+    let store = Arc::new(MemoryStore::default());
+    let key = crash_mid_payment(&store, EffectClass::Irreversible);
+    let (mut k, p) = resume_to_payment(&store, EffectClass::Irreversible);
+    let Proposal::InDoubt(info) = p else { panic!("{p:?}") };
+    assert_eq!(info.idempotency_key, key);
+
+    // The payment provider says it went through: record that, run nothing.
+    let Proposal::Replayed { result: Replayed::Ok { value_id }, .. } =
+        k.resolve_in_doubt("r", &info.identity.to_string(), Some(json!({"paid": true})), "reconcile").unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(k.value("r", &whole(value_id)).unwrap(), json!({"paid": true}));
+    // Its worst case was charged; the budget survived the crash.
+    assert_eq!(k.account_status("r", Ledger::ROOT).unwrap().spent.usd_micros, 50_000);
+    k.end_run("r", "completed", Some(json!("ok")), None).unwrap();
+    k.close("r");
+    // The whole run, crash included, replays cleanly.
+    k.open_replay("r", "replay").unwrap();
+    call_tool(&mut k, "replay", "lookup_invoice", json!({"id": 7}), None, json!("x"));
+    assert!(matches!(propose(&mut k, "replay", req("root", "pay_invoice", json!({"id": 7, "amount": 30}))).unwrap(), Proposal::Replayed { .. }));
+    k.end_run("replay", "completed", Some(json!("ok")), None).unwrap();
+}
+
+#[test]
+fn a_call_that_did_not_happen_runs_again_with_the_same_key() {
+    let store = Arc::new(MemoryStore::default());
+    let key = crash_mid_payment(&store, EffectClass::Irreversible);
+    let (mut k, p) = resume_to_payment(&store, EffectClass::Irreversible);
+    let Proposal::InDoubt(info) = p else { panic!() };
+    match k.resolve_in_doubt("r", &info.identity.to_string(), None, "reconcile").unwrap() {
+        Proposal::Allowed { idempotency_key, .. } => assert_eq!(idempotency_key, key),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn read_only_and_idempotent_calls_are_simply_rerun() {
+    for class in [EffectClass::ReadOnly, EffectClass::Idempotent] {
+        let store = Arc::new(MemoryStore::default());
+        let key = crash_mid_payment(&store, class);
+        let (_, p) = resume_to_payment(&store, class);
+        match p {
+            Proposal::Allowed { idempotency_key, .. } => assert_eq!(idempotency_key, key),
+            other => panic!("{class:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_person_can_settle_an_in_doubt_call_before_resuming() {
+    let store = Arc::new(MemoryStore::default());
+    crash_mid_payment(&store, EffectClass::Irreversible);
+    let mut k = Kernel::new(store.clone());
+    let identity = CallIdentity { task_path: "root".into(), seq: 1 };
+    k.resolve_offline("r", &identity, Some(json!({"paid": true})), "ops@corp.com").unwrap();
+    let (_, p) = resume_to_payment(&store, EffectClass::Irreversible);
+    assert!(matches!(p, Proposal::Replayed { .. }), "{p:?}");
+}
+
+#[test]
+fn resuming_with_changed_code_is_refused_unless_allowed() {
+    let store = Arc::new(MemoryStore::default());
+    crash_mid_payment(&store, EffectClass::Irreversible);
+    let mut k = Kernel::new(store.clone());
+    assert!(matches!(k.open_resume("r", Some("git:v2".into()), false, 10), Err(KernelError::CodeChanged { .. })));
+
+    k.open_resume("r", Some("git:v2".into()), true, 10).unwrap();
+    // The new code looks up a different invoice: reported, and run live, never paired with the old result.
+    let id = allowed(propose(&mut k, "r", req("root", "lookup_invoice", json!({"id": 8}))).unwrap());
+    k.complete("r", id, Outcome::Ok { value: json!({}) }, None).unwrap();
+    assert_eq!(k.mismatches("r").unwrap().len(), 1);
+}
+
+#[test]
+fn finished_runs_cannot_be_resumed() {
+    let store = Arc::new(MemoryStore::default());
+    let mut k = Kernel::new(store.clone());
+    start_m4(&mut k, "r", Policy::default(), BudgetConfig::default(), None);
+    k.end_run("r", "completed", Some(json!(1)), None).unwrap();
+    k.close("r");
+    assert!(matches!(k.open_resume("r", None, false, 0), Err(KernelError::RunFinished(..))));
 }
