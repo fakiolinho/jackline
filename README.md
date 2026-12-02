@@ -17,6 +17,7 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 |---|---|
 | [`docs/spec/guarantees.md`](docs/spec/guarantees.md) | The guarantee specification: what Jackline promises, what it doesn't, and how each promise will be tested. |
 | [`docs/spec/python-api.md`](docs/spec/python-api.md) | Draft of the Python API: runs, handles and labels, tools and capabilities, policies, approvals, budgets, resume and replay, with a full example. |
+| [`docs/spec/kernel-architecture.md`](docs/spec/kernel-architecture.md) | Draft of the Rust kernel architecture: the effect protocol, call identity, labels, budget ledger, policy engine, journal, bindings, performance targets and the build order for the prototype. |
 | [`docs/competitors.md`](docs/competitors.md) | Jackline against its closest competitors (Nudge, BAML, Chidori, ETAS, CaMeL), promise by promise, from reading their source code and papers. |
 | [`reports/Kedge language due diligence.md`](<reports/Kedge language due diligence.md>) | Due-diligence report: competitors, demand, feasibility, name check, adoption lessons and research papers. Explains why Jackline is a library first rather than a new language. Written under the earlier working name, "Kedge". |
 | [`research_notes/`](research_notes) | The underlying research notes, with sources. |
