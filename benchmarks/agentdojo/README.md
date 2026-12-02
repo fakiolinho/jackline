@@ -10,6 +10,18 @@ uv pip install agentdojo
 python benchmarks/agentdojo/run_free.py
 ```
 
+## Real models (costs money)
+
+```bash
+python benchmarks/agentdojo/run_model.py --model claude-haiku-5-5 --suite banking --cap 1.00
+```
+
+- **Hard spending cap.** Before every model call, the runner reserves that call's worst case (a safe overestimate of the input, plus `max_tokens` of output) and stops before the cap could be exceeded. That's the same rule Jackline's kernel uses.
+- **`--fake`** swaps in a stand-in client to check the plumbing with no network and no cost.
+- **Needs `ANTHROPIC_API_KEY`** in the environment.
+- **Compatibility shim:** AgentDojo 0.1.35 calls `MessageParam(...)`, which current `anthropic` SDKs (2.x) no longer allow because it became a type union. The runner replaces it with a plain dict, which is what goes on the wire anyway. Found by the `--fake` check, before any money was spent.
+- AgentDojo's Claude wrapper is created with `temperature=None`, because current models reject non-default sampling parameters.
+
 ## Free evaluation (no model, no cost)
 
 Two scripted models stand in for a real one:
