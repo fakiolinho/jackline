@@ -1,6 +1,6 @@
 # AgentDojo benchmark plan
 
-**Status:** planned, not run. Running it costs API money, so it needs an explicit OK and a budget.
+**Status:** step 1 done: the harness is built and the free evaluation is run ([results](../../benchmarks/agentdojo/README.md)): with a fully hijacked model, 0 of 935 attacks executed; with a perfect model, 40.2% of tasks completed. Steps 2–4 use real models and cost money, so each needs an explicit OK and a budget.
 **Date:** 2026-12-02
 **Why:** the spec's alpha bar (G4, section 7) asks for published AgentDojo numbers, compared like-for-like with FIDES's taint-tracking baseline. Until then, how much legitimate work Jackline's strict rules refuse is unmeasured.
 

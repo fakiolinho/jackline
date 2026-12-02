@@ -9,7 +9,7 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 - **policy-checked on data flow:** untrusted or secret data can't reach the tools the policy forbids;
 - **journaled:** recorded before and after it runs, so runs can be resumed safely, audited and replayed as tests.
 
-> **Status: early prototype, milestone M5 (alpha) in progress.** Recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI work. Still missing: published benchmark numbers ([plan](docs/benchmarks/agentdojo-plan.md)), a test against a real model API, and a PyPI release. Not for production use.
+> **Status: early prototype, milestone M5 (alpha) in progress.** Recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI work. First benchmark numbers are in, with scripted models: [on AgentDojo](benchmarks/agentdojo/README.md), a fully hijacked model executed 0 of 935 attacks, and a perfect model completed 40.2% of legitimate tasks (the known cost of strict labels). Still missing: runs with real models (they cost money), a test against a real model API, and a PyPI release. Not for production use.
 
 ## What works today
 

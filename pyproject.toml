@@ -19,6 +19,7 @@ anthropic = ["anthropic>=1.0"]
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=0.24", "pydantic>=2", "maturin>=1.8,<2"]
+bench = ["agentdojo>=0.1.35"]
 
 [tool.maturin]
 manifest-path = "crates/jackline-py/Cargo.toml"
