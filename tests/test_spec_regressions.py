@@ -165,9 +165,7 @@ async def test_a_reveal_inside_a_sub_run_taints_the_parent():
                 await run.call(transfer, to="attacker")
         return "ok"
 
-    result = await jl.start(
-        agent, policy=jl.Policy([jl.requires_trusted("transfer")]), journal=jl.journal.memory()
-    )
+    result = await jl.start(agent, policy=jl.Policy([jl.requires_trusted("transfer")]), journal=jl.journal.memory())
     assert result.value == "ok", result.error
     assert TRANSFERS == []
 
@@ -356,9 +354,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def cli(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [sys.executable, "-m", "jackline.cli", *args], capture_output=True, text=True, cwd=FIXTURES
-    )
+    return subprocess.run([sys.executable, "-m", "jackline.cli", *args], capture_output=True, text=True, cwd=FIXTURES)
 
 
 def test_a_missing_journal_is_an_error(tmp_path):
