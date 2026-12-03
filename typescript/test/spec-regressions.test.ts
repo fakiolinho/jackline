@@ -151,9 +151,12 @@ describe("approval expiry holds on resume (G5)", () => {
   test("an expired request with no decision is asked again", async () => {
     await paused(0.05);
     await sleep(100);
+    // The new request has the same 50 ms lifetime, so compare against the time
+    // before the resume: on a slow runner it can expire again before we look.
+    const before = Date.now();
     const again = await jl.resume(emailAgent, "r", { journal: db, approver: jl.approvals.pause() });
     expect(again.status).toBe("paused");
-    expect(again.pending[0]!.expiresAt).toBeGreaterThan(Date.now());
+    expect(again.pending[0]!.expiresAt).toBeGreaterThan(before);
   });
 });
 
