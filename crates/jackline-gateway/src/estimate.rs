@@ -49,22 +49,57 @@ impl Endpoint {
 /// the reservation safe but conservative. Images sent as base64 are
 /// overestimated the most. A real tokenizer can replace this later.
 pub fn input_token_bound(body: &Value) -> u64 {
-    fn walk(v: &Value) -> u64 {
-        match v {
-            Value::String(s) => s.len() as u64,
-            Value::Array(a) => 4 + a.iter().map(walk).sum::<u64>(),
-            Value::Object(o) => {
-                4 + o
-                    .iter()
-                    .filter(|(k, _)| !NOT_SENT_TO_MODEL.contains(&k.as_str()))
-                    .map(|(k, v)| k.len() as u64 + walk(v))
-                    .sum::<u64>()
-            }
-            Value::Number(_) => 4,
-            Value::Bool(_) | Value::Null => 1,
-        }
+    16 + walk(body, &|s: &str| s.len() as u64)
+}
+
+/// Tokens allowed for one image: above what the providers charge for the
+/// largest image they accept at full detail.
+pub const IMAGE_TOKENS: u64 = 2_500;
+/// Tokens allowed for one file (a PDF, say). Files can't be bounded without
+/// reading them, so this is a generous allowance, not a bound.
+pub const FILE_TOKENS: u64 = 100_000;
+
+/// What an image or file part costs on top of its text, from its `type`.
+fn media_allowance(o: &serde_json::Map<String, Value>) -> u64 {
+    match o.get("type").and_then(Value::as_str) {
+        Some("input_image" | "image_url" | "image") => IMAGE_TOKENS,
+        Some("input_file" | "file" | "document") => FILE_TOKENS,
+        _ => 0,
     }
-    16 + walk(body)
+}
+
+/// Inline data (base64 images and files) is billed as media, not as text.
+fn is_inline_data(s: &str) -> bool {
+    s.len() > 256 && (s.starts_with("data:") || !s.contains(' ') && s.len() > 4096)
+}
+
+fn walk(v: &Value, count: &dyn Fn(&str) -> u64) -> u64 {
+    match v {
+        Value::String(s) if is_inline_data(s) => 0,
+        Value::String(s) => count(s),
+        Value::Array(a) => 4 + a.iter().map(|v| walk(v, count)).sum::<u64>(),
+        Value::Object(o) => {
+            4 + media_allowance(o)
+                + o.iter()
+                    .filter(|(k, _)| !NOT_SENT_TO_MODEL.contains(&k.as_str()))
+                    .map(|(k, v)| count(k) + walk(v, count))
+                    .sum::<u64>()
+        }
+        Value::Number(_) => 4,
+        Value::Bool(_) | Value::Null => 1,
+    }
+}
+
+/// A tighter bound for OpenAI models, counted with the model's own
+/// tokenizer: the tokens of every string and key, a few tokens of framing per
+/// object and array, and a margin of 10% plus 32 tokens for how the provider
+/// renders messages and tool definitions. `None` when the model's tokenizer
+/// isn't known (Anthropic's isn't public).
+pub fn input_token_count(model: &str, body: &Value) -> Option<u64> {
+    let tokenizer = tiktoken_rs::tokenizer::get_tokenizer(model)?;
+    let bpe = tiktoken_rs::bpe_for_tokenizer(tokenizer).ok()?;
+    let raw = 16 + walk(body, &|s: &str| bpe.count_ordinary(s) as u64);
+    Some(raw + raw / 10 + 32)
 }
 
 /// Request fields that steer the API and aren't tokenized as input.
@@ -288,6 +323,34 @@ mod tests {
         let bound = input_token_bound(&body);
         assert!(bound >= "hello there".len() as u64);
         assert!(bound < 100);
+    }
+
+    #[test]
+    fn the_tokenizer_count_is_tighter_and_still_covers_the_text() {
+        let text = "The quick brown fox jumps over the lazy dog. ".repeat(200);
+        let body = json!({"model": "gpt-5.5", "input": [{"role": "user", "content": text}]});
+        let bytes = input_token_bound(&body);
+        let counted = input_token_count("gpt-5.5", &body).unwrap();
+        let exact = tiktoken_rs::o200k_base_singleton().count_ordinary(&text) as u64;
+        assert!(counted >= exact, "{counted} < {exact}");
+        assert!(
+            counted * 3 < bytes,
+            "{counted} isn't much tighter than {bytes}"
+        );
+        assert_eq!(input_token_count("claude-opus-5-5", &body), None);
+    }
+
+    #[test]
+    fn images_and_files_get_an_allowance_not_their_base64() {
+        let b64 = "A".repeat(100_000);
+        let body = json!({"input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "what is this"},
+            {"type": "input_image", "image_url": format!("data:image/png;base64,{b64}")},
+            {"type": "input_file", "file_data": b64},
+        ]}]});
+        let bound = input_token_bound(&body);
+        assert!(bound >= IMAGE_TOKENS + FILE_TOKENS);
+        assert!(bound < IMAGE_TOKENS + FILE_TOKENS + 500);
     }
 
     #[test]
