@@ -1,0 +1,369 @@
+//! Budget counters in Redis, shared by several gateways.
+//!
+//! Each reservation is one Lua script, so checking every limit on the path
+//! and reserving on every scope happen atomically across all gateways.
+//! Settling is a second script. Counters are hashes with the fields `spent`,
+//! `reserved` (micro-dollars) and `calls`, one per scope and window:
+//! `{prefix}<scope>|life`, `|d<day>` (kept for three days) and `|m<minute>`
+//! (kept for two minutes).
+//!
+//! Every key carries the same Redis Cluster hash tag (`{prefix}`), so a
+//! script's keys are always in one slot.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use redis::aio::ConnectionManager;
+use redis::Script;
+
+use crate::budget::{Budgets, Exceeded, Reservation, Window};
+use crate::config::BudgetRule;
+use crate::scope::Scope;
+
+const RESERVE: &str = r#"
+local amount = tonumber(ARGV[1])
+local force = ARGV[2] == "1"
+local nchecks = tonumber(ARGV[3])
+local exceeded, would = 0, 0
+for i = 0, nchecks - 1 do
+  local k = tonumber(ARGV[4 + i * 3])
+  local kind = ARGV[5 + i * 3]
+  local limit = tonumber(ARGV[6 + i * 3])
+  local v
+  if kind == "m" then
+    local h = redis.call("HMGET", KEYS[k], "spent", "reserved")
+    v = (tonumber(h[1]) or 0) + (tonumber(h[2]) or 0) + amount
+  else
+    v = (tonumber(redis.call("HGET", KEYS[k], "calls")) or 0) + 1
+  end
+  if v > limit then
+    exceeded, would = i + 1, v
+    break
+  end
+end
+if exceeded > 0 and not force then
+  return {exceeded, would}
+end
+local base = 3 + nchecks * 3
+for k = 1, #KEYS do
+  local money = ARGV[base + 1 + (k - 1) * 3]
+  local calls = ARGV[base + 2 + (k - 1) * 3]
+  local ttl = tonumber(ARGV[base + 3 + (k - 1) * 3])
+  if money == "1" then redis.call("HINCRBY", KEYS[k], "reserved", amount) end
+  if calls == "1" then redis.call("HINCRBY", KEYS[k], "calls", 1) end
+  if ttl > 0 then redis.call("EXPIRE", KEYS[k], ttl) end
+end
+return {exceeded, would}
+"#;
+
+const SETTLE: &str = r#"
+for k = 1, #KEYS do
+  redis.call("HINCRBY", KEYS[k], "reserved", -tonumber(ARGV[1]))
+  redis.call("HINCRBY", KEYS[k], "spent", tonumber(ARGV[2]))
+end
+return 1
+"#;
+
+const DAY_TTL_SECONDS: u64 = 3 * 86_400;
+const MINUTE_TTL_SECONDS: u64 = 120;
+
+pub struct RedisBudgets {
+    /// The rules and the check list; its own counters are unused.
+    rules: Budgets,
+    conn: ConnectionManager,
+    prefix: String,
+    reserve: Arc<Script>,
+    settle: Arc<Script>,
+}
+
+impl RedisBudgets {
+    pub async fn connect(rules: Vec<BudgetRule>, url: &str, prefix: &str) -> Result<Self> {
+        let client = redis::Client::open(url).context("bad Redis URL")?;
+        let conn = ConnectionManager::new(client)
+            .await
+            .context("can't connect to Redis")?;
+        Ok(RedisBudgets {
+            rules: Budgets::new(rules),
+            conn,
+            prefix: prefix.to_string(),
+            reserve: Arc::new(Script::new(RESERVE)),
+            settle: Arc::new(Script::new(SETTLE)),
+        })
+    }
+
+    fn key(&self, scope: &str, window: Window) -> String {
+        let w = match window {
+            Window::Life => "life".to_string(),
+            Window::Day(d) => format!("d{d}"),
+            Window::Minute(m) => format!("m{m}"),
+        };
+        format!("{{{}}}{scope}|{w}", self.prefix)
+    }
+
+    pub async fn reserve(
+        &self,
+        scope: &Scope,
+        amount_micros: u64,
+        now_ms: u64,
+        force: bool,
+    ) -> Result<(Reservation, Option<Exceeded>)> {
+        let checks = self.rules.checks(scope, now_ms);
+        // One entry per counter: (money, calls, ttl).
+        let mut index: HashMap<(String, Window), usize> = HashMap::new();
+        let mut keys: Vec<((String, Window), bool, bool)> = Vec::new();
+        let mut check_args: Vec<(usize, &str, u64)> = Vec::new();
+        for c in &checks {
+            let i = *index.entry(c.key.clone()).or_insert_with(|| {
+                keys.push((c.key.clone(), false, false));
+                keys.len() - 1
+            });
+            if c.money {
+                keys[i].1 = true;
+            } else {
+                keys[i].2 = true;
+            }
+            check_args.push((i + 1, if c.money { "m" } else { "c" }, c.limit_value));
+        }
+        let mut invocation = self.reserve.prepare_invoke();
+        for ((scope, window), _, _) in &keys {
+            invocation.key(self.key(scope, *window));
+        }
+        invocation
+            .arg(amount_micros)
+            .arg(if force { "1" } else { "0" })
+            .arg(check_args.len());
+        for (k, kind, limit) in &check_args {
+            invocation.arg(*k).arg(*kind).arg(*limit);
+        }
+        for ((_, window), money, calls) in &keys {
+            let ttl = match window {
+                Window::Life => 0,
+                Window::Day(_) => DAY_TTL_SECONDS,
+                Window::Minute(_) => MINUTE_TTL_SECONDS,
+            };
+            invocation
+                .arg(if *money { "1" } else { "0" })
+                .arg(if *calls { "1" } else { "0" })
+                .arg(ttl);
+        }
+        let mut conn = self.conn.clone();
+        let (hit, would_be): (usize, u64) = invocation
+            .invoke_async(&mut conn)
+            .await
+            .context("Redis budget reservation failed")?;
+        let exceeded = (hit > 0).then(|| checks[hit - 1].exceeded(would_be));
+        if exceeded.is_some() && !force {
+            return Ok((Reservation::default(), exceeded));
+        }
+        let money = keys
+            .iter()
+            .filter(|(_, money, _)| *money)
+            .map(|(k, _, _)| k.clone())
+            .collect();
+        Ok((
+            Reservation {
+                money,
+                amount_micros,
+            },
+            exceeded,
+        ))
+    }
+
+    pub async fn settle(&self, reservation: &Reservation, actual_micros: u64) -> Result<()> {
+        if reservation.money.is_empty() {
+            return Ok(());
+        }
+        let mut invocation = self.settle.prepare_invoke();
+        for (scope, window) in &reservation.money {
+            invocation.key(self.key(scope, *window));
+        }
+        invocation.arg(reservation.amount_micros).arg(actual_micros);
+        let mut conn = self.conn.clone();
+        let _: i64 = invocation
+            .invoke_async(&mut conn)
+            .await
+            .context("Redis budget settlement failed")?;
+        Ok(())
+    }
+
+    /// Settle without waiting (from a `Drop`). Needs a Tokio runtime; the
+    /// gateway always has one.
+    pub fn settle_in_background(&self, reservation: &Reservation, actual_micros: u64) {
+        if reservation.money.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::error!("no runtime to settle a Redis reservation on");
+            return;
+        };
+        let job = SettleJob {
+            keys: reservation
+                .money
+                .iter()
+                .map(|(s, w)| self.key(s, *w))
+                .collect(),
+            reserved: reservation.amount_micros,
+            actual: actual_micros,
+            conn: self.conn.clone(),
+            script: self.settle.clone(),
+        };
+        handle.spawn(async move {
+            if let Err(e) = job.run().await {
+                tracing::error!(error = %e, "Redis budget settlement failed");
+            }
+        });
+    }
+
+    /// The reservation a call made, rebuilt from its scope and start time (to
+    /// settle calls a crashed gateway left open).
+    pub fn reservation_for(&self, scope: &Scope, started_ms: u64, amount: u64) -> Reservation {
+        let mut money: Vec<(String, Window)> = Vec::new();
+        for c in self.rules.checks(scope, started_ms) {
+            if c.money && !money.contains(&c.key) {
+                money.push(c.key.clone());
+            }
+        }
+        Reservation {
+            money,
+            amount_micros: amount,
+        }
+    }
+
+    /// Spent and reserved money on a scope today (for tests).
+    pub async fn today(&self, scope: &str, now_ms: u64) -> Result<(u64, u64)> {
+        let mut conn = self.conn.clone();
+        let key = self.key(scope, Window::Day(now_ms / crate::budget::DAY_MS));
+        let (spent, reserved): (Option<i64>, Option<i64>) = redis::cmd("HMGET")
+            .arg(&key)
+            .arg("spent")
+            .arg("reserved")
+            .query_async(&mut conn)
+            .await?;
+        Ok((spent.unwrap_or(0) as u64, reserved.unwrap_or(0) as u64))
+    }
+}
+
+struct SettleJob {
+    keys: Vec<String>,
+    reserved: u64,
+    actual: u64,
+    conn: ConnectionManager,
+    script: Arc<Script>,
+}
+
+impl SettleJob {
+    async fn run(mut self) -> Result<()> {
+        let mut invocation = self.script.prepare_invoke();
+        for k in &self.keys {
+            invocation.key(k);
+        }
+        invocation.arg(self.reserved).arg(self.actual);
+        let _: i64 = invocation.invoke_async(&mut self.conn).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scope::Pattern;
+
+    /// Set JACKLINE_TEST_REDIS_URL (like redis://127.0.0.1:6379) to run these.
+    fn redis_url() -> Option<String> {
+        std::env::var("JACKLINE_TEST_REDIS_URL").ok()
+    }
+
+    fn rules() -> Vec<BudgetRule> {
+        vec![
+            BudgetRule {
+                pattern: Pattern::parse("p").unwrap(),
+                usd_micros: Some(10_000),
+                usd_micros_per_day: None,
+                steps: None,
+                calls_per_minute: None,
+            },
+            BudgetRule {
+                pattern: Pattern::parse("p/s:*").unwrap(),
+                usd_micros: None,
+                usd_micros_per_day: Some(5_000),
+                steps: None,
+                calls_per_minute: Some(1_000),
+            },
+        ]
+    }
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    fn prefix() -> String {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!(
+            "jltest-{}-{}-{n}",
+            std::process::id(),
+            crate::server::now_ms()
+        )
+    }
+
+    #[tokio::test]
+    async fn two_gateways_never_settle_above_a_shared_limit() {
+        let Some(url) = redis_url() else { return };
+        let prefix = prefix();
+        let a = Arc::new(RedisBudgets::connect(rules(), &url, &prefix).await.unwrap());
+        let b = Arc::new(RedisBudgets::connect(rules(), &url, &prefix).await.unwrap());
+        let mut tasks = Vec::new();
+        for i in 0..16 {
+            let node = if i % 2 == 0 { a.clone() } else { b.clone() };
+            tasks.push(tokio::spawn(async move {
+                let scope = Scope::parse(&format!("p/s:{}", i % 4)).unwrap();
+                let mut ok = 0u64;
+                for _ in 0..50 {
+                    let (r, e) = node.reserve(&scope, 100, NOW, false).await.unwrap();
+                    if e.is_none() {
+                        node.settle(&r, 100).await.unwrap();
+                        ok += 1;
+                    }
+                }
+                ok
+            }));
+        }
+        let mut ok = 0;
+        for t in tasks {
+            ok += t.await.unwrap();
+        }
+        assert_eq!(
+            ok, 100,
+            "the platform's $0.01 fits exactly 100 calls of $0.0001"
+        );
+        let mut conn = a.conn.clone();
+        let (spent, reserved): (i64, i64) = redis::cmd("HMGET")
+            .arg(a.key("p", Window::Life))
+            .arg("spent")
+            .arg("reserved")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!((spent, reserved), (10_000, 0));
+    }
+
+    #[tokio::test]
+    async fn a_refused_call_reserves_nothing_and_shadow_reserves_anyway() {
+        let Some(url) = redis_url() else { return };
+        let r = RedisBudgets::connect(rules(), &url, &prefix())
+            .await
+            .unwrap();
+        let s = Scope::parse("p/s:1").unwrap();
+        let (_, e) = r.reserve(&s, 6_000, NOW, false).await.unwrap();
+        let e = e.unwrap();
+        assert_eq!(
+            (e.scope.as_str(), e.limit, e.would_be),
+            ("p/s:1", "usd_per_day", 6_000)
+        );
+        assert_eq!(r.today("p/s:1", NOW).await.unwrap(), (0, 0));
+        let (res, e) = r.reserve(&s, 6_000, NOW, true).await.unwrap();
+        assert!(e.is_some());
+        assert_eq!(r.today("p/s:1", NOW).await.unwrap(), (0, 6_000));
+        r.settle(&res, 1_000).await.unwrap();
+        assert_eq!(r.today("p/s:1", NOW).await.unwrap(), (1_000, 0));
+    }
+}

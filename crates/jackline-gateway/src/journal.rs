@@ -57,6 +57,14 @@ pub struct Finish {
     pub note: Option<String>,
 }
 
+/// A call the gateway stopped in the middle of, closed at the next start.
+#[derive(Debug, Clone)]
+pub struct Interrupted {
+    pub scope: String,
+    pub started_ms: u64,
+    pub reserved_micros: u64,
+}
+
 pub struct Journal {
     conn: Mutex<Connection>,
 }
@@ -246,27 +254,34 @@ impl Journal {
 
     /// Calls that started but never finished (the gateway stopped mid-call).
     /// They are completed with their reservation as an estimated cost.
-    pub fn close_interrupted(&self, now_ms: u64) -> Result<usize> {
-        let ids: Vec<(i64, i64)> = {
+    pub fn close_interrupted(&self, now_ms: u64) -> Result<Vec<Interrupted>> {
+        let open: Vec<(i64, i64, String, i64)> = {
             let conn = self.conn.lock().expect("journal lock");
-            let mut stmt =
-                conn.prepare("SELECT id, reserved_micros FROM calls WHERE finished_ms IS NULL")?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut stmt = conn.prepare(
+                "SELECT id, reserved_micros, scope, started_ms FROM calls WHERE finished_ms IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        for (id, reserved) in &ids {
+        let mut closed = Vec::new();
+        for (id, reserved, scope, started) in open {
             self.finish(
-                *id,
+                id,
                 &Finish {
                     finished_ms: now_ms,
-                    cost_micros: Some(*reserved as u64),
+                    cost_micros: Some(reserved as u64),
                     estimated: true,
                     note: Some("interrupted: the gateway stopped before the call finished".into()),
                     ..Finish::default()
                 },
             )?;
+            closed.push(Interrupted {
+                scope,
+                started_ms: started as u64,
+                reserved_micros: reserved as u64,
+            });
         }
-        Ok(ids.len())
+        Ok(closed)
     }
 
     pub fn rows_since(&self, since_ms: u64) -> Result<Vec<Row>> {
@@ -425,7 +440,7 @@ mod tests {
         }
         let open = j.start(&start("r2")).unwrap();
         assert!(j.verify().unwrap().is_empty());
-        assert_eq!(j.close_interrupted(5).unwrap(), 1);
+        assert_eq!(j.close_interrupted(5).unwrap().len(), 1);
         let rows = j.rows_since(0).unwrap();
         assert_eq!(rows.len(), 4);
         let interrupted = rows.iter().find(|r| r.id == open).unwrap();

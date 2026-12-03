@@ -3,6 +3,7 @@
 //! See `docs/spec/gateway.md`.
 
 pub mod budget;
+pub mod budget_redis;
 pub mod config;
 pub mod estimate;
 pub mod journal;
