@@ -34,6 +34,15 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME doesn't match the version in Cargo.toml ($version)"
             exit 1
           fi
+          # The internal crates' pinned versions must match too.
+          python3 - "$version" <<'PY'
+          import sys, tomllib
+          want = "=" + sys.argv[1]
+          deps = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["dependencies"]
+          bad = {k: v["version"] for k, v in deps.items() if k.startswith("jackline-") and v["version"] != want}
+          if bad:
+              sys.exit(f"::error::[workspace.dependencies] versions don't match {want}: {bad}")
+          PY
           case "$version" in *-*) pre=true ;; *) pre=false ;; esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
@@ -105,7 +114,7 @@ jobs:
         shell: bash
         run: |
           rm -rf python  # make sure the installed wheel is what gets imported
-          python -m pip install --no-index --find-links dist jackline
+          python -m pip install --pre --no-index --find-links dist jackline
           python -m pip install pydantic  # used by the demos
           python -c "import jackline; print('jackline', jackline.__version__)"
           jackline --help > /dev/null

@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-jackline-core = { version = "0.1.0-dev", path = "../jackline-core" }
+jackline-core = { workspace = true }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde_json = "1.0.154"
 

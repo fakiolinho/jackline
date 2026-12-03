@@ -9,7 +9,7 @@ LABEL org.opencontainers.image.source="https://github.com/fakiolinho/jackline" \
       org.opencontainers.image.licenses="MIT"
 
 COPY dist/ /tmp/dist/
-RUN pip install --no-cache-dir --no-index --find-links /tmp/dist jackline \
+RUN pip install --no-cache-dir --pre --no-index --find-links /tmp/dist jackline \
     && rm -rf /tmp/dist \
     && useradd --create-home --uid 1000 jackline
 

@@ -4,6 +4,18 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.1.0-alpha.1] - 2026-12-03
+
+The first public alpha. The Python library works end to end; the API and the journal format may still change before 1.0. Not for production use.
+
+### Known limitations
+
+- **Replay compares only `code_version`,** not the policy or the Jackline version (G9).
+- **The journal's hash chain** catches edits to recorded values, but not extra JSON keys added to an entry or truncation of a run's last entries. It is tamper-evident, not signed.
+- **Synchronous (`def`) tools** aren't cut off by a run's deadline.
+- **Strict labels refuse legitimate work.** On AgentDojo with Claude Haiku 5.5, 35% of tasks complete under Jackline, against 90% without it.
+- **Windows wheels are built but untested,** and the MCP adapter has only been tested against a fake session.
+
 ### Added
 
 - **Journal and offline replay (M1).** Every effect is journaled in a hash-chained SQLite journal before it runs. Recorded runs replay with no network, and `Divergence` names the exact call that changed.
