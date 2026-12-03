@@ -58,6 +58,12 @@ struct RawConfig {
     #[serde(default)]
     budget_store: BudgetStoreConfig,
     #[serde(default)]
+    payload_mode: PayloadMode,
+    #[serde(default)]
+    payloads: Vec<RawPayloadRule>,
+    #[serde(default)]
+    redaction: crate::redact::RedactionConfig,
+    #[serde(default)]
     prices: BTreeMap<String, UsdPrice>,
     #[serde(default)]
     budget: Vec<RawBudget>,
@@ -96,6 +102,56 @@ fn default_key_env() -> String {
 }
 fn default_timeout() -> u64 {
     600
+}
+
+/// What the journal keeps of prompts and outputs (W5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PayloadMode {
+    /// The payload, after redaction, stored apart from the hash chain.
+    Full,
+    /// Only its hash (the default).
+    #[default]
+    Hashed,
+    /// Neither: metadata only.
+    None,
+}
+
+impl PayloadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PayloadMode::Full => "full",
+            PayloadMode::Hashed => "hashed",
+            PayloadMode::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPayloadRule {
+    scope: String,
+    mode: Option<PayloadMode>,
+    payload_ttl_days: Option<u64>,
+    entry_ttl_days: Option<u64>,
+}
+
+/// Payload mode and retention for the scopes a pattern matches. The most
+/// specific matching rule wins.
+#[derive(Debug, Clone)]
+pub struct PayloadRule {
+    pub pattern: Pattern,
+    pub mode: Option<PayloadMode>,
+    pub payload_ttl_days: Option<u64>,
+    pub entry_ttl_days: Option<u64>,
+}
+
+/// What applies to one scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayloadPolicy {
+    pub mode: PayloadMode,
+    pub payload_ttl_days: Option<u64>,
+    pub entry_ttl_days: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -230,6 +286,9 @@ pub struct Config {
     pub anthropic: Option<AnthropicUpstream>,
     pub auth: Auth,
     pub budget_store: BudgetStoreConfig,
+    pub payload_mode: PayloadMode,
+    pub payload_rules: Vec<PayloadRule>,
+    pub redaction: crate::redact::RedactionConfig,
     pub prices: Prices,
     pub budgets: Vec<BudgetRule>,
 }
@@ -319,9 +378,44 @@ impl Config {
             anthropic: raw.anthropic,
             auth: raw.auth,
             budget_store: raw.budget_store,
+            payload_mode: raw.payload_mode,
+            payload_rules: raw
+                .payloads
+                .into_iter()
+                .map(|r| {
+                    Ok(PayloadRule {
+                        pattern: Pattern::parse(&r.scope)?,
+                        mode: r.mode,
+                        payload_ttl_days: r.payload_ttl_days,
+                        entry_ttl_days: r.entry_ttl_days,
+                    })
+                })
+                .collect::<Result<_>>()?,
+            redaction: raw.redaction,
             prices: Prices { book },
             budgets,
         })
+    }
+}
+
+impl Config {
+    /// The payload mode and retention for a scope: the most specific rule
+    /// whose pattern matches a prefix of the scope, over the default mode.
+    pub fn payload_policy(&self, scope: &crate::scope::Scope) -> PayloadPolicy {
+        let mut best: Option<(usize, &PayloadRule)> = None;
+        for rule in &self.payload_rules {
+            for (n, _) in scope.prefixes() {
+                if rule.pattern.matches_prefix(scope, n) && best.is_none_or(|(b, _)| n >= b) {
+                    best = Some((n, rule));
+                }
+            }
+        }
+        let rule = best.map(|(_, r)| r);
+        PayloadPolicy {
+            mode: rule.and_then(|r| r.mode).unwrap_or(self.payload_mode),
+            payload_ttl_days: rule.and_then(|r| r.payload_ttl_days),
+            entry_ttl_days: rule.and_then(|r| r.entry_ttl_days),
+        }
     }
 }
 
@@ -396,6 +490,20 @@ mod tests {
             c.prices.key_for("claude-opus-5-5").as_deref(),
             Some("claude-opus-5-5")
         );
+    }
+
+    #[test]
+    fn the_most_specific_payload_rule_wins() {
+        let text = format!(
+            "payload_mode = \"none\"\n{EXAMPLE}\n[[payloads]]\nscope = \"platform\"\nmode = \"hashed\"\nentry_ttl_days = 365\n[[payloads]]\nscope = \"platform/org:*\"\nmode = \"full\"\npayload_ttl_days = 30\n"
+        );
+        let c = Config::parse(&text).unwrap();
+        let p = |s: &str| c.payload_policy(&crate::scope::Scope::parse(s).unwrap());
+        assert_eq!(p("platform/org:1/store:2").mode, PayloadMode::Full);
+        assert_eq!(p("platform/org:1/store:2").payload_ttl_days, Some(30));
+        assert_eq!(p("platform").mode, PayloadMode::Hashed);
+        assert_eq!(p("platform").entry_ttl_days, Some(365));
+        assert_eq!(p("other").mode, PayloadMode::None);
     }
 
     #[test]

@@ -266,7 +266,7 @@ The preview (`crates/jackline-gateway`) covers:
 - **W1:** `/v1/responses`, `/v1/chat/completions` and `/v1/embeddings` to OpenAI and `/v1/messages` to Anthropic, with streaming as it arrives; other `/v1` paths forwarded unmetered; gateway keys (as a bearer token or `x-api-key`); `/healthz` and `/metrics`.
 - **W2:** `usd`, `usd_per_day`, `steps` and `calls_per_minute` on nested scopes, reserved all or nothing before forwarding and settled from usage. Counters are in memory and rebuilt from the journal at startup (one gateway), or in Redis, shared by several gateways, with each reservation one atomic Lua script. Postgres isn't supported. The input bound counts bytes, then tokens with the model's tokenizer (OpenAI models) when bytes alone would break a money limit.
 - **W3:** shadow and enforce modes, `jackline-gateway report`.
-- **W5, in part:** the journal stores hashes of prompts and outputs, never the text, with a hash chain per run and `jackline-gateway verify`. Storing payloads, redaction, retention and erasure aren't built. The journal is the gateway's own table, not yet the kernel's run journal.
+- **W5:** payload modes per scope (`full`, `hashed`, `none`), redaction before persistence (emails, phone numbers, IBANs, card numbers, custom patterns), retention (`payload_ttl_days`, `entry_ttl_days`), and `erase`. Payloads are stored apart from the hash chain, and erasures are recorded in their own hash-chained log, so `verify` tells erasure from tampering. The journal is the gateway's own, not yet the kernel's run journal, and its chain still doesn't detect the truncation of a run's last calls.
 
 Measured against a fake provider on a laptop, the gateway added 0.08 ms at p50 and 0.19 ms at p95 before forwarding.
 

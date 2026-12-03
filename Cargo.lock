@@ -1020,6 +1020,7 @@ dependencies = [
  "hex",
  "jackline-core",
  "redis",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",

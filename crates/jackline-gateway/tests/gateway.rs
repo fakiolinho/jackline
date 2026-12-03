@@ -802,3 +802,40 @@ async fn two_gateways_share_a_budget_through_redis() {
     assert_eq!(second.status(), 402, "gateway b sees what gateway a spent");
     assert_eq!(log.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn full_mode_stores_redacted_payloads_and_hashed_mode_stores_none() {
+    let rules = "[[payloads]]\nscope = \"p\"\nmode = \"full\"\n[[payloads]]\nscope = \"n\"\nmode = \"none\"";
+    let env = setup("payloads", "shadow", rules).await;
+    for scope in ["p/conv:1", "q", "n"] {
+        let body = json!({"model": "gpt-test", "input": "Write to maria@example.com about card 4111 1111 1111 1111", "max_output_tokens": 50});
+        let r = env
+            .client
+            .post(format!("http://{}/v1/responses", env.gateway))
+            .bearer_auth(GATEWAY_KEY)
+            .header("x-jackline-scope", scope)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let _ = r.bytes().await;
+    }
+    let rows = wait_for_finished(&env, 3).await;
+    let j = Journal::open_read_only(&env.journal).unwrap();
+    let full = rows.iter().find(|r| r.scope == "p/conv:1").unwrap();
+    let request = String::from_utf8(j.payload(full.id, "request").unwrap().unwrap()).unwrap();
+    assert!(
+        request.contains("[redacted:email]") && request.contains("[redacted:card]"),
+        "{request}"
+    );
+    assert!(!request.contains("maria@example.com") && !request.contains("4111"));
+    let response = j.payload(full.id, "response").unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&response).contains("usage"));
+    for scope in ["q", "n"] {
+        let row = rows.iter().find(|r| r.scope == scope).unwrap();
+        assert!(j.payload(row.id, "request").unwrap().is_none(), "{scope}");
+        assert!(j.payload(row.id, "response").unwrap().is_none(), "{scope}");
+    }
+    assert!(j.verify().unwrap().is_empty());
+}

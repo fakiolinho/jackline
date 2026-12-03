@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+use jackline_gateway::journal::Erase;
 use jackline_gateway::{config::Config, journal::Journal, report, server};
 
 #[derive(Parser)]
@@ -42,10 +43,28 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Check the journal's hash chains.
+    /// Check the journal's hash chains and its log of erasures.
     Verify {
         #[arg(long)]
         journal: Option<PathBuf>,
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+    },
+    /// Delete stored prompts and outputs for a scope (and the scopes under it)
+    /// or a run. The erasure is recorded; the hash chains stay verifiable.
+    Erase {
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long, conflicts_with = "run", required_unless_present = "run")]
+        scope: Option<String>,
+        #[arg(long)]
+        run: Option<String>,
+        /// Also delete the calls themselves (their whole runs), not only payloads.
+        #[arg(long)]
+        entries: bool,
+    },
+    /// Apply the retention rules now (the gateway also does this every hour).
+    Prune {
         #[arg(long, default_value = "jackline.toml")]
         config: PathBuf,
     },
@@ -75,6 +94,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async move {
                 let app = server::App::new(config).await?;
+                server::spawn_retention(app.clone());
                 let listener = tokio::net::TcpListener::bind(listen).await?;
                 tracing::info!(%listen, mode = mode.as_str(), "jackline gateway listening");
                 axum::serve(listener, server::router(app))
@@ -104,11 +124,49 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Erase {
+            config,
+            scope,
+            run,
+            entries,
+        } => {
+            let config = Config::load(&config)?;
+            let journal = Journal::open(&config.journal)?;
+            let filter = match (scope, run) {
+                (Some(s), _) => Erase::Scope(s),
+                (None, Some(r)) => Erase::Run(r),
+                (None, None) => unreachable!("clap requires one"),
+            };
+            let (payloads, calls) = journal.erase(&filter, entries, server::now_ms())?;
+            println!("erased {payloads} payloads and {calls} calls");
+            Ok(())
+        }
+        Command::Prune { config } => {
+            let config = Config::load(&config)?;
+            let journal = Journal::open(&config.journal)?;
+            let (payloads, calls) = journal.prune(server::now_ms(), |scope| {
+                let s = jackline_gateway::scope::Scope::parse(scope)
+                    .unwrap_or_else(|_| jackline_gateway::scope::Scope::default_scope());
+                config.payload_policy(&s)
+            })?;
+            println!("pruned {payloads} payloads and {calls} calls");
+            Ok(())
+        }
         Command::Verify { journal, config } => {
             let path = journal_path(journal, &config)?;
             let problems = Journal::open_read_only(&path)?.verify()?;
+            let journal = Journal::open_read_only(&path)?;
+            let erasures = journal.erasures()?;
+            if !erasures.is_empty() {
+                let payloads: u64 = erasures.iter().map(|e| e.payloads).sum();
+                let calls: u64 = erasures.iter().map(|e| e.calls).sum();
+                println!(
+                    "{} erasures removed {payloads} payloads and {calls} calls (recorded, not tampering)",
+                    erasures.len()
+                );
+            }
             if problems.is_empty() {
-                println!("ok: every run's chain is intact");
+                println!("ok: every run's chain and the erasure log are intact");
                 Ok(())
             } else {
                 for p in &problems {
