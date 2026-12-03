@@ -51,7 +51,7 @@ Use `--index-url` rather than `--extra-index-url`. That way `jackline` can only 
 To install a pre-release, add `--pre`, or pin it exactly: `jackline==0.2.0a1`.
 
 !!! note "Not on PyPI yet"
-    Jackline isn't published on PyPI or crates.io yet. GitHub's own package registry has no Python support, so releases are served from GitHub. Until the first release is tagged, install [from source](#from-source).
+    Jackline isn't published on PyPI yet. GitHub's own package registry has no Python support, so releases are served from GitHub until then.
 
 ### Optional: the Anthropic adapter
 

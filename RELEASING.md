@@ -4,16 +4,16 @@ Releases are cut by pushing a version tag. Everything after that is automated by
 
 ## Where releases go
 
-GitHub Packages has no Python registry, so the Python release is published in three places on GitHub. The TypeScript package goes to npmjs.org:
+GitHub Packages has no Python registry, so the Python release is published in three places on GitHub, and to PyPI. The TypeScript package goes to npmjs.org and the Rust crates to crates.io. The three public registries each publish only once the owner has done the one-time setup below:
 
 | What | Where | Install |
 |---|---|---|
 | Wheels for Linux (x86_64, aarch64), macOS (arm64, x86_64) and Windows (x64), plus a source archive, `SHA256SUMS` and build provenance | [GitHub Releases](https://github.com/fakiolinho/jackline/releases) | download, or use the index below |
 | A pip package index that points at those wheels, with hashes | GitHub Pages: `https://fakiolinho.github.io/jackline/simple/` | `pip install jackline --index-url https://fakiolinho.github.io/jackline/simple/` |
 | A container image with the `jackline` CLI (linux/amd64 and linux/arm64) | [GitHub Container Registry](https://github.com/fakiolinho/jackline/pkgs/container/jackline) | `docker pull ghcr.io/fakiolinho/jackline:<version>` |
+| The Python wheels and source archive | [PyPI](https://pypi.org/project/jackline/), once set up | `pip install jackline` |
+| The Rust crates `jackline-budget`, `jackline-policy`, `jackline-core` and `jackline-journal` | [crates.io](https://crates.io/crates/jackline-core), once set up | `cargo add jackline-core` |
 | npm packages: `jackline` plus one native package per platform (`jackline-linux-x64-gnu`, `jackline-linux-arm64-gnu`, `jackline-darwin-arm64`, `jackline-darwin-x64`, `jackline-win32-x64-msvc`), also attached to the GitHub Release as `.tgz` files | [npmjs.org](https://www.npmjs.com/package/jackline), once the one-time setup below is done | `npm install jackline` |
-
-Publishing to PyPI and crates.io can be added later. It needs accounts and trusted-publishing set up by the owner.
 
 ## Versioning
 
@@ -70,7 +70,7 @@ Publishing to PyPI and crates.io can be added later. It needs accounts and trust
     3. Creates the GitHub Release.
     4. Pushes the container image.
     5. Rebuilds the package index.
-    6. Publishes the npm packages, if `NPM_PUBLISH` is set (see below). Pre-releases get the npm tag `next`, so `latest` doesn't move.
+    6. Publishes to npm, PyPI and crates.io, each only if its variable is set (see below). Pre-releases get the npm tag `next`, so `latest` doesn't move; pip and cargo skip pre-releases unless asked for one.
 7. **Check that the release installs:**
 
     ```bash
@@ -84,7 +84,7 @@ Publishing to PyPI and crates.io can be added later. It needs accounts and trust
 ## If something goes wrong
 
 - **A step failed before the GitHub Release was created:** nothing was published. Fix the problem on `main`, delete the tag (`git push --delete origin v0.2.0` and `git tag -d v0.2.0`), then tag again.
-- **npm publishing failed part-way:** rerun the `npm-publish` job. It skips packages already published at this version.
+- **Publishing to a registry failed part-way:** rerun the `npm-publish`, `pypi-publish` or `crates-publish` job. Each skips what is already published at this version. Nothing published to PyPI or crates.io can be replaced: a broken version can only be yanked.
 - **The release was published but is broken:** don't reuse the version number. Release a fixed `0.2.1`. Mark the broken GitHub Release as a pre-release, or delete it, and rerun the Site workflow so the index drops it.
 
 ## One-time setup (repository owner)
@@ -120,3 +120,40 @@ Publishing to PyPI and crates.io can be added later. It needs accounts and trust
         ```
 
     From the next release on, the workflow publishes every package.
+
+- **PyPI (trusted publishing).** PyPI lets you register a trusted publisher before the project exists, so nothing is uploaded by hand:
+
+    1. Sign in at [pypi.org](https://pypi.org) (two-factor authentication is required), open [Your account → Publishing](https://pypi.org/manage/account/publishing/), and add a pending GitHub publisher: project name `jackline`, owner `fakiolinho`, repository `jackline`, workflow `release.yml`, environment left empty.
+    2. Turn the job on:
+
+        ```bash
+        gh variable set PYPI_PUBLISH --body true --repo fakiolinho/jackline
+        ```
+
+    The next release creates the project on PyPI. To publish a release that already exists, rerun its Release workflow's `pypi-publish` job after setting the variable.
+
+- **crates.io (trusted publishing).** Like npm, trusted publishing can only be configured on a crate that already exists, so the first version of each of the four crates is published by hand:
+
+    1. Sign in at [crates.io](https://crates.io) with GitHub, verify your email address, and create an API token with the `publish-new` and `publish-update` scopes, expiring in a day or so.
+    2. Publish from a clean checkout of the release tag. `cargo publish --workspace` publishes the four crates in dependency order and skips the ones marked `publish = false`:
+
+        ```bash
+        git checkout v0.2.0
+        ```
+
+        ```bash
+        cargo login
+        ```
+
+        ```bash
+        cargo publish --workspace
+        ```
+
+    3. On crates.io, for each crate (`jackline-budget`, `jackline-policy`, `jackline-core`, `jackline-journal`), open Settings → Trusted Publishing and add GitHub: owner `fakiolinho`, repository `jackline`, workflow `release.yml`, no environment. Then revoke the token, and run `cargo logout`.
+    4. Turn the job on:
+
+        ```bash
+        gh variable set CRATES_PUBLISH --body true --repo fakiolinho/jackline
+        ```
+
+    Published crates can never be deleted, only yanked.
