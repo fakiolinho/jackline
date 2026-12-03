@@ -15,6 +15,9 @@ version = "0.1.0-alpha.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/fakiolinho/jackline"
+homepage = "https://fakiolinho.github.io/jackline/"
+keywords = ["ai", "agents", "llm", "budget", "security"]
+categories = ["development-tools"]
 
 # Internal crates. Their version must equal [workspace.package] version above;
 # bump both together (see RELEASING.md).

@@ -8,8 +8,10 @@
 #      SHA256SUMS and build provenance;
 #   6. a container image with the CLI is pushed to ghcr.io;
 #   7. the package index on GitHub Pages is rebuilt to include the new version;
-#   8. the npm packages are published to npmjs.org, once the repository
-#      variable NPM_PUBLISH is "true" (see RELEASING.md).
+#   8. the packages are published to npmjs.org, PyPI and crates.io, each once
+#      its repository variable (NPM_PUBLISH, PYPI_PUBLISH, CRATES_PUBLISH) is
+#      "true" (see RELEASING.md). All three use trusted publishing (OIDC), so
+#      no registry token is stored in the repository.
 # Versions with a hyphen (0.2.0-alpha.1) are published as pre-releases (on npm,
 # under the `next` tag).
 name: Release
@@ -382,4 +384,55 @@ jobs:
               continue
             fi
             npm publish "$tgz" --provenance --access public --tag "$tag"
+          done
+
+  # Skipped until the owner adds a trusted publisher on pypi.org and sets the
+  # repository variable PYPI_PUBLISH to "true" (see RELEASING.md).
+  pypi-publish:
+    name: Publish to PyPI
+    needs: github-release
+    if: vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Keep only the wheels and the source archive
+        run: rm -f dist/*.tgz && ls dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+  # Skipped until the owner has published each crate once, added a trusted
+  # publisher on crates.io and set CRATES_PUBLISH to "true" (see RELEASING.md).
+  crates-publish:
+    name: Publish to crates.io
+    needs: [version, github-release]
+    if: vars.CRATES_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - name: Publish (dependencies first)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          for crate in jackline-budget jackline-policy jackline-core jackline-journal; do
+            if curl -sfo /dev/null -A "jackline-release (github.com/fakiolinho/jackline)" \
+                "https://crates.io/api/v1/crates/$crate/$VERSION"; then
+              echo "$crate@$VERSION is already published"
+              continue
+            fi
+            cargo publish --locked -p "$crate"
           done

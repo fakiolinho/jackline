@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Hard budgets for AI agents: worst-case cost reservation across money, tokens, steps and time. Part of Jackline."
+readme = "README.md"
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
