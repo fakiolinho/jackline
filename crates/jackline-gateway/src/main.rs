@@ -7,6 +7,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use jackline_gateway::journal::Erase;
+use jackline_gateway::redact::Redactor;
+use jackline_gateway::replay::{Replay, Source};
 use jackline_gateway::{config::Config, journal::Journal, report, server};
 
 #[derive(Parser)]
@@ -62,6 +64,29 @@ enum Command {
         /// Also delete the calls themselves (their whole runs), not only payloads.
         #[arg(long)]
         entries: bool,
+    },
+    /// Write a run's recorded calls as JSON lines, for `replay --fixtures`.
+    Export {
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        run: String,
+    },
+    /// Serve recorded responses for offline tests (from a journal recorded in
+    /// full payload mode, or from exported fixtures).
+    Replay {
+        #[arg(long, conflicts_with = "fixtures")]
+        journal: Option<PathBuf>,
+        /// A directory of `.jsonl` files from `export`.
+        #[arg(long)]
+        fixtures: Option<PathBuf>,
+        /// Used for its journal path and redaction rules, if it exists.
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        listen: std::net::SocketAddr,
     },
     /// Apply the retention rules now (the gateway also does this every hour).
     Prune {
@@ -140,6 +165,53 @@ fn main() -> Result<()> {
             let (payloads, calls) = journal.erase(&filter, entries, server::now_ms())?;
             println!("erased {payloads} payloads and {calls} calls");
             Ok(())
+        }
+        Command::Export {
+            journal,
+            config,
+            run,
+        } => {
+            let path = journal_path(journal, &config)?;
+            let calls = Journal::open_read_only(&path)?.recorded_run(&run)?;
+            if calls.is_empty() {
+                anyhow::bail!("no recorded calls for run {run}");
+            }
+            for c in calls {
+                println!("{}", serde_json::to_string(&c)?);
+            }
+            Ok(())
+        }
+        Command::Replay {
+            journal,
+            fixtures,
+            config,
+            listen,
+        } => {
+            let loaded = config.exists().then(|| Config::load(&config)).transpose()?;
+            let redaction = loaded
+                .as_ref()
+                .map(|c| c.redaction.clone())
+                .unwrap_or_default();
+            let source = match (fixtures, journal) {
+                (Some(dir), _) => Source::fixtures(&dir)?,
+                (None, Some(j)) => Source::Journal(Journal::open_read_only(&j)?),
+                (None, None) => match &loaded {
+                    Some(c) => Source::Journal(Journal::open_read_only(&c.journal)?),
+                    None => anyhow::bail!("give --journal or --fixtures"),
+                },
+            };
+            let replay = Replay::new(source, Redactor::new(&redaction)?);
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind(listen).await?;
+                eprintln!("jackline replay listening on {listen}");
+                axum::serve(listener, jackline_gateway::replay::router(replay))
+                    .with_graceful_shutdown(async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    })
+                    .await?;
+                anyhow::Ok(())
+            })
         }
         Command::Prune { config } => {
             let config = Config::load(&config)?;

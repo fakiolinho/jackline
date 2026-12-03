@@ -839,3 +839,110 @@ async fn full_mode_stores_redacted_payloads_and_hashed_mode_stores_none() {
     }
     assert!(j.verify().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn recorded_runs_replay_offline_and_divergence_is_reported() {
+    use jackline_gateway::redact::{RedactionConfig, Redactor};
+    use jackline_gateway::replay::{self, Replay, Source};
+    let env = setup(
+        "replay",
+        "shadow",
+        "[[payloads]]\nscope = \"p\"\nmode = \"full\"",
+    )
+    .await;
+    // Record a run of two calls: a stream, then a JSON call.
+    let mut live = Vec::new();
+    for (i, stream) in [true, false].into_iter().enumerate() {
+        let r = env
+            .post(
+                req(&format!("turn {i} for maria@example.com"), stream),
+                "p",
+                "conv-1",
+            )
+            .send()
+            .await
+            .unwrap();
+        live.push(r.bytes().await.unwrap());
+    }
+    // And one call in a hashed scope.
+    let r = env
+        .post(req("hi", false), "q", "conv-2")
+        .send()
+        .await
+        .unwrap();
+    let _ = r.bytes().await;
+    wait_for_finished(&env, 3).await;
+
+    let journal = Journal::open_read_only(&env.journal).unwrap();
+    let fixtures_dir = env.journal.parent().unwrap().join("fixtures");
+    std::fs::create_dir_all(&fixtures_dir).unwrap();
+    let lines: Vec<String> = journal
+        .recorded_run("conv-1")
+        .unwrap()
+        .iter()
+        .map(|c| serde_json::to_string(c).unwrap())
+        .collect();
+    std::fs::write(fixtures_dir.join("conv-1.jsonl"), lines.join("\n")).unwrap();
+
+    let redactor = || Redactor::new(&RedactionConfig::default()).unwrap();
+    for source in [
+        Source::Journal(journal),
+        Source::fixtures(&fixtures_dir).unwrap(),
+    ] {
+        let addr = spawn(replay::router(Replay::new(source, redactor()))).await;
+        let client = reqwest::Client::new();
+        let send = |body: Value, run: &str| {
+            client
+                .post(format!("http://{addr}/v1/responses"))
+                .header("x-jackline-run", run)
+                .json(&body)
+                .send()
+        };
+        for (i, stream) in [true, false].into_iter().enumerate() {
+            let r = send(
+                req(&format!("turn {i} for maria@example.com"), stream),
+                "conv-1",
+            )
+            .await
+            .unwrap();
+            assert_eq!(r.status(), 200);
+            assert_eq!(r.headers()["x-jackline-replayed"], "true");
+            assert_eq!(
+                r.bytes().await.unwrap(),
+                live[i],
+                "call {i} replays what the provider sent"
+            );
+        }
+        // A third call wasn't recorded.
+        let r = send(req("again", false), "conv-1").await.unwrap();
+        assert_eq!(r.status(), 409);
+    }
+
+    // A changed request diverges at the field that changed.
+    let journal = Journal::open_read_only(&env.journal).unwrap();
+    let addr = spawn(replay::router(Replay::new(
+        Source::Journal(journal),
+        redactor(),
+    )))
+    .await;
+    let client = reqwest::Client::new();
+    let r = client
+        .post(format!("http://{addr}/v1/responses"))
+        .header("x-jackline-run", "conv-1")
+        .json(&req("a different question", true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["jackline"]["difference"]["path"], "input");
+    // A hashed-mode run has nothing to replay.
+    let r = client
+        .post(format!("http://{addr}/v1/responses"))
+        .header("x-jackline-run", "conv-2")
+        .json(&req("hi", false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 424);
+}
