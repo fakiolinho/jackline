@@ -477,6 +477,34 @@ impl Journal {
         Ok((payloads, calls))
     }
 
+    /// A run's calls in order, with their stored payloads (for replay and export).
+    pub fn recorded_run(&self, run_id: &str) -> Result<Vec<Recorded>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT c.seq, c.endpoint, c.request_hash, c.status, c.stream,
+                    (SELECT body FROM payloads WHERE call_id = c.id AND kind = 'request'),
+                    (SELECT body FROM payloads WHERE call_id = c.id AND kind = 'response')
+             FROM calls c WHERE c.run_id = ?1 AND c.finished_ms IS NOT NULL ORDER BY c.seq",
+        )?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok(Recorded {
+                run_id: run_id.to_string(),
+                seq: r.get(0)?,
+                endpoint: r.get(1)?,
+                request_hash: r.get(2)?,
+                status: r.get::<_, Option<u16>>(3)?.unwrap_or(0),
+                stream: r.get(4)?,
+                request: r
+                    .get::<_, Option<Vec<u8>>>(5)?
+                    .map(|b| String::from_utf8_lossy(&b).into_owned()),
+                response: r
+                    .get::<_, Option<Vec<u8>>>(6)?
+                    .map(|b| String::from_utf8_lossy(&b).into_owned()),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Every erasure, oldest first.
     pub fn erasures(&self) -> Result<Vec<ErasureRecord>> {
         let conn = self.conn.lock().expect("journal lock");
@@ -569,6 +597,20 @@ impl Journal {
         }
         Ok(problems)
     }
+}
+
+/// One recorded call, as replay and `export` see it. The payloads are the
+/// redacted texts stored in `full` mode; `None` when they weren't stored.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct Recorded {
+    pub run_id: String,
+    pub seq: i64,
+    pub endpoint: String,
+    pub request_hash: String,
+    pub status: u16,
+    pub stream: bool,
+    pub request: Option<String>,
+    pub response: Option<String>,
 }
 
 /// One recorded erasure: a request, or retention.

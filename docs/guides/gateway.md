@@ -3,7 +3,7 @@
 The gateway runs Jackline's budgets and journal as an HTTP server in front of the model provider. Any agent can use it by changing one base URL, whatever language or framework it's written in.
 
 !!! warning "Preview"
-    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Tool and data-flow policy (W4) and replay (W7) aren't built yet.
+    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Tool and data-flow policy (W4) isn't built yet.
 
 ## What it does and doesn't do
 
@@ -231,6 +231,28 @@ jackline-gateway erase --run conv-77:3 --entries
 ```
 
 `--entries` also deletes the calls themselves, as whole runs. Every erasure, and every retention pass, is recorded in a hash-chained log, and `verify` reports them as erasures, not tampering. The gateway applies retention every hour; `jackline-gateway prune` applies it now.
+
+## Replay recorded runs in CI
+
+A run recorded in `full` payload mode can be served back with no provider and no key, so an agent's tests run offline in any language:
+
+```bash
+jackline-gateway replay --journal gateway.db --listen 127.0.0.1:8090
+```
+
+Point the agent at `http://127.0.0.1:8090/v1` and send `X-Jackline-Run` with the run to replay. Each request gets the recorded response for its position in the run, streams included. A request that differs from the recording gets **409** with `type: "jackline_divergence"` and the first difference, as a path such as `input[2].content` with the recorded and the new value. Requests are compared after the same redaction as the recording. Output caps and `stream_options` that the gateway added in enforce mode are ignored.
+
+To keep fixtures in the repository instead of a journal:
+
+```bash
+jackline-gateway export --run conv-77 > tests/fixtures/conv-77.jsonl
+```
+
+```bash
+jackline-gateway replay --fixtures tests/fixtures
+```
+
+Replayed responses are the stored, redacted text, so a test sees `[redacted:email]` where the live response had an address. A run recorded in `hashed` or `none` mode answers **424**: there's nothing to replay.
 
 ## Metrics and health
 
