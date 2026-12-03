@@ -254,10 +254,13 @@ async def test_an_expired_request_with_no_decision_is_asked_again(tmp_path):
         journal=db,
     )
     time.sleep(0.1)
+    # The new request has the same 50 ms lifetime, so compare against the time
+    # before the resume: on a slow runner it can expire again before we look.
+    before = time.time()
     again = await jl.resume(email_agent, "r", journal=db, approver=jl.approvals.pause())
     assert again.status == "paused"
     (req,) = again.pending
-    assert req.expires_at > time.time()
+    assert req.expires_at > before
 
 
 # ---------------------------------------------------------------- 4. a tool's own TimeoutError
