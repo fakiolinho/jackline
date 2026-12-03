@@ -13,6 +13,8 @@ GitHub Packages has no Python registry, so the Python release is published in th
 | A container image with the `jackline` CLI (linux/amd64 and linux/arm64) | [GitHub Container Registry](https://github.com/fakiolinho/jackline/pkgs/container/jackline) | `docker pull ghcr.io/fakiolinho/jackline:<version>` |
 | The Python wheels and source archive | [PyPI](https://pypi.org/project/jackline/) | `pip install jackline` |
 | The Rust crates `jackline-budget`, `jackline-policy`, `jackline-core` and `jackline-journal` | [crates.io](https://crates.io/crates/jackline-core), once set up | `cargo add jackline-core` |
+| The `jackline-gateway` binary for Linux (static, x86_64 and aarch64), macOS (arm64, x86_64) and Windows (x64), as `.tar.gz` or `.zip` | GitHub Releases | download |
+| A container image with the gateway (linux/amd64 and linux/arm64) | [GitHub Container Registry](https://github.com/fakiolinho/jackline/pkgs/container/jackline-gateway) | `docker pull ghcr.io/fakiolinho/jackline-gateway:<version>` |
 | npm packages: `jackline` plus one native package per platform (`jackline-linux-x64-gnu`, `jackline-linux-arm64-gnu`, `jackline-darwin-arm64`, `jackline-darwin-x64`, `jackline-win32-x64-msvc`), also attached to the GitHub Release as `.tgz` files | [npmjs.org](https://www.npmjs.com/package/jackline), once the one-time setup below is done | `npm install jackline` |
 
 ## Versioning
@@ -92,7 +94,7 @@ GitHub Packages has no Python registry, so the Python release is published in th
 - **Pages:** in Settings → Pages, set the source to "GitHub Actions".
 - **Private vulnerability reporting:** in Settings → Security, enable it so that [SECURITY.md](SECURITY.md) works.
 - **Branch protection on `main`:** require the "All checks passed" status.
-- **Container visibility:** after the first image is pushed, make the `jackline` package public in the package settings if it isn't already.
+- **Container visibility:** after the first image is pushed, make the `jackline` and `jackline-gateway` packages public in the package settings if they aren't already.
 - **npm (trusted publishing).** The `npm-publish` job publishes with npm's trusted publishing: GitHub Actions proves its identity with OIDC, so no npm token is stored in the repository, and every package gets build provenance. Trusted publishing can only be configured on a package that already exists, so the first version of each of the six packages is published by hand:
 
     1. Cut a release as usual. The `npm-publish` job is skipped, but the GitHub Release has the six `.tgz` files.

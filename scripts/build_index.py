@@ -21,6 +21,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import urllib.request
 from pathlib import Path
 
@@ -56,12 +57,20 @@ def sha256_of(asset: dict, token: str | None) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def is_python_dist(name: str) -> bool:
+    """A wheel or Jackline's source archive (`jackline-0.2.0.tar.gz`), not the
+    other release files such as `jackline-gateway-0.2.0-<target>.tar.gz`."""
+    if name.endswith(".whl"):
+        return name.startswith(f"{PROJECT}-")
+    return re.fullmatch(rf"{PROJECT}-\d[^-/]*\.tar\.gz", name) is not None
+
+
 def build(repo: str, out: Path, token: str | None) -> int:
     files = []
     for rel in releases(repo, token):
         for asset in rel.get("assets", []):
             name = asset["name"]
-            if not (name.endswith(".whl") or (name.endswith(".tar.gz") and name.startswith(f"{PROJECT}-"))):
+            if not is_python_dist(name):
                 continue
             files.append((name, asset["browser_download_url"], sha256_of(asset, token)))
     write_index(out, files)

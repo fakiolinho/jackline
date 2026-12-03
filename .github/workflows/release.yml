@@ -2,11 +2,12 @@
 #   1. every check runs, and the tag must match the version in Cargo.toml;
 #   2. wheels are built for Linux, macOS and Windows, plus a source archive;
 #   3. the Node addon is built for the same five platforms and packed as npm
-#      packages (the main `jackline` package plus one per platform);
+#      packages (the main `jackline` package plus one per platform), and the
+#      jackline-gateway binary is built for them too;
 #   4. each platform's wheel and npm package is installed and smoke-tested;
 #   5. a GitHub Release is created with the wheels, the npm .tgz files,
 #      SHA256SUMS and build provenance;
-#   6. a container image with the CLI is pushed to ghcr.io;
+#   6. container images with the CLI and with the gateway are pushed to ghcr.io;
 #   7. the package index on GitHub Pages is rebuilt to include the new version;
 #   8. the packages are published to npmjs.org, PyPI and crates.io, each once
 #      its repository variable (NPM_PUBLISH, PYPI_PUBLISH, CRATES_PUBLISH) is
@@ -96,6 +97,10 @@ jobs:
         with:
           name: dist-sdist
           path: dist
+
+  gateway:
+    needs: [checks, version]
+    uses: ./.github/workflows/gateway-binaries.yml
 
   napi:
     name: Node addon (${{ matrix.name }})
@@ -249,7 +254,7 @@ jobs:
 
   github-release:
     name: GitHub Release
-    needs: [version, wheels, sdist, smoke, npm-pack, npm-smoke]
+    needs: [version, wheels, sdist, smoke, npm-pack, npm-smoke, gateway]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -260,6 +265,11 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gateway-*
           merge-multiple: true
           path: dist
       - name: Checksums
@@ -279,6 +289,7 @@ jobs:
           notes = (m.group(1).strip() if m else "") + "\n\n"
           notes += "## Install\n\n```bash\npip install jackline==%s --index-url https://fakiolinho.github.io/jackline/simple/\n```\n" % os.environ["VERSION"]
           notes += "\nTypeScript: `npm install jackline@%s` once it is on npmjs.org; the npm packages (`jackline-*.tgz`) are attached below.\n" % os.environ["VERSION"]
+          notes += "\nGateway (preview): download `jackline-gateway-%s-<target>` below, or `docker pull ghcr.io/fakiolinho/jackline-gateway:%s`.\n" % (os.environ["VERSION"], os.environ["VERSION"])
           open("notes.md", "w").write(notes)
           PY
       - name: Create the release
@@ -336,6 +347,51 @@ jobs:
 
   # The github-pages environment only deploys from main, so the index is
   # rebuilt by running the Site workflow on main rather than from this tag.
+  gateway-container:
+    name: Gateway image (ghcr.io)
+    needs: [version, github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gateway-linux-*
+          merge-multiple: true
+          path: gateway-dist
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}-gateway
+          tags: |
+            type=raw,value=${{ needs.version.outputs.version }}
+            type=raw,value=latest,enable=${{ needs.version.outputs.prerelease == 'false' }}
+      - id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.gateway
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ghcr.io/${{ github.repository }}-gateway
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
   index:
     name: Refresh the package index
     needs: github-release

@@ -1,0 +1,95 @@
+# Builds the jackline-gateway binary for Linux (static, musl), macOS and
+# Windows, checks each one runs, and uploads them as `gateway-<name>`
+# artifacts. Called by the release workflow; can also be run by hand.
+name: Gateway binaries
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/jackline-gateway/**
+      - crates/jackline-core/**
+      - Cargo.lock
+      - Dockerfile.gateway
+      - .github/workflows/gateway-binaries.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Gateway (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-musl, run: true }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, run: true }
+          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin, run: true }
+          - { name: macos-x86_64, os: macos-latest, target: x86_64-apple-darwin, run: false }
+          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, run: true }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: musl toolchain
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked -p jackline-gateway --target "$TARGET"
+      - name: Check it runs
+        if: matrix.run
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bin="target/$TARGET/release/jackline-gateway"
+          if [ "$RUNNER_OS" = "Windows" ]; then bin="$bin.exe"; fi
+          "$bin" --version
+          "$bin" serve --help > /dev/null
+          if [ "$RUNNER_OS" = "Linux" ]; then file "$bin" | tee /dev/stderr | grep -q "statically linked"; fi
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          version=$(cargo pkgid -p jackline-gateway | sed 's/.*[#@]//')
+          name="jackline-gateway-$version-$TARGET"
+          mkdir -p "pkg/$name" out
+          cp LICENSE "pkg/$name/"
+          cp docs/guides/gateway.md "pkg/$name/README.md"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp "target/$TARGET/release/jackline-gateway.exe" "pkg/$name/"
+            (cd pkg && 7z a -tzip "../out/$name.zip" "$name" > /dev/null)
+          else
+            cp "target/$TARGET/release/jackline-gateway" "pkg/$name/"
+            tar -C pkg -czf "out/$name.tar.gz" "$name"
+          fi
+          ls -l out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gateway-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  # Builds the container image from the Linux binary and runs it (no push).
+  image:
+    name: Gateway image builds
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: gateway-linux-x86_64
+          path: gateway-dist
+      - name: Build and run
+        run: |
+          docker build --platform linux/amd64 -f Dockerfile.gateway -t jackline-gateway:check .
+          docker run --rm jackline-gateway:check --version
