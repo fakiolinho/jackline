@@ -51,6 +51,12 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The gateway's shared-budget tests need Redis; Linux runners have Docker.
+      - name: Redis for the gateway tests
+        if: runner.os == 'Linux'
+        run: |
+          docker run -d --name redis -p 6379:6379 redis:7-alpine
+          echo "JACKLINE_TEST_REDIS_URL=redis://127.0.0.1:6379" >> "$GITHUB_ENV"
       - run: cargo test --workspace --exclude jackline-py
 
   python:

@@ -10,6 +10,7 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 - **Gateway: Chat Completions and Anthropic Messages.** `/v1/chat/completions` is metered like the Responses API (the output cap is `max_completion_tokens` or `max_tokens` times `n`; enforce mode asks streams for their usage). `/v1/messages` goes to an optional `[anthropic]` upstream with its own key, accepts the gateway key as `x-api-key`, reads usage from `message_start` and `message_delta`, and refuses in Anthropic's error shape.
 - **Gateway releases.** Version tags build `jackline-gateway` for Linux (static musl, x86_64 and aarch64), macOS (arm64, x86_64) and Windows (x64), check that each runs, attach them to the GitHub Release, and push a `ghcr.io/fakiolinho/jackline-gateway` image. Pull requests that touch the gateway build the binaries and the image too.
 - **Gateway: a tokenizer for input bounds.** When the byte bound would break a money limit, the gateway counts the input with the OpenAI model's tokenizer (o200k or cl100k, from tiktoken-rs) before deciding, so calls aren't refused on a fourfold overestimate. Images and files get fixed allowances instead of being counted as base64 text.
+- **Gateway: shared budgets in Redis.** With `[budget_store] kind = "redis"`, several gateways enforce the same budgets: each reservation is one Lua script that checks and reserves every scope on the path atomically. A gateway that stopped mid-call settles those calls when it restarts. `on_error` chooses whether calls are refused or let through when Redis is down.
 
 ### Changed
 

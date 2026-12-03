@@ -190,7 +190,7 @@ async fn setup(name: &str, mode: &str, budgets: &str) -> Env {
     )
     .await;
     let journal = temp_journal(name);
-    let app = start_app(&journal, upstream, mode, budgets);
+    let app = start_app(&journal, upstream, mode, budgets).await;
     let gateway = spawn(server::router(app.clone())).await;
     Env {
         gateway,
@@ -201,7 +201,7 @@ async fn setup(name: &str, mode: &str, budgets: &str) -> Env {
     }
 }
 
-fn start_app(
+async fn start_app(
     journal: &std::path::Path,
     upstream: SocketAddr,
     mode: &str,
@@ -234,6 +234,7 @@ fn start_app(
         Some(ANTHROPIC_KEY),
         &[GATEWAY_KEY],
     )
+    .await
     .unwrap()
 }
 
@@ -538,13 +539,18 @@ async fn spend_survives_a_restart() {
         "127.0.0.1:9".parse().unwrap(),
         "enforce",
         STORE_BUDGET,
-    );
-    let (_, exceeded) = app.budgets.reserve(
-        &jackline_gateway::scope::Scope::parse("platform/store:1").unwrap(),
-        env.rows()[0].reserved_micros,
-        server::now_ms(),
-        false,
-    );
+    )
+    .await;
+    let (_, exceeded) = app
+        .budgets
+        .reserve(
+            &jackline_gateway::scope::Scope::parse("platform/store:1").unwrap(),
+            env.rows()[0].reserved_micros,
+            server::now_ms(),
+            false,
+        )
+        .await
+        .unwrap();
     assert!(exceeded.is_some());
     let _ = env.app.metrics.render();
 }
@@ -699,6 +705,7 @@ async fn messages_without_an_anthropic_upstream_are_refused() {
         None,
         &[GATEWAY_KEY],
     )
+    .await
     .unwrap();
     let gateway = spawn(server::router(app)).await;
     let r = reqwest::Client::new()
@@ -728,4 +735,70 @@ async fn the_tokenizer_count_lets_through_what_the_byte_bound_would_refuse() {
         assert_eq!(r.status(), expected, "{model}");
         let _ = r.bytes().await;
     }
+}
+
+/// Two gateways with their own journals share budgets through Redis. Runs
+/// when JACKLINE_TEST_REDIS_URL is set.
+#[tokio::test]
+async fn two_gateways_share_a_budget_through_redis() {
+    let Ok(url) = std::env::var("JACKLINE_TEST_REDIS_URL") else {
+        return;
+    };
+    // SAFETY: only this test reads JACKLINE_REDIS_URL.
+    std::env::set_var("JACKLINE_REDIS_URL", &url);
+    let log: Log = Arc::default();
+    let upstream = spawn(
+        Router::new()
+            .route("/v1/responses", axum::routing::post(fake_responses))
+            .with_state(log.clone()),
+    )
+    .await;
+    let prefix = format!("jltest-e2e-{}-{}", std::process::id(), server::now_ms());
+    let mut gateways = Vec::new();
+    for node in ["a", "b"] {
+        let journal = temp_journal(&format!("redis-{node}"));
+        let text = format!(
+            r#"
+            mode = "enforce"
+            journal = "{}"
+            [upstream]
+            base_url = "http://{upstream}/v1"
+            [budget_store]
+            kind = "redis"
+            key_prefix = "{prefix}"
+            [prices."gpt-test"]
+            input = 1.0
+            cached_input = 0.1
+            output = 10.0
+            {STORE_BUDGET}
+            "#,
+            journal.display()
+        );
+        let app = App::with_keys(
+            Config::parse(&text).unwrap(),
+            PROVIDER_KEY,
+            None,
+            &[GATEWAY_KEY],
+        )
+        .await
+        .unwrap();
+        gateways.push(spawn(server::router(app)).await);
+    }
+    let client = reqwest::Client::new();
+    let call = |gateway: SocketAddr| {
+        client
+            .post(format!("http://{gateway}/v1/responses"))
+            .bearer_auth(GATEWAY_KEY)
+            .header("x-jackline-scope", "platform/store:1")
+            .json(&req("hi", false))
+            .send()
+    };
+    let first = call(gateways[0]).await.unwrap();
+    assert_eq!(first.status(), 200);
+    let _ = first.bytes().await;
+    // Settlement runs in the background; give it a moment.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let second = call(gateways[1]).await.unwrap();
+    assert_eq!(second.status(), 402, "gateway b sees what gateway a spent");
+    assert_eq!(log.lock().unwrap().len(), 1);
 }
