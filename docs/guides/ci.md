@@ -190,7 +190,7 @@ Notes on the workflow:
 
 - **Pin the Jackline version.** Replace `@main` with a commit SHA or tag, so a Jackline change can't break your CI unannounced. The journal format may still change before a release.
 - **`pip install -e .`** assumes your project is installable. Otherwise install its dependencies and keep `pythonpath = ["."]` in your pytest config, as in [Testing with replay](testing-with-replay.md).
-- **The `test -s` and the JSON check** guard against a silent pass: if the journal path is wrong, `jackline verify` opens a new, empty journal and reports `0/0 runs replay cleanly` with exit code 0.
+- **The `test -s` and the JSON check** guard against a silent pass. A missing journal path is an error (exit code 2), but an empty journal, or one with no finished runs, reports `0/0 runs replay cleanly` with exit code 0.
 - **No secrets are needed.** Replay never calls a model, so `ANTHROPIC_API_KEY` doesn't need to be in CI.
 
 !!! note "What was checked"
@@ -199,8 +199,9 @@ Notes on the workflow:
 ## What can go wrong
 
 - **`unrecognized arguments: --journal ...`.** Put global flags before the command.
-- **`0/0 runs replay cleanly` and a green build.** Wrong journal path, or no finished runs in it. Use the guards above.
-- **A traceback with `ModuleNotFoundError` or `AttributeError` from `jackline verify`.** The `module:function` spec is wrong, or the command isn't run from the project root. These print a Python traceback (exit code 1) rather than a short message.
+- **`0/0 runs replay cleanly` and a green build.** No finished runs in the journal. Use the guards above.
+- **`error: no journal at ...`.** Wrong `--journal` path, or the command isn't run from where the journal is.
+- **`error: can't import ...` or `error: ... has no ...` from `jackline verify`.** The `module:function` spec is wrong, or the command isn't run from the project root (exit code 2).
 - **A divergence in CI but not locally.** Something in the agent depends on the environment: the clock, an environment variable, the order of a set. Use `run.now()`, `run.random()`, and pass configuration as agent arguments.
 - **Divergences after upgrading Jackline or the `anthropic` SDK.** A different request shape is a different call. Re-record ([Testing with replay](testing-with-replay.md)), and review the diff.
 - **`jackline check` passes but replay fails.** The lint can't see everything. Replay is the real test.

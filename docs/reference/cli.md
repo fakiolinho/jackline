@@ -39,15 +39,15 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
     ```
 
 !!! note
-    Opening a journal path that doesn't exist creates an empty SQLite file there. `jackline --journal typo.db runs` prints `No runs in this journal.` and leaves `typo.db` behind.
+    A journal path that doesn't exist is an error (exit code 2), not an empty journal: `jackline --journal typo.db verify app:agent` prints `error: no journal at typo.db` and creates no file.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Success. For `replay` and `verify`: every run replayed cleanly. For `check`: no findings. |
-| `1` | `replay` or `verify`: a run diverged or failed to replay. `check`: at least one finding. `explain`: no such call in the run. `replay`/`verify`: the agent wasn't given as `module:function`. |
-| `2` | A Jackline error, printed as `error: ...` on stderr: the run isn't in the journal, the journal's hash chain is broken, and so on. Also argparse usage errors. |
+| `1` | `replay` or `verify`: a run diverged or failed to replay. `check`: at least one finding. `explain`: no such call in the run. |
+| `2` | A Jackline error, printed as `error: ...` on stderr: the run isn't in the journal, the journal's hash chain is broken, and so on. Also usage errors: no journal at `--journal`, an agent not given as `module:function`, or one that can't be imported. |
 
 ## The example journal
 
@@ -209,9 +209,6 @@ $ jackline --journal demo.db explain demo-1 root#2
   label: untrusted, from mock:mock@root#2, read_email@root#1
   cost: $0.0000
 ```
-
-!!! note "Known issue in resumed runs"
-    `explain` finds a call's result by its `effect_id`, which restarts at 0 on every resume. In a resumed run it can therefore also print the result of an unrelated call that has the same `effect_id`. Check the `label` line's source (`tool@identity`) to tell them apart.
 
 A call that doesn't exist exits with code 1:
 

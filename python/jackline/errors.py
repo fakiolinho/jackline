@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from . import _jackline
 from ._jackline import CodeChanged, Divergence, JacklineError, JournalTampered, RunExists, RunFinished, RunNotFound
 
 __all__ = [
@@ -71,7 +72,7 @@ class Refused(JacklineError):
         self.available: int | None = refusal.get("available")
         self.findings: list[dict[str, Any]] = refusal.get("findings") or []
         #: What to tell a model about this refusal: fixed text, never the arguments.
-        self.model_message: str = refusal.get("model_message") or "Refused: that action isn't allowed."
+        self.model_message: str = refusal.get("model_message") or _jackline.model_message(self.code)
         self.identity = identity
 
 
@@ -116,8 +117,9 @@ class PolicyViolation(Refused):
 
 
 class ApprovalRequired(PolicyViolation):
-    """The policy wants a human to approve this call. Approvals arrive in M4;
-    until then, the call is refused."""
+    """The policy (or ``cap.requiring_approval()``) wants a human to approve
+    this call, and the run has no ``approver``. Pass one to ``jl.start`` or
+    ``jl.resume``."""
 
 
 class ApprovalDenied(Refused):

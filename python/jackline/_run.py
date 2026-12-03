@@ -38,6 +38,10 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _deadline_refusal(message: str) -> dict[str, Any]:
+    return {"code": "deadline", "message": message, "model_message": _jackline.model_message("deadline")}
+
+
 def _refused(exc: _jackline.KernelRefused) -> Exception:
     return refused_error(exc.args[1])
 
@@ -424,7 +428,7 @@ class Run:
         kernel: _jackline.Kernel,
         run_id: str,
         key: str,
-        mode: Literal["live", "replay"],
+        mode: Literal["live", "replay", "resume"],
         account: int = 0,
         root_path: str | None = None,
     ):
@@ -476,7 +480,7 @@ class Run:
             raise refused_error(proposal["refusal"], proposal["identity"])
         if status == "replayed_error":
             if proposal["error_type"] == "DeadlineExceeded":
-                raise DeadlineExceeded({"code": "deadline", "message": proposal["message"]}, proposal["identity"])
+                raise DeadlineExceeded(_deadline_refusal(proposal["message"]), proposal["identity"])
             raise EffectFailed(proposal["error_type"], proposal["message"], proposal["identity"])
         return status == "replayed"
 
@@ -527,16 +531,21 @@ class Run:
             return Handle(self, proposal["value_id"])
         ctx = EffectContext(proposal["identity"], proposal["idempotency_key"], proposal["effect_id"])
         deadline = proposal.get("deadline_ms")
+        timer: asyncio.Timeout | None = None
         try:
             if deadline is None:
                 result = await execute(ctx)
             else:
-                async with asyncio.timeout(max(0.0, (deadline - _now_ms()) / 1000)):
+                async with asyncio.timeout(max(0.0, (deadline - _now_ms()) / 1000)) as timer:
                     result = await execute(ctx)
         except TimeoutError as exc:
+            if timer is None or not timer.expired():
+                # The tool's own TimeoutError, not the run's deadline.
+                self._fail(proposal, exc)
+                raise EffectFailed(type(exc).__name__, str(exc), proposal["identity"]) from exc
             msg = f"`{target}` was still running at the run's deadline"
             self._kernel.complete_error(self._key, proposal["effect_id"], "DeadlineExceeded", msg)
-            raise DeadlineExceeded({"code": "deadline", "message": msg}, proposal["identity"]) from exc
+            raise DeadlineExceeded(_deadline_refusal(msg), proposal["identity"]) from exc
         except Exception as exc:
             self._fail(proposal, exc)
             raise EffectFailed(type(exc).__name__, str(exc), proposal["identity"]) from exc
@@ -1071,7 +1080,12 @@ async def resume(
 
     If ``code_version`` differs from the recorded one, resuming is refused
     unless ``allow_code_change=True``; calls that no longer match are then run
-    live and listed in ``result.mismatches`` (spec G9).
+    live and listed in ``result.mismatches`` (spec G9). A changed call never
+    runs in place of an irreversible one that may have happened: if the
+    recorded call completed, ``Divergence`` is raised; if it was in doubt, its
+    ``reconcile`` is asked first, and ``Divergence`` is raised if it went through.
+    A decision in ``approvals`` that arrives after its request expired is
+    refused with ``ApprovalExpired`` (spec G5).
     """
     kernel = _open(journal)
     recorded = kernel.open_resume(run_id, _resolve_code_version(code_version), allow_code_change, _now_ms())

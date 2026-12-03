@@ -393,7 +393,7 @@ Pass `code_version=` to both `jl.start` and `jl.resume` (`"git"` records the cur
 CodeChanged: run `w` was recorded with code v1, but this is v2; resume with allow_code_change=True to continue anyway
 ```
 
-With `allow_code_change=True`, completed calls that still match are reused. Calls that no longer match are run live, never paired with a stale result, and listed in `result.mismatches`.
+With `allow_code_change=True`, completed calls that still match are reused. Calls that no longer match are never paired with a stale result, and are listed in `result.mismatches`. They run live, except in place of an irreversible call that may have happened: a completed one stops the resume with `jl.Divergence`, and an in-doubt one is reconciled first (see [Resume](../concepts/resume.md#code-versions)).
 
 ## What can go wrong
 
@@ -401,5 +401,4 @@ With `allow_code_change=True`, completed calls that still match are reused. Call
 - **Non-deterministic agent code.** Resume re-runs your function and matches calls by position. `time.time()` or `random` in the agent can make it take another path, which shows up as a divergence. Use `run.now()` and `run.random()`.
 - **A tool that ignores the idempotency key.** `not_committed` and idempotent re-runs rely on the provider deduplicating by key. If it doesn't, a re-run can repeat the effect.
 - **A `reconcile` that guesses.** Return `jl.unknown()` when you can't tell. `committed` with an invented value, or `not_committed` for a payment that went through, defeats the protection.
-- **An approval that "expired" but still worked.** `jl.Budget(approval_ttl=...)` expires requests decided by an in-process approver (`ApprovalExpired`). In testing, a decision passed through `jl.resume(approvals=...)` after the TTL was still accepted. Don't rely on the TTL for paused runs; compare `req.expires_at` (seconds since the epoch) with the current time yourself before resuming.
-- **`effect 0` after a resume in `jackline show`.** Effect numbers restart after a resume, so an effect ID can repeat in one run, and `jackline explain RUN root#0` may list an extra result from after the resume. Use the call identity (`root#3`) and the sequence number, not the effect ID, when reading a resumed run.
+- **`ApprovalExpired` on resume.** A decision passed through `jl.resume(approvals=...)` after the request's `expires_at` (`jl.Budget(approval_ttl=...)`, default 24 hours) is refused. Resume without a decision to ask again with a new request.

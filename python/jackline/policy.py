@@ -94,8 +94,9 @@ def requires_trusted(
     """These tools may only be called from a trusted context. With ``args``,
     those arguments must come from trusted data instead.
 
-    ``otherwise="approve"`` asks a human instead of refusing (approvals arrive
-    in M4; until then the call is refused with ``ApprovalRequired``).
+    ``otherwise="approve"`` asks a human instead of refusing, through the
+    run's ``approver``. Without an approver, the call is refused with
+    ``ApprovalRequired``.
     Tool names may use ``*`` wildcards.
     """
     return {"rule": "requires_trusted", "tools": list(tools), "args": args, "otherwise": otherwise}

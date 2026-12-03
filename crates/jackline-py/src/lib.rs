@@ -901,6 +901,12 @@ impl Kernel {
     }
 }
 
+/// What a model is told when a call with this refusal code is refused.
+#[pyfunction]
+fn model_message(code: &str) -> &'static str {
+    jackline_core::kernel::model_message(code)
+}
+
 /// The canonical digest of a tool manifest (name, description, schema), for pinning.
 #[pyfunction]
 fn manifest_digest(manifest: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -912,6 +918,7 @@ fn _jackline(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add_class::<Kernel>()?;
     m.add_function(wrap_pyfunction!(manifest_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(model_message, m)?)?;
     m.add("JacklineError", py.get_type::<JacklineError>())?;
     m.add("Divergence", py.get_type::<Divergence>())?;
     m.add("RunExists", py.get_type::<RunExists>())?;

@@ -109,7 +109,7 @@ delivered-1042 completed Your order 1042 was delivered.
 
 Record with the real model to capture real behaviour, or with scripted models for cases a real model rarely produces (an injection attempt, a malformed reply). Recording with a real model costs money once; replaying it is free forever.
 
-Starting a run with a `run_id` that already exists raises `jl.RunExists`, which is why the script deletes the file first. (Its message says "resuming runs comes in a later version"; that is out of date, see [Crash recovery](crash-recovery.md).)
+Starting a run with a `run_id` that already exists raises `jl.RunExists`, which is why the script deletes the file first. To continue a crashed or paused run instead, see [Crash recovery](crash-recovery.md).
 
 ## 3. Replay in pytest
 
@@ -196,13 +196,13 @@ replay diverged at root#3: this run made a tool call to `lookup_order`, but the 
 Calls skipped:
 
 ```text
-replay diverged this run finished without making recorded calls: root#1, root#2
+replay diverged: this run finished without making recorded calls: root#1, root#2
 ```
 
 A different return value:
 
 ```text
-replay diverged every call matched, but the agent returned a different result than the recording
+replay diverged: every call matched, but the agent returned a different result than the recording
 ```
 
 When you see one, decide which side is wrong. If the change was a bug, fix the code. If the change was intended (a better prompt, a new step), re-record with `python -m scripts.record` and commit the new `runs.db` in the same change, so reviewers see both.

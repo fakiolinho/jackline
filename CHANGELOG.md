@@ -19,3 +19,13 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
   - Pull request and issue templates.
   - Formatters and linters: rustfmt, clippy, ruff, taplo, Prettier and actionlint, run by pre-commit and CI.
   - CI on pull requests, a docs and package-index deploy on every push to `main`, and versioned releases from tags (GitHub Releases, a pip index on GitHub Pages, and a container on ghcr.io).
+
+### Fixed
+
+- **`jl.resume(..., allow_code_change=True)` could repeat an irreversible call (G8, G9).** A changed call was run live in place of a recorded irreversible call that had already gone through, or that was in doubt, without asking its `reconcile`. Now a completed irreversible call stops the resume with `Divergence`, and an in-doubt one is reconciled first: the changed call runs only if the recorded one didn't happen.
+- **A `reveal` inside a sub-run didn't taint the parent (G4).** The parent could branch on what its child revealed and still call tools reserved for a trusted context. A reveal now raises the context label of the sub-run and every ancestor.
+- **Approval expiry wasn't enforced on resume (G5).** A decision passed to `jl.resume(approvals=...)` after `approval_ttl` was still applied. It is now refused with `ApprovalExpired`. An expired request with no decision is asked again.
+- **A tool's own `TimeoutError` was reported as `DeadlineExceeded`,** even with no deadline. It is now an `EffectFailed`. A call cut off at the deadline now tells a model the "out of time" message instead of the generic refusal text.
+- **Effect IDs restarted at 0 after a resume,** so `jackline show` repeated IDs and `jackline explain` could show another call's result.
+- **Out-of-date messages:** `ApprovalRequired`, `RunExists` and the grant refusal no longer mention unbuilt milestones, `Divergence` messages without a call position read `replay diverged: ...`, and `Run.mode` includes `"resume"`.
+- **CLI:** a `--journal` path that doesn't exist is an error (exit code 2) instead of a silently created empty journal, and a bad `module:function` gives a one-line error instead of a traceback.
