@@ -1,0 +1,328 @@
+//! The gateway's configuration file (`jackline.toml`).
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use jackline_core::pricing::{Price, PriceBook};
+use serde::Deserialize;
+
+use crate::scope::Pattern;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Every check runs and is journaled; nothing is refused.
+    Shadow,
+    /// A call that breaks a budget is refused before it reaches the provider.
+    Enforce,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Shadow => "shadow",
+            Mode::Enforce => "enforce",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnJournalError {
+    /// Refuse the call (the default).
+    Closed,
+    /// Forward the call and count an error.
+    Open,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[serde(default = "default_listen")]
+    listen: SocketAddr,
+    #[serde(default = "default_mode")]
+    mode: Mode,
+    journal: PathBuf,
+    #[serde(default = "default_max_output")]
+    default_max_output_tokens: u64,
+    #[serde(default = "default_on_journal_error")]
+    on_journal_error: OnJournalError,
+    #[serde(default = "default_max_body")]
+    max_request_bytes: usize,
+    upstream: Upstream,
+    #[serde(default)]
+    auth: Auth,
+    #[serde(default)]
+    prices: BTreeMap<String, UsdPrice>,
+    #[serde(default)]
+    budget: Vec<RawBudget>,
+}
+
+fn default_listen() -> SocketAddr {
+    "127.0.0.1:8080".parse().expect("valid address")
+}
+fn default_mode() -> Mode {
+    Mode::Shadow
+}
+fn default_max_output() -> u64 {
+    4096
+}
+fn default_on_journal_error() -> OnJournalError {
+    OnJournalError::Closed
+}
+fn default_max_body() -> usize {
+    32 * 1024 * 1024
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upstream {
+    /// For example `https://api.openai.com/v1`.
+    pub base_url: String,
+    /// The environment variable that holds the provider's API key.
+    #[serde(default = "default_key_env")]
+    pub api_key_env: String,
+    #[serde(default = "default_timeout")]
+    pub timeout_seconds: u64,
+}
+
+fn default_key_env() -> String {
+    "OPENAI_API_KEY".into()
+}
+fn default_timeout() -> u64 {
+    600
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Auth {
+    /// The environment variable with the gateway keys clients must send, comma-separated.
+    #[serde(default = "default_keys_env")]
+    pub keys_env: String,
+    /// Accept any client. Only for local testing.
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+// Written out, so a config without an [auth] table gets the same defaults as
+// one with an empty table.
+impl Default for Auth {
+    fn default() -> Self {
+        Auth {
+            keys_env: default_keys_env(),
+            disabled: false,
+        }
+    }
+}
+
+fn default_keys_env() -> String {
+    "JACKLINE_GATEWAY_KEYS".into()
+}
+
+/// A price in US dollars per million tokens, as providers publish them.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsdPrice {
+    pub input: f64,
+    /// Defaults to the input price.
+    pub cached_input: Option<f64>,
+    #[serde(default)]
+    pub output: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBudget {
+    scope: String,
+    usd: Option<f64>,
+    usd_per_day: Option<f64>,
+    steps: Option<u64>,
+    calls_per_minute: Option<u64>,
+}
+
+/// One `[[budget]]` rule. Money is in micro-dollars.
+#[derive(Debug, Clone)]
+pub struct BudgetRule {
+    pub pattern: Pattern,
+    pub usd_micros: Option<u64>,
+    pub usd_micros_per_day: Option<u64>,
+    pub steps: Option<u64>,
+    pub calls_per_minute: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub mode: Mode,
+    pub journal: PathBuf,
+    pub default_max_output_tokens: u64,
+    pub on_journal_error: OnJournalError,
+    pub max_request_bytes: usize,
+    pub upstream: Upstream,
+    pub auth: Auth,
+    pub prices: Prices,
+    pub budgets: Vec<BudgetRule>,
+}
+
+fn micros(usd: f64, what: &str) -> Result<u64> {
+    if !usd.is_finite() || usd < 0.0 {
+        bail!("{what} must be a non-negative number, got {usd}");
+    }
+    Ok((usd * 1_000_000.0).round() as u64)
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("can't read {}", path.display()))?;
+        let mut config = Self::parse(&text).with_context(|| format!("in {}", path.display()))?;
+        if config.journal.is_relative() {
+            if let Some(dir) = path.parent() {
+                config.journal = dir.join(&config.journal);
+            }
+        }
+        Ok(config)
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let raw: RawConfig = toml::from_str(text)?;
+        let mut book = PriceBook::default();
+        for (model, p) in &raw.prices {
+            let input = micros(p.input, "input price")?;
+            book.overrides.insert(
+                model.clone(),
+                Price {
+                    input,
+                    output: micros(p.output, "output price")?,
+                    // OpenAI doesn't charge extra to write its cache.
+                    cache_write: input,
+                    cache_read: match p.cached_input {
+                        Some(c) => micros(c, "cached input price")?,
+                        None => input,
+                    },
+                    long_context: None,
+                },
+            );
+        }
+        let mut budgets = Vec::new();
+        for b in raw.budget {
+            let rule = BudgetRule {
+                pattern: Pattern::parse(&b.scope)?,
+                usd_micros: b.usd.map(|v| micros(v, "usd")).transpose()?,
+                usd_micros_per_day: b
+                    .usd_per_day
+                    .map(|v| micros(v, "usd_per_day"))
+                    .transpose()?,
+                steps: b.steps,
+                calls_per_minute: b.calls_per_minute,
+            };
+            if rule.usd_micros.is_none()
+                && rule.usd_micros_per_day.is_none()
+                && rule.steps.is_none()
+                && rule.calls_per_minute.is_none()
+            {
+                bail!("budget for {} sets no limit", b.scope);
+            }
+            budgets.push(rule);
+        }
+        if !raw.upstream.base_url.starts_with("http://")
+            && !raw.upstream.base_url.starts_with("https://")
+        {
+            bail!("upstream.base_url must start with http:// or https://");
+        }
+        Ok(Config {
+            listen: raw.listen,
+            mode: raw.mode,
+            journal: raw.journal,
+            default_max_output_tokens: raw.default_max_output_tokens,
+            on_journal_error: raw.on_journal_error,
+            max_request_bytes: raw.max_request_bytes,
+            upstream: raw.upstream,
+            auth: raw.auth,
+            prices: Prices { book },
+            budgets,
+        })
+    }
+}
+
+/// Model prices: the kernel's built-in table plus the config's prices.
+#[derive(Debug, Clone, Default)]
+pub struct Prices {
+    pub book: PriceBook,
+}
+
+impl Prices {
+    /// The price key for a model: an exact match, or the longest configured
+    /// name the model starts with followed by `-` (so a dated snapshot like
+    /// `gpt-5.5-2026-11-01` uses the price of `gpt-5.5`).
+    pub fn key_for(&self, model: &str) -> Option<String> {
+        if self.book.price(model).is_some() {
+            return Some(model.to_string());
+        }
+        self.book
+            .overrides
+            .keys()
+            .filter(|k| model.len() > k.len() && model.starts_with(k.as_str()))
+            .filter(|k| model.as_bytes()[k.len()] == b'-')
+            .max_by_key(|k| k.len())
+            .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = r#"
+        journal = "gateway.db"
+        [upstream]
+        base_url = "https://api.openai.com/v1"
+        [prices."gpt-5.5"]
+        input = 1.25
+        cached_input = 0.125
+        output = 10.0
+        [[budget]]
+        scope = "platform/org:*/store:*"
+        usd_per_day = 2
+        calls_per_minute = 60
+    "#;
+
+    #[test]
+    fn parses_prices_and_budgets() {
+        let c = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(c.mode, Mode::Shadow);
+        let p = c.prices.book.price("gpt-5.5").unwrap();
+        assert_eq!(
+            (p.input, p.cache_read, p.output),
+            (1_250_000, 125_000, 10_000_000)
+        );
+        assert_eq!(c.budgets[0].usd_micros_per_day, Some(2_000_000));
+        assert_eq!(c.budgets[0].calls_per_minute, Some(60));
+        // No [auth] table: keys come from the default variable, auth stays on.
+        assert_eq!(c.auth.keys_env, "JACKLINE_GATEWAY_KEYS");
+        assert!(!c.auth.disabled);
+        assert_eq!(c.upstream.api_key_env, "OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn dated_snapshots_use_the_alias_price() {
+        let c = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(
+            c.prices.key_for("gpt-5.5-2026-11-01").as_deref(),
+            Some("gpt-5.5")
+        );
+        assert_eq!(c.prices.key_for("gpt-5.55"), None);
+        assert_eq!(
+            c.prices.key_for("claude-opus-5-5").as_deref(),
+            Some("claude-opus-5-5")
+        );
+    }
+
+    #[test]
+    fn a_budget_needs_a_limit() {
+        let bad = EXAMPLE.replace("usd_per_day = 2\n        calls_per_minute = 60", "");
+        assert!(Config::parse(&bad).is_err());
+    }
+}

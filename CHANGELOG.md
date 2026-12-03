@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **Gateway preview (`jackline-gateway`).** The first slice of the gateway spec: an HTTP server in front of the OpenAI Responses API and embeddings, so any agent can use Jackline's budgets by changing its base URL. Streaming passes through as it arrives. Budgets on nested scopes (`usd`, `usd_per_day`, `steps`, `calls_per_minute`) reserve each call's worst case before it's forwarded and settle from the provider's usage. Shadow mode records what enforcing would refuse; enforce mode refuses in the provider's error format, without `Retry-After`. Every call is journaled in SQLite with hashes of the prompt and output, never the text, in a hash chain per run. `jackline-gateway report` shows would-refuse counts, cost per scope and added latency; `verify` checks the journal. Build it from source; it isn't released yet. See the gateway guide.
+
 ### Changed
 
 - **Jackline is on PyPI:** `pip install --pre jackline`. The docs now install from PyPI; the GitHub Pages index remains for GitHub-only installs.

@@ -1,0 +1,12 @@
+//! The Jackline gateway: the kernel's budgets and journal as an HTTP server in
+//! front of model providers, so any agent can use them by changing a base URL.
+//! See `docs/spec/gateway.md`.
+
+pub mod budget;
+pub mod config;
+pub mod estimate;
+pub mod journal;
+pub mod metrics;
+pub mod report;
+pub mod scope;
+pub mod server;

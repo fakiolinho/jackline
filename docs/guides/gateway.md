@@ -1,0 +1,156 @@
+# The gateway (preview)
+
+The gateway runs Jackline's budgets and journal as an HTTP server in front of the model provider. Any agent can use it by changing one base URL, whatever language or framework it's written in.
+
+!!! warning "Preview"
+    This is the first slice of the [gateway spec](../spec/gateway.md): the OpenAI Responses API and embeddings, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Tool and data-flow policy (W4), payload storage and erasure (W5), replay (W7) and running several gateway nodes aren't built yet. It isn't in a release yet: build it from source.
+
+## What it does and doesn't do
+
+| | |
+|---|---|
+| **Does** | Forwards `/v1/responses` and `/v1/embeddings` to the provider, streaming as it arrives. Reserves each call's worst-case cost on every scope on its path before forwarding it. Settles the real cost from the provider's usage. Journals every call, with hashes of the prompt and the output, never the text. In enforce mode, refuses calls over budget before they reach the provider. |
+| **Doesn't** | Run your tools, so it can't stop a side effect from repeating after a crash or pause a call for a person's approval; the [library](../getting-started/quickstart.md) does that. Check tool calls or data flow yet. Share budgets across several gateway processes yet: run one. |
+
+Other paths under `/v1` are forwarded and journaled as `unmetered`.
+
+## Build and run
+
+You need Rust (stable).
+
+```bash
+cargo build --release -p jackline-gateway
+```
+
+The binary is `target/release/jackline-gateway`. Write a `jackline.toml`:
+
+```toml
+listen = "127.0.0.1:8080"
+mode = "shadow"                   # or "enforce"
+journal = "gateway.db"            # relative to this file
+default_max_output_tokens = 4096  # used when a request sets no max_output_tokens
+
+[upstream]
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"    # the provider key stays in the gateway
+
+[auth]
+keys_env = "JACKLINE_GATEWAY_KEYS"  # comma-separated keys your clients send
+
+# USD per million tokens. A dated model name like gpt-5.5-2026-11-01 uses the
+# price of gpt-5.5. Anthropic models have built-in prices.
+[prices."gpt-5.5"]
+input = 1.25
+cached_input = 0.125
+output = 10.0
+
+[[budget]]
+scope = "platform"
+usd_per_day = 50
+
+[[budget]]
+scope = "platform/org:*/store:*"
+usd_per_day = 2
+calls_per_minute = 60
+
+[[budget]]
+scope = "platform/org:*/store:*/conv:*"
+usd = 0.25
+steps = 12
+```
+
+Check the prices against the provider's pricing page: the gateway charges by them.
+
+```bash
+OPENAI_API_KEY=sk-... JACKLINE_GATEWAY_KEYS=gw-key-1 ./target/release/jackline-gateway serve --config jackline.toml
+```
+
+Point your agent's OpenAI base URL at `http://127.0.0.1:8080/v1` and give it a gateway key instead of the provider key.
+
+## Scopes and runs
+
+Send these headers with each request:
+
+| Header | Meaning | Default |
+|---|---|---|
+| `X-Jackline-Scope` | Budget path, most general first: `platform/org:12/store:345/conv:abc` | `default` |
+| `X-Jackline-Run` | Run ID; requests with the same ID are one run in the journal | A new ID per request |
+| `X-Jackline-Mode` | `shadow` turns an enforcing gateway to shadow for this request; it can't turn shadow into enforce | The config's mode |
+
+A call is charged to every scope on its path that a budget matches. In a pattern, `name:*` matches any `name:<id>`, and `*` matches any segment. Limits:
+
+| Limit | Counts | Over |
+|---|---|---|
+| `usd` | Money | The scope's lifetime |
+| `usd_per_day` | Money | The current UTC day |
+| `steps` | Calls | The scope's lifetime |
+| `calls_per_minute` | Calls | The current minute |
+
+**The worst case.** Before a call, the gateway reserves its input bound times the input price, plus `max_output_tokens` times the output price. Without a tokenizer, the input bound counts every byte of text in the request, which overestimates. When a request sets no `max_output_tokens`, enforce mode adds `default_max_output_tokens` to it, since without a cap the worst case has no limit. Shadow mode never changes requests.
+
+**Settling.** The provider's reported usage replaces the reservation. If a stream breaks or the client disconnects before the usage arrives, the reservation is kept as the cost and marked as estimated. A provider error with no usage costs nothing.
+
+## Shadow mode, then enforce
+
+Start in `shadow`. Every check runs and is journaled with its verdict (`ok`, `would_refuse_budget`, `would_refuse_rate`, `would_refuse_unknown_price`), and every request is forwarded unchanged. After a while:
+
+```bash
+./target/release/jackline-gateway report --config jackline.toml --since 7d --scope platform/org:12
+```
+
+The report shows:
+
+- calls by verdict, and what would have been refused, by reason;
+- cost, and how many calls were charged at their reservation;
+- tokens, to compare with the provider's own usage for the same period;
+- how conservative the reservations were;
+- the latency the gateway added before forwarding (p50 and p95);
+- cost per scope.
+
+Add `--json` for a machine-readable report. `jackline-gateway verify` checks the journal's hash chains.
+
+In `enforce`, a call that would break a limit gets the provider's error format, so SDKs raise their usual exception:
+
+- **402** for money and step limits, with `type: "jackline_budget_exceeded"`;
+- **429** for `calls_per_minute`, with `type: "jackline_rate_limited"`;
+- **400** for a model with no price, with `type: "jackline_unknown_price"`.
+
+The body's `error.jackline` names the scope, the rule, the limit and the run. The gateway never sends `Retry-After` with a refusal, so clients don't retry it.
+
+## Using it from Laravel (laravel/ai)
+
+laravel/ai works through the gateway unchanged: streaming, tool calls and refusals were tested with laravel/ai 1.4.1. Three things to know:
+
+1. **Base URL and key.** Set the provider's `url` to the gateway (`OPENAI_URL=http://jackline:8080/v1`) and its `key` to a gateway key.
+2. **Headers per turn.** Set the scope and run headers with a global HTTP middleware, limited to the gateway's host. laravel/ai keeps a provider object after first use, so changing `ai.providers.openai.headers` between turns has no effect.
+
+    ```php
+    use Illuminate\Support\Facades\Http;
+
+    Http::globalRequestMiddleware(function ($request) {
+        if (str_starts_with((string) $request->getUri(), config('ai.providers.openai.url'))) {
+            foreach (app(JacklineHeaders::class)->current() as $name => $value) {
+                $request = $request->withHeader($name, $value);
+            }
+        }
+        return $request;
+    });
+    ```
+
+3. **Refusals.** laravel/ai raises `InsufficientCreditsException` for a 402 and `RateLimitedException` for a 429. To tell a Jackline refusal from the provider's, read the body from the previous exception:
+
+    ```php
+    $error = $e->getPrevious()?->response?->json('error');
+    if (str_starts_with($error['type'] ?? '', 'jackline_')) {
+        // $error['jackline']['scope'], ['limit'], ['run_id']
+    }
+    ```
+
+Code that calls OpenAI through `openai-php/laravel` doesn't read `OPENAI_URL`. Set `OPENAI_BASE_URL` for it too, or it keeps going to the provider directly, and fails if `OPENAI_API_KEY` now holds a gateway key.
+
+## Metrics and health
+
+- `GET /healthz` returns `ok`.
+- `GET /metrics` serves Prometheus metrics: calls by verdict, settled and estimated cost, the latency added before forwarding, and the time until the provider's response headers.
+
+Logs are JSON on standard output, without prompts or outputs. Set `RUST_LOG=debug` for more.
