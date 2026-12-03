@@ -120,6 +120,8 @@ jobs:
           jackline --help > /dev/null
       - name: Demos against the installed wheel
         shell: bash
+        env:
+          PYTHONUTF8: "1" # the demos print ✓ and →, which Windows' default console encoding can't
         run: for demo in examples/*.py; do echo "== $demo"; python "$demo"; done
 
   github-release:
@@ -208,11 +210,16 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
+  # The github-pages environment only deploys from main, so the index is
+  # rebuilt by running the Site workflow on main rather than from this tag.
   index:
     name: Refresh the package index
     needs: github-release
-    uses: ./.github/workflows/site.yml
+    runs-on: ubuntu-latest
     permissions:
-      contents: read
-      pages: write
-      id-token: write
+      actions: write
+    steps:
+      - name: Run the Site workflow on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run site.yml --repo "$GITHUB_REPOSITORY" --ref main
