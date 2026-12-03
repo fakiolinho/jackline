@@ -113,6 +113,10 @@ nav:
       - Errors: reference/errors.md
       - Journal format: reference/journal-format.md
       - Glossary: glossary.md
+  - TypeScript:
+      - Jackline for TypeScript: typescript/index.md
+      - API: typescript/api.md
+      - Examples: typescript/examples.md
   - Security:
       - Security model: security-model.md
       - Benchmarks: benchmarks.md

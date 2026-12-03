@@ -124,9 +124,57 @@ jl.journal.entries("run-id", journal="runs.db")
 
 `jackline runs`, `jackline show RUN`, `jackline explain RUN root#3`, `jackline replay module:agent RUN`, `jackline verify module:agent` (CI), `jackline check PATH`. All take `--journal PATH` and `--json`, placed before the command: `jackline --journal runs.db show RUN`.
 
+## TypeScript
+
+The same runtime for Node.js 20+ (ESM): `npm install jackline` once it's on npmjs.org; until then build from source (`npm ci && npm run build` in `typescript/`). Same kernel, guarantees and journal format (inspect TS journals with the Python CLI). The API is the Python one in camelCase, with these rules:
+
+```ts
+import * as jl from "jackline";
+
+// Tools: options first (name is required), then a function of ONE arguments object and a context.
+const getOrder = jl.tool(
+  { name: "get_order", effect: "read_only", output: jl.trusted(), parameters: { type: "object" } },
+  async ({ orderId }: { orderId: string }, ctx) => ({ id: orderId, total: 42.5, key: ctx.idempotencyKey }),
+);
+const issueRefund = jl.tool(
+  { name: "issue_refund", effect: "irreversible", cost: 0.01 },
+  ({ orderId, amount }: { orderId: string; amount: number }) => `refunded ${amount} on ${orderId}`,
+);
+
+async function agent(run: jl.Run, orderId: string) {
+  const order = await run.call(getOrder, { orderId });                       // a Handle; run.reveal(h) reads it
+  const [a, b] = await run.gather([run.call(getOrder, { orderId: "1" }), run.call(getOrder, { orderId: "2" })]);
+  const reply = await run.llm(jl.mock.model(["ok"]), [jl.system("Be brief."), jl.user(order)]);
+  const refund = run.grant(issueRefund).narrow({ maxCalls: 1, args: { amount: jl.atMost(200) } });
+  const spent = await run.spawn({ usd: 0.05 }, { grants: [refund] }, async (child) => {  // sub-run: a callback
+    await child.call(refund, { orderId, amount: order.total });
+    return child.spent.usd;
+  });
+  return { text: run.reveal(reply.text), a: run.reveal(a.id), b: run.reveal(b.id), spent, t: await run.now() };
+}
+
+// Agent arguments are an array; options come last. Budgets are plain objects.
+const result = await jl.start(agent, ["1042"], {
+  journal: jl.journal.memory(),   // or a path, default "jackline.db"
+  budget: { usd: 0.5, minutes: 2 },
+  policy: new jl.Policy([jl.requiresTrusted("issue_refund", { otherwise: "approve" })]),
+  approver: () => jl.approve({ by: "alice" }),
+});
+console.log(result.status, result.value, result.spent);
+```
+
+- `run.now()`, `run.random()`, `run.uuid()` return promises; `now()` is in milliseconds.
+- `run.gather([...])` takes promises (identities are fixed when each call is made) or functions (each runs as its own branch); pass functions for branches that make several calls.
+- Handles: `h.x`, `h["x"]`, `h[0]`, `h.field("x")`; `${h}` and `JSON.stringify(h)` throw `jl.HandleMisuse`.
+- Structured output: `run.llm<T>(model, messages, { output: jsonSchema })`.
+- Resume and approvals: `jl.resume(agent, runId, { journal, approvals: { [req.id]: jl.approve({ by }) } })`, `jl.resolve(runId, identity, { committed: true, value, journal })`; `result.pending`, `result.inDoubt`.
+- Claude: `jl.models.anthropic(new Anthropic(), { model: "claude-opus-5-5" })` (`@anthropic-ai/sdk` is an optional peer dependency).
+- Numbers: an integral value up to 2^53 - 1 is recorded as an integer, anything else as a float.
+
 ## Docs
 
 - [Guarantee spec](docs/spec/guarantees.md): what is and isn't promised
 - [Python API](docs/spec/python-api.md)
+- [TypeScript](docs/typescript/index.md), its [API and differences from Python](docs/typescript/api.md)
 - [Kernel architecture](docs/spec/kernel-architecture.md)
 - [Examples](examples/): one runnable demo per milestone, no API key needed

@@ -4,7 +4,7 @@
 [![Docs](https://img.shields.io/badge/docs-fakiolinho.github.io%2Fjackline-blue)](https://fakiolinho.github.io/jackline/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-A safety line for AI agents. A jackline is the line along a ship's deck that crew clip into, so they can move anywhere without going overboard. Jackline does the same for agents: an embeddable Rust kernel, used from Python first and TypeScript later, that sits between an agent and the outside world.
+A safety line for AI agents. A jackline is the line along a ship's deck that crew clip into, so they can move anywhere without going overboard. Jackline does the same for agents: an embeddable Rust kernel, used from Python and TypeScript, that sits between an agent and the outside world.
 
 Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 
@@ -13,7 +13,7 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 - **policy-checked on data flow:** untrusted or secret data can't reach the tools the policy forbids;
 - **journaled:** recorded before and after it runs, so runs can be resumed safely, audited and replayed as tests.
 
-> **Status: early prototype, milestone M5 (alpha) in progress.** Recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI work. On [AgentDojo](benchmarks/agentdojo/README.md), a fully hijacked scripted model got none of 935 action-based attacks through. With Claude Haiku 5.5, strict labels completed 35% of legitimate tasks against 90% undefended, which is the known cost of strict labels. Not for production use.
+> **Status: early prototype, milestone M5 (alpha) in progress.** Recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI work, from Python and now from TypeScript (Node.js 20+, new and less tried). On [AgentDojo](benchmarks/agentdojo/README.md), a fully hijacked scripted model got none of 935 action-based attacks through. With Claude Haiku 5.5, strict labels completed 35% of legitimate tasks against 90% undefended, which is the known cost of strict labels. Not for production use.
 
 **Documentation: https://fakiolinho.github.io/jackline/**: [quickstart](https://fakiolinho.github.io/jackline/getting-started/quickstart/), [concepts](https://fakiolinho.github.io/jackline/concepts/overview/), [guides](https://fakiolinho.github.io/jackline/guides/anthropic/), [API reference](https://fakiolinho.github.io/jackline/reference/python-api/) and the [security model](https://fakiolinho.github.io/jackline/security-model/).
 
@@ -24,6 +24,14 @@ pip install jackline --index-url https://fakiolinho.github.io/jackline/simple/
 ```
 
 Releases are published on [GitHub Releases](https://github.com/fakiolinho/jackline/releases), with a pip index on GitHub Pages and a CLI container at `ghcr.io/fakiolinho/jackline`. Until the first version is tagged, [install from source](https://fakiolinho.github.io/jackline/getting-started/installation/#from-source).
+
+For TypeScript, the package will be on npmjs.org:
+
+```bash
+npm install jackline
+```
+
+Until it is published there, [install it from source](https://fakiolinho.github.io/jackline/typescript/#install) (`npm ci && npm run build` in `typescript/`). See [Jackline for TypeScript](https://fakiolinho.github.io/jackline/typescript/).
 
 ## What works today
 
@@ -100,6 +108,8 @@ Run `python examples/m3_injection_demo.py` to watch a fully compromised model tr
 - **[llms.txt](llms.txt)** is a compact reference for coding agents, and [docs/AGENTS.template.md](docs/AGENTS.template.md) can be copied into projects that use Jackline.
 - **CI** runs every test and demo on Linux and macOS, and builds wheels for Linux, macOS and Windows on version tags.
 
+TypeScript: the same runtime on the same kernel, through a native addon ([`typescript/`](typescript)). It has the same guarantees and journal format, so the CLI inspects TypeScript journals; its API is the Python one in camelCase, with [a few deliberate differences](https://fakiolinho.github.io/jackline/typescript/api/#differences-from-python).
+
 Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py`, `python examples/m3_injection_demo.py` and `python examples/m4_crash_resume_demo.py` (no API key needed).
 
 ### Developing
@@ -114,6 +124,12 @@ uv venv --python 3.12 && uv pip install maturin pytest pytest-asyncio pydantic a
 .venv/bin/maturin develop --uv && .venv/bin/pytest && cargo test --workspace --exclude jackline-py
 ```
 
+The TypeScript package needs Node.js 20 or newer:
+
+```bash
+cd typescript && npm ci && npm run build && npm run lint && npm run typecheck && npm test
+```
+
 | Path | Contents |
 |---|---|
 | `crates/jackline-core` | Canonical encoding, journal entries and hash chain, price table, the run state machine |
@@ -121,6 +137,8 @@ uv venv --python 3.12 && uv pip install maturin pytest pytest-asyncio pydantic a
 | `crates/jackline-policy` | Labels, policy rules and capability constraints |
 | `crates/jackline-journal` | SQLite journal store |
 | `crates/jackline-py` | Python binding (PyO3) |
+| `crates/jackline-node` | Node.js binding (napi-rs) |
+| `typescript/` | The TypeScript package: `src/` (the host runtime), `test/`, `examples/`, and the napi-rs loader in `native/` |
 | `python/jackline` | The Python package, including the CLI (`jackline/cli.py`) |
 | `tests/`, `examples/` | Python tests and demos |
 
