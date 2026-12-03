@@ -26,13 +26,15 @@ const FALLBACK_BETA = "server-side-fallback-2026-07-01";
  * The parts of an `@anthropic-ai/sdk` client the adapter uses. Pass a real
  * `new Anthropic()` client; tests can pass a fake with the same shape.
  */
+/* eslint-disable @typescript-eslint/no-explicit-any -- the SDK's own parameter types */
 export interface AnthropicClient {
   messages: {
-    create(params: Json): Promise<unknown>;
-    countTokens?(params: Json): Promise<{ input_tokens: number }>;
+    create(params: any): Promise<unknown>;
+    countTokens?(params: any): Promise<{ input_tokens: number }>;
   };
-  beta: { messages: { create(params: Json): Promise<unknown> } };
+  beta: { messages: { create(params: any): Promise<unknown> } };
 }
+/* eslint-enable @typescript-eslint/no-explicit-any */
 
 /** Tool results must be text for the Messages API. */
 function apiMessage(m: unknown): unknown {
