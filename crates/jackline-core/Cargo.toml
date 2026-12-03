@@ -7,8 +7,8 @@ repository.workspace = true
 
 [dependencies]
 blake3 = "1.8.9"
-jackline-budget = { version = "0.1.0-dev", path = "../jackline-budget" }
-jackline-policy = { version = "0.1.0-dev", path = "../jackline-policy" }
+jackline-budget = { workspace = true }
+jackline-policy = { workspace = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 thiserror = "2.0.21"

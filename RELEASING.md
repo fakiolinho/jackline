@@ -16,19 +16,25 @@ Publishing to PyPI and crates.io can be added later. It needs accounts and trust
 
 ## Versioning
 
-- **The version lives in one place:** `[workspace.package] version` in the root `Cargo.toml`. The Python package takes its version from it through maturin.
+- **The version lives in the root `Cargo.toml`:** `[workspace.package] version`, repeated in the internal crates' entries under `[workspace.dependencies]`. The Python package takes its version from it through maturin, in Python's spelling (`0.1.0-alpha.1` becomes `0.1.0a1`).
 - **Semantic versioning.** Before 1.0, a minor bump (0.1 → 0.2) may break the API or the journal format, and the changelog says so under "Breaking".
 - **Pre-releases use a hyphen:** `0.2.0-alpha.1`, `0.2.0-rc.1`. They're published as GitHub pre-releases and never tagged `latest` in the container registry. pip installs them only with `--pre` or an exact version.
 
 ## Steps
 
 1. **Make sure `main` is green.** The last run of the Main workflow passed.
-2. **Pick the version** and set it in `Cargo.toml`:
+2. **Pick the version** and set it in the root `Cargo.toml`, in both places:
 
     ```toml
     [workspace.package]
     version = "0.2.0"
+
+    [workspace.dependencies]
+    jackline-budget = { version = "=0.2.0", path = "crates/jackline-budget" }
+    # ...and the other jackline-* lines
     ```
+
+    The release workflow refuses a tag if any of these don't match.
 
 3. **Update `CHANGELOG.md`:** rename "Unreleased" to `[0.2.0] - YYYY-MM-DD` and add a fresh empty "Unreleased" section above it. The release notes are taken from this section.
 4. **Commit, then merge to `main`:**
