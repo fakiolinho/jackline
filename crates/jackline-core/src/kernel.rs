@@ -57,6 +57,46 @@ pub enum Divergence {
     Unconsumed { identities: Vec<CallIdentity> },
     /// Every call matched, but the agent returned something different.
     OutputChanged,
+    /// Resume with `allow_code_change`: the recorded call at this position
+    /// was irreversible and went through, and this run's call there differs.
+    /// It is never run in its place (spec G8, G9).
+    IrreversibleChanged {
+        identity: CallIdentity,
+        recorded_target: String,
+        target: String,
+        recorded_args: Value,
+        args: Value,
+    },
+}
+
+impl Divergence {
+    /// The `Changed` divergence at the same position, for an irreversible recorded call.
+    fn irreversible(self) -> Self {
+        match self {
+            Divergence::Changed {
+                identity,
+                recorded_target,
+                target,
+                recorded_args,
+                args,
+            } => Divergence::IrreversibleChanged {
+                identity,
+                recorded_target,
+                target,
+                recorded_args,
+                args,
+            },
+            other => other,
+        }
+    }
+
+    /// Does the message start with the call's position (`at root#1: ...`)?
+    fn has_position(&self) -> bool {
+        !matches!(
+            self,
+            Divergence::Unconsumed { .. } | Divergence::OutputChanged
+        )
+    }
 }
 
 impl std::fmt::Display for Divergence {
@@ -89,6 +129,14 @@ impl std::fmt::Display for Divergence {
             Divergence::OutputChanged => {
                 write!(f, "every call matched, but the agent returned a different result than the recording")
             }
+            Divergence::IrreversibleChanged { identity, recorded_target, target, recorded_args, args } => {
+                write!(
+                    f,
+                    "at {identity}: the recorded irreversible call to `{recorded_target}` went through, and this run's call there is different (`{target}`)\n  recorded: {}\n  this run: {}\nallow_code_change never runs a changed call in place of an irreversible one that happened. Resume with the code that recorded the run, or start a new run.",
+                    truncate(recorded_args),
+                    truncate(args)
+                )
+            }
         }
     }
 }
@@ -104,7 +152,7 @@ fn truncate(v: &Value) -> String {
 
 #[derive(Debug, thiserror::Error)]
 pub enum KernelError {
-    #[error("run `{0}` already exists in this journal (resuming runs comes in a later version)")]
+    #[error("run `{0}` already exists in this journal; continue it with jl.resume, or start a new run with another run_id")]
     RunExists(String),
     #[error("run `{0}` is not in this journal")]
     RunNotFound(String),
@@ -124,7 +172,7 @@ pub enum KernelError {
     UnknownCapability(u32),
     #[error("the journal for run `{run_id}` is damaged or was edited, starting at entry {seq}")]
     ChainBroken { run_id: String, seq: u64 },
-    #[error("replay diverged {0}")]
+    #[error("replay diverged{sep} {div}", sep = if .0.has_position() { "" } else { ":" }, div = .0)]
     Divergence(Divergence),
     /// A grant, sub-run or relabel was refused.
     #[error("{}", .0.message)]
@@ -461,6 +509,14 @@ struct PendingApproval {
     flow_label: Label,
 }
 
+/// An approval request a paused run is waiting on.
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    digest: String,
+    requested_at_ms: u64,
+    expires_ms: u64,
+}
+
 /// An in-doubt call waiting for `resolve_in_doubt`.
 struct InDoubtState {
     req: EffectRequest,
@@ -468,6 +524,9 @@ struct InDoubtState {
     digest: String,
     old_effect_id: u64,
     bound: CostVector,
+    /// Resume with `allow_code_change`: this run's call differs from the
+    /// in-doubt recorded one. If the recorded one went through, the run stops.
+    changed: Option<Divergence>,
 }
 
 struct Capability {
@@ -522,7 +581,7 @@ struct RunState {
     consumed: HashSet<CallIdentity>,
     recorded_output_digest: Option<String>,
     /// Approval requests in the recording with no decision yet (a paused run).
-    recorded_requests: HashMap<CallIdentity, String>,
+    recorded_requests: HashMap<CallIdentity, RecordedRequest>,
     /// Decisions supplied when resuming, by approval ID.
     supplied: HashMap<String, ApprovalDecision>,
     /// In-doubt calls settled as "didn't happen", by identity.
@@ -737,7 +796,7 @@ fn policy_refusal(code: &str, tool: &str, findings: Vec<Finding>) -> Refusal {
         format!("refused by policy: `{tool}`")
     } else {
         format!(
-            "`{tool}` needs a human's approval (approvals arrive in M4, so it is refused for now)"
+            "`{tool}` needs a human's approval, and this run has no approver; pass approver= to jl.start or jl.resume"
         )
     };
     let lines: Vec<String> = findings
@@ -878,9 +937,10 @@ impl Kernel {
         let mut status = None;
         let mut recorded = BTreeMap::new();
         let mut by_effect: HashMap<u64, CallIdentity> = HashMap::new();
-        let mut requests: HashMap<CallIdentity, String> = HashMap::new();
+        let mut requests: HashMap<CallIdentity, RecordedRequest> = HashMap::new();
         let mut not_committed = HashSet::new();
         let mut output_digest = None;
+        let mut next_effect_id = 0;
         for stored in entries {
             match stored.entry {
                 Entry::RunStarted {
@@ -916,6 +976,7 @@ impl Kernel {
                     idempotency_key,
                     ..
                 } => {
+                    next_effect_id = next_effect_id.max(effect_id + 1);
                     by_effect.insert(effect_id, identity.clone());
                     requests.remove(&identity);
                     recorded.insert(
@@ -977,9 +1038,20 @@ impl Kernel {
                     recorded.insert(identity, Recorded::SubRun { digest, budget });
                 }
                 Entry::ApprovalRequested {
-                    identity, digest, ..
+                    identity,
+                    digest,
+                    requested_at_ms,
+                    expires_ms,
+                    ..
                 } => {
-                    requests.insert(identity, digest);
+                    requests.insert(
+                        identity,
+                        RecordedRequest {
+                            digest,
+                            requested_at_ms,
+                            expires_ms,
+                        },
+                    );
                 }
                 Entry::InDoubtResolved {
                     identity,
@@ -1011,6 +1083,8 @@ impl Kernel {
         run.recorded_output_digest = output_digest;
         run.recorded_requests = requests;
         run.not_committed = not_committed;
+        // New effects get new IDs: results are matched to intents by ID.
+        run.next_effect_id = next_effect_id;
         run.next_seq = last_seq + 1;
         run.last_hash = last_hash;
         Ok((run, input, code, status))
@@ -1471,7 +1545,7 @@ impl Kernel {
             "args": serde_json::to_value(&labels).expect("labels serialize"),
             "call": serde_json::to_value(&c.call_label).expect("labels serialize"),
         })));
-        let request = ApprovalRequest {
+        let mut request = ApprovalRequest {
             approval_id: identity.to_string(),
             identity: identity.clone(),
             target: req.target.clone(),
@@ -1485,8 +1559,21 @@ impl Kernel {
             expires_ms: req.now_ms.saturating_add(ttl),
         };
         // A paused run asked already: don't ask twice, and only accept a
-        // decision for exactly the call the human saw.
-        let already_asked = run.recorded_requests.get(&identity) == Some(&approval_digest);
+        // decision for exactly the call the human saw. The request keeps the
+        // expiry the human was shown (spec G5). If it expired with no decision
+        // supplied, it is asked again as a new request.
+        let supplied = run.supplied.remove(&identity.to_string());
+        let already_asked = match run.recorded_requests.get(&identity) {
+            Some(r)
+                if r.digest == approval_digest
+                    && (supplied.is_some() || req.now_ms <= r.expires_ms) =>
+            {
+                request.requested_at_ms = r.requested_at_ms;
+                request.expires_ms = r.expires_ms;
+                true
+            }
+            _ => false,
+        };
         if !already_asked {
             let entry = Entry::ApprovalRequested {
                 identity: identity.clone(),
@@ -1518,7 +1605,6 @@ impl Kernel {
         );
         // A decision supplied for a paused run applies only to the exact call
         // the human saw. If the call changed, it is asked about again.
-        let supplied = run.supplied.remove(&approval_id);
         if let (true, Some(decision)) = (already_asked, supplied) {
             let now = run.pending_approvals[&approval_id].req.now_ms;
             return Self::apply_decision(store, run_id, run, &approval_id, decision, now);
@@ -1650,7 +1736,7 @@ impl Kernel {
                 call_label: Label::trusted_public(),
                 summary: "(the recorded run paused here for approval)".into(),
                 findings: vec![],
-                digest: run.recorded_requests[&identity].clone(),
+                digest: run.recorded_requests[&identity].digest.clone(),
                 requested_at_ms: 0,
                 expires_ms: u64::MAX,
             }));
@@ -1674,11 +1760,67 @@ impl Kernel {
             Err(KernelError::Divergence(d @ Divergence::Changed { .. }))
                 if run.mode == Mode::Resume && run.lenient =>
             {
-                // allow_code_change: never pair a changed call with a stale result (spec G9).
-                run.mismatches.push(d.to_string());
+                // allow_code_change: never pair a changed call with a stale result (spec G9),
+                // and never run it in place of an irreversible call that may have happened (G8).
                 run.consumed.insert(identity.clone());
-                run.catching_up = false;
-                return Self::live_propose(store.as_ref(), run_id, run, identity, digest, req);
+                let irreversible = match run.recorded.get(&identity) {
+                    Some(Recorded::Effect {
+                        effect_class: EffectClass::Irreversible,
+                        result,
+                        effect_id,
+                        idempotency_key,
+                        cost_bound,
+                        target,
+                        args,
+                        ..
+                    }) if !run.not_committed.contains(&identity) => Some((
+                        result.is_some(),
+                        *effect_id,
+                        idempotency_key.clone(),
+                        *cost_bound,
+                        target.clone(),
+                        args.clone(),
+                    )),
+                    _ => None,
+                };
+                match irreversible {
+                    // It completed: running the changed call could do it twice.
+                    Some((true, ..)) => return Err(KernelError::Divergence(d.irreversible())),
+                    // In doubt: ask whether the recorded call went through. If it
+                    // didn't, the changed call may run (see `resolve_in_doubt`).
+                    Some((false, effect_id, idempotency_key, cost_bound, target, args)) => {
+                        run.mismatches.push(d.to_string());
+                        run.in_doubt.insert(
+                            identity.to_string(),
+                            InDoubtState {
+                                req,
+                                identity: identity.clone(),
+                                digest,
+                                old_effect_id: effect_id,
+                                bound: cost_bound,
+                                changed: Some(d),
+                            },
+                        );
+                        return Ok(Proposal::InDoubt(InDoubtInfo {
+                            identity,
+                            target,
+                            args,
+                            idempotency_key,
+                        }));
+                    }
+                    None => {
+                        run.mismatches.push(d.to_string());
+                        run.catching_up = false;
+                        return Self::live_propose(
+                            store.as_ref(),
+                            run_id,
+                            run,
+                            identity,
+                            digest,
+                            req,
+                        );
+                    }
+                }
             }
             Err(e) => return Err(e),
         };
@@ -1765,6 +1907,7 @@ impl Kernel {
                                 digest,
                                 old_effect_id: effect_id,
                                 bound: cost_bound,
+                                changed: None,
                             },
                         );
                         Ok(Proposal::InDoubt(InDoubtInfo {
@@ -1807,6 +1950,32 @@ impl Kernel {
         run.catching_up = false;
         match committed {
             None => Self::live_propose(store.as_ref(), run_id, run, st.identity, st.digest, st.req),
+            Some(value) if st.changed.is_some() => {
+                // The recorded call happened. Record its result, labelled like
+                // `resolve_offline` does, then stop: the changed call can't run.
+                let labels = ValueLabels::uniform(
+                    Label::untrusted_private()
+                        .with_source(format!("{}@{}", st.req.target, st.identity)),
+                );
+                let rid = run
+                    .ledger
+                    .reserve(st.req.account, st.bound, true)
+                    .map_err(|_| KernelError::UnknownAccount(st.req.account))?;
+                run.ledger
+                    .settle(rid, st.bound)
+                    .map_err(|_| KernelError::UnknownAccount(st.req.account))?;
+                let entry = Entry::Result {
+                    effect_id: st.old_effect_id,
+                    outcome: Outcome::Ok { value },
+                    cost: st.bound,
+                    overshoot: false,
+                    oversized: false,
+                    labels: Some(labels),
+                };
+                Self::append(store.as_ref(), run_id, run, entry)?;
+                let d = st.changed.expect("checked above");
+                Err(KernelError::Divergence(d.irreversible()))
+            }
             Some(value) => {
                 // It happened: charge its worst case (the real cost is unknown) and record the result.
                 let rid = run
@@ -2023,7 +2192,9 @@ impl Kernel {
             if !allowed.iter().any(|p| glob(p, tool)) {
                 return Err(KernelError::Refused(refusal(
                     "capability",
-                    format!("`{tool}` isn't among this run's grants; granting new tools mid-run needs an approval (M4)"),
+                    format!(
+                        "`{tool}` isn't among this run's grants; add it to jl.start(grants=[...])"
+                    ),
                 )));
             }
         }
@@ -2113,13 +2284,24 @@ impl Kernel {
         let run = self.run_mut(run_id)?;
         let value = Self::read(run, r)?;
         let label = run.label_of(r)?;
-        let settings = run
-            .settings
-            .get_mut(&account)
-            .ok_or(KernelError::UnknownAccount(account))?;
-        let before = settings.context.clone();
-        settings.context = before.join(&label);
-        if settings.context != before {
+        if !run.settings.contains_key(&account) {
+            return Err(KernelError::UnknownAccount(account));
+        }
+        // A sub-run's code runs in its parent's scope, so whatever it reads
+        // can steer the parent too: raise every account up to the root.
+        let mut changed = false;
+        let mut cur = Some(account);
+        while let Some(id) = cur {
+            if let Some(settings) = run.settings.get_mut(&id) {
+                let joined = settings.context.join(&label);
+                if joined != settings.context {
+                    settings.context = joined;
+                    changed = true;
+                }
+            }
+            cur = run.ledger.account(id).and_then(|a| a.parent);
+        }
+        if changed {
             Self::append(
                 store.as_ref(),
                 run_id,

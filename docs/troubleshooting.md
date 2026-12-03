@@ -81,7 +81,7 @@ Revealing a value raises the run's context label, and it never goes down. After 
 
 ### `CapabilityError`: isn't among this run's grants
 
-The tool isn't matched by `jl.start(grants=[...])`. Add the tool or a matching pattern (`"search_*"`). The message's mention of granting "mid-run" with "an approval (M4)" is out of date: that isn't implemented.
+The tool isn't matched by `jl.start(grants=[...])`. Add the tool or a matching pattern (`"search_*"`).
 
 ### `CapabilityError`: a sub-run can't grant ...
 
@@ -99,7 +99,7 @@ The MCP server changed the tool's name, description or schema (or removed it) af
 
 ### `ApprovalRequired`, although approvals are implemented
 
-The message still says "approvals arrive in M4"; that is out of date. It means a rule (or `cap.requiring_approval()`) wants a human and the run has no `approver`. Pass one:
+A rule (or `cap.requiring_approval()`) wants a human and the run has no `approver`. Pass one:
 
 ```python
 await jl.start(agent, policy=policy, approver=jl.approvals.pause())   # or your own function
@@ -169,7 +169,7 @@ r = await jl.resume(agent, "c1", journal="runs.db", code_version="git", allow_co
 print(r.mismatches)   # calls that no longer matched; they ran live instead of reusing old results
 ```
 
-With `allow_code_change=True`, a changed call never reuses a stale recorded result, so a changed irreversible call can run again. Read `r.mismatches`.
+With `allow_code_change=True`, a changed call never reuses a stale recorded result. It runs live, except where the recorded call was irreversible and may have happened: then the resume stops with `Divergence` (or asks `reconcile` first, if the call was in doubt). Read `r.mismatches`.
 
 The check only happens when both the recorded and the current `code_version` are set. Resuming without `code_version` skips it.
 
@@ -212,7 +212,7 @@ The `run_id` is already in the journal. Use a new ID, or `jl.resume` to continue
 
 ### `RunNotFound`, or `jackline runs` says "No runs in this journal."
 
-Check the path. Opening a journal path that doesn't exist creates an empty one, so a typo gives an empty journal rather than an error. The default is `jackline.db` in the current directory. With the CLI, `--journal` must come before the command: `jackline --journal runs.db show RUN`.
+Check the path. From Python, opening a journal path that doesn't exist creates an empty one, so a typo gives an empty journal rather than an error. The default is `jackline.db` in the current directory. The CLI refuses a missing path (`error: no journal at ...`). With the CLI, `--journal` must come before the command: `jackline --journal runs.db show RUN`.
 
 ### `JournalTampered`
 

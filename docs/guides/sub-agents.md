@@ -187,5 +187,5 @@ $ jackline --journal sub.db show lead
 - **A slice that never comes back.** A sub-run that is never ended keeps its slice reserved. Use `async with`.
 - **Uncarved dimensions.** Leaving `usd` out of the child's budget lets it spend the parent's money freely.
 
-!!! warning "Known issue: reveals inside a sub-run don't raise the parent's context label"
-    The child's `reveal` raises the child's context label, not the parent's. Because both share the same Python scope, a revealed value can leak back to the parent unlabelled. In a test, the parent revealed nothing, a child revealed an untrusted email, and the parent then branched on that text and called a tool protected by `jl.requires_trusted`. The call was allowed. Until this is fixed, don't reveal untrusted data inside a sub-run and use the plain value in parent code. Return handles from sub-runs instead, and reveal them with the parent's `run.reveal`.
+!!! note "A reveal in a sub-run taints its parent"
+    A sub-run's code runs in its parent's Python scope, so a value the child reveals can steer the parent's code too. `reveal` in a sub-run therefore raises the context label of the sub-run, its parent and every ancestor up to the top-level run. If the parent should stay trusted, don't reveal untrusted data in the child: return handles from it and pass them on unrevealed.

@@ -309,10 +309,10 @@ Notes:
 - Refused calls don't count towards `max_calls`.
 - `cap.narrow(...)` again gives a narrower capability. Every ancestor's limits still apply, so `cap.narrow(args={"amount": jl.at_most(5000)})` is accepted but can't raise the 200 cap.
 - Pass capabilities, not tools, to `run.agent(tools=[...])` and `run.spawn(grants=[...])` so the limits go with them.
-- To limit which tools a run may use at all, pass `jl.start(grants=[search, "read_*"])`. Anything else is refused with `CapabilityError` (the "(M4)" in the message is out of date; there is no way to approve a new grant mid-run):
+- To limit which tools a run may use at all, pass `jl.start(grants=[search, "read_*"])`. Anything else is refused with `CapabilityError`:
 
     ```text
-    `delete_repo` isn't among this run's grants; granting new tools mid-run needs an approval (M4)
+    `delete_repo` isn't among this run's grants; add it to jl.start(grants=[...])
     ```
 - To ask a human before every call, use `cap.requiring_approval()`.
 
@@ -374,5 +374,5 @@ What the export doesn't contain: capability constraints, `grants=`, and tool lab
     ```
 - **A typo in a tool name isn't.** `jl.requires_trusted("serch")` is a valid rule that matches nothing, and the run completes. Check tool names against your `@jl.tool` names, or use patterns you've tested.
 - **Everything is refused.** Usually a read-only tool with the default `jl.untrusted()` output, revealed early, made the whole run untrusted. Declare your own systems' tools `output=jl.trusted()`, and pass handles instead of revealing them.
-- **`ApprovalRequired` when you expected an approval.** No `approver=` was passed to `jl.start`. Its message still says approvals "arrive in M4"; that text is out of date, approvals work.
+- **`ApprovalRequired` when you expected an approval.** No `approver=` was passed to `jl.start`.
 - **Rules that look right but never fire.** `approve_if_untrusted` and `requires_trusted` without `args` look only at the context label. See the warning in recipe 3.

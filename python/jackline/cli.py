@@ -65,14 +65,26 @@ def _summary(run_id: str, entries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+class _UsageError(Exception):
+    """A bad command line: printed as one line, exit code 2."""
+
+
 def _load_agent(spec: str):
     if ":" not in spec:
-        raise SystemExit("agent must be given as module:function, e.g. myapp.agents:support")
+        raise _UsageError(f"agent must be given as module:function, e.g. myapp.agents:support (got `{spec}`)")
     module, attr = spec.split(":", 1)
     sys.path.insert(0, str(Path.cwd()))
-    obj = importlib.import_module(module)
+    try:
+        obj = importlib.import_module(module)
+    except ImportError as exc:
+        raise _UsageError(f"can't import `{module}`: {exc}") from None
     for part in attr.split("."):
-        obj = getattr(obj, part)
+        try:
+            obj = getattr(obj, part)
+        except AttributeError:
+            raise _UsageError(f"`{module}` has no `{attr}`") from None
+    if not callable(obj):
+        raise _UsageError(f"`{spec}` isn't a function")
     return obj
 
 
@@ -351,8 +363,11 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_check)
     args = parser.parse_args(argv)
     try:
+        # Opening a journal that doesn't exist would create an empty one.
+        if args.command != "check" and not Path(args.journal).is_file():
+            raise _UsageError(f"no journal at {args.journal} (pass --journal PATH before the command)")
         return args.fn(args)
-    except JacklineError as exc:
+    except (JacklineError, _UsageError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

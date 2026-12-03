@@ -128,14 +128,14 @@ Continues a run that crashed, paused for approval, or stopped in doubt. The agen
 | `approver` | Asked for any approval the resumed run needs. |
 | `approvals` | Maps approval IDs (from `result.pending[i].id`) to `jl.approve(...)` or `jl.deny(...)`. A decision applies only if the call is exactly the one the human saw (same arguments and labels); otherwise the call is asked about again. IDs that don't match anything are ignored. |
 | `code_version` | Compared with the recorded version. If both are set and differ, resuming is refused unless `allow_code_change=True`. If either is `None`, no comparison is made. |
-| `allow_code_change` | Continue with changed code. A call that no longer matches its recording runs live instead of reusing the stale result, and is listed in `result.mismatches`. |
+| `allow_code_change` | Continue with changed code. A call that no longer matches its recording runs live instead of reusing the stale result, and is listed in `result.mismatches`. It never runs in place of a recorded irreversible call that happened: a completed one raises `Divergence`; an in-doubt one is reconciled first. |
 
 **Raises**
 
 - `RunFinished` if the run already ended with `completed` or `failed`.
 - `CodeChanged` if the code version differs and `allow_code_change` is false.
 - `RunNotFound`, `JournalTampered`.
-- `Divergence` if the code changed in a way that doesn't match the recording (without `allow_code_change`).
+- `Divergence` if the code changed in a way that doesn't match the recording (without `allow_code_change`), or, with it, if a changed call stands where a recorded irreversible call went through.
 
 ```python
 paused = await jl.start(agent, policy=policy, approver=jl.approvals.pause(), journal="runs.db")

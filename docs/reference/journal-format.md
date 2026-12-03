@@ -95,7 +95,7 @@ Written durably before an effect runs.
 
 | Field | Meaning |
 |---|---|
-| `effect_id` | Links the `result` to this intent. Numbering restarts at 0 on every resume, so the same `effect_id` can appear more than once in a run; a `result` belongs to the most recent `intent` with its `effect_id`. |
+| `effect_id` | Links the `result` to this intent. Unique within a run: a resume continues the numbering. (Journals written by earlier development versions restart it at 0 on every resume, so an `effect_id` can repeat there; a `result` belongs to the most recent `intent` with its `effect_id`.) |
 | `identity` | Call identity. |
 | `effect_kind` | `llm`, `tool` or `host` (`now`, `random`, `uuid`). |
 | `target` | Model target (`anthropic:claude-opus-5-5`, `mock:mock`), tool name, or host function. |

@@ -179,7 +179,7 @@ await jl.resume(agent, "cv", journal="cv.db", code_version="v2")
 CodeChanged: run `cv` was recorded with code v1, but this is v2; resume with allow_code_change=True to continue anyway
 ```
 
-`code_version="git"` records the current commit (`git rev-parse HEAD`). If the versions differ, resuming is refused with `jl.CodeChanged`. With `allow_code_change=True`, it continues: a recorded call is reused only if it still matches exactly (same identity and same arguments). Calls that no longer match are run live and listed in `result.mismatches`:
+`code_version="git"` records the current commit (`git rev-parse HEAD`). If the versions differ, resuming is refused with `jl.CodeChanged`. With `allow_code_change=True`, it continues: a recorded call is reused only if it still matches exactly (same identity and same arguments). Calls that no longer match are listed in `result.mismatches`. A mismatched call runs live, unless the recorded call at its position was irreversible and may have happened (see below):
 
 ```text
 mismatch: at root#1: `pay_invoice` was called with different arguments
@@ -190,8 +190,13 @@ mismatch: at root#2: `pay_invoice` was called with different arguments
   this run: {"amount":576.0,"invoice":2}
 ```
 
-!!! danger "`allow_code_change=True` can repeat irreversible calls"
-    In the current alpha, a mismatched call runs live whatever its effect class. That includes an irreversible call that had already completed, and an in-doubt one: `reconcile` is not asked. In the run above, the new code charged invoice 1 again at the new amount, and charged invoice 2 again without checking whether the first charge went through. The bank in the example ignored the repeats only because it honours idempotency keys, and a mismatched call keeps the key of its call identity. With a provider that doesn't, those are duplicate payments. Use `allow_code_change=True` only when you've checked that the changed calls are safe to make, and pass `ctx.idempotency_key` to every provider that accepts one.
+`allow_code_change=True` never runs a changed call in place of an irreversible one that may have happened:
+
+- **The recorded irreversible call completed.** The resume stops with `jl.Divergence`, and nothing runs in its place. Running the new call could charge the same invoice twice. Resume with the code that recorded the run, or start a new run.
+- **The recorded irreversible call is in doubt** (the crash cut it off). Its tool's `reconcile` is asked about the *recorded* call, with its recorded arguments and idempotency key. If it went through, the resume stops with `jl.Divergence`. If it didn't, the changed call runs. Without an answer, the run stops with status `"in_doubt"`, and `jl.resolve` settles it as usual.
+- **The recorded call was read-only or idempotent**, was refused, or was settled as not committed. The changed call runs live.
+
+Pass `ctx.idempotency_key` to every provider that accepts one: a mismatched call keeps the key of its call identity.
 
 Without `code_version`, nothing is compared. Recorded calls still have to match their arguments to be reused; a changed call at a recorded identity is reported as a divergence.
 

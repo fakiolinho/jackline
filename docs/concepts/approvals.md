@@ -162,8 +162,7 @@ print(type(r.error).__name__, ":", r.error)
 - `jl.Budget(approvals=n)` limits how many times a run may ask.
 - `jl.Budget(approval_ttl=seconds)` sets how long a request stays valid (default 24 hours). An approver that answers after that gets `jl.ApprovalExpired`.
 
-!!! warning "Expiry and resumed decisions"
-    In the current alpha, the expiry is enforced when an approver answers in-process. A decision passed to `jl.resume(approvals=...)` for a paused run is currently accepted even after the request's `expires_at`. If expiry matters to you, check `request.expires_at` yourself before resuming.
+The expiry also holds for paused runs. A decision passed to `jl.resume(approvals=...)` after the request's `expires_at` is refused with `jl.ApprovalExpired`, and the call doesn't run. If a paused request expires and is resumed with no decision for it, the human is asked again with a new request and a new expiry.
 
 Label-based policies can send a large share of legitimate work to approval. Measure your approval rate, and use verifiers and `run.endorse` to make routine cases trusted so that people only see the unusual ones.
 

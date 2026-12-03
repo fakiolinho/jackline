@@ -89,7 +89,7 @@ Run `python examples/m3_injection_demo.py` to watch a fully compromised model tr
 - **Runs can pause for a human** (`approver=jl.approvals.pause()`) and continue hours later in another process with `jl.resume(..., approvals={request.id: jl.approve(by="alice")})`. If the call changed in the meantime, the old "yes" doesn't apply.
 - **Crash-safe resume.** `jl.resume` re-runs the agent: completed calls return their recorded results, budgets continue where they were, and read-only or idempotent calls cut off by the crash run again with the same idempotency key.
 - **An irreversible call cut off by a crash is never re-run automatically.** Its tool's `reconcile` function is asked whether it went through. Without a clear answer, the run stops with status `in_doubt` for a person to settle with `jl.resolve`.
-- **Changed code is caught.** Resuming with a different `code_version` is refused unless `allow_code_change=True`, and calls that no longer match are run live and reported, never paired with a stale result.
+- **Changed code is caught.** Resuming with a different `code_version` is refused unless `allow_code_change=True`, and calls that no longer match are reported, never paired with a stale result, and never run in place of an irreversible call that may have happened.
 
 `python examples/m4_crash_resume_demo.py` kills a payment agent with `os._exit` right after the bank charges an invoice, resumes it in another process, and hits a budget stop: three invoices paid, zero duplicates.
 

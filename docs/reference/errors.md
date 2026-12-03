@@ -114,7 +114,7 @@ budget exceeded (money): `mock:mock` needs up to $2.001530 in the worst case, on
 
 ### `DeadlineExceeded`
 
-Subclass of `BudgetExceeded`. The run's deadline (`Budget(minutes=..., seconds=...)`) has passed, or a call was still running when it passed and was cancelled. In the second case the call was started, so it is journaled as a failed result, not a refusal; `model_message` is then the generic text.
+Subclass of `BudgetExceeded`. The run's deadline (`Budget(minutes=..., seconds=...)`) has passed, or a call was still running when it passed and was cancelled. In the second case the call was started, so it is journaled as a failed result, not a refusal; `model_message` is the same "out of time" text either way. A `TimeoutError` raised by the tool itself is not a deadline: it is an `EffectFailed` with `error_type == "TimeoutError"`.
 
 ```text
 the run's deadline passed 52 ms ago
@@ -160,7 +160,7 @@ a tool result (value 0) is larger than max_tool_result_tokens (5) and can't go i
 The tool wasn't granted, or the call is outside what its capability allows.
 
 ```text
-`other` isn't among this run's grants; granting new tools mid-run needs an approval (M4)
+`other` isn't among this run's grants; add it to jl.start(grants=[...])
 `refund` can't be called: its capability allows 1 call and they've been used
 `refund` can't be called: argument `amount` = 500 must be at most 100
 a sub-run can't grant `search` itself; pass it a capability with spawn(grants=[...])
@@ -199,11 +199,9 @@ tool instead, or change the rule (for example otherwise='approve').
 Subclass of `PolicyViolation`. A rule (or `cap.requiring_approval()`) wants a human, but no `approver` was given to `jl.start`/`jl.resume`.
 
 ```text
-`refund` needs a human's approval (approvals arrive in M4, so it is refused for now)
+`refund` needs a human's approval, and this run has no approver; pass approver= to jl.start or jl.resume
   - requires_trusted(refund, otherwise=approve): the decision to call `refund` was made in an untrusted context (untrusted, private, from search@root#0)
 ```
-
-The "approvals arrive in M4" wording is out of date: approvals work; this refusal only means no approver was configured.
 
 **Handling.** Pass `approver=` (a function, or `jl.approvals.pause()` to pause the run).
 
@@ -289,8 +287,9 @@ A replay (or a resume without `allow_code_change`) doesn't match the recording. 
 | Different tool | ``replay diverged at root#2: the recording called `a`, this run called `b` `` |
 | Extra call | ``replay diverged at root#0: this run made a host call to `now`, but the recording has no call at that position`` |
 | Call never finished in the recording | ``replay diverged at root#3: the recorded run started `pay` but never recorded its result (it may have crashed mid-call)`` |
-| Calls never made | `replay diverged this run finished without making recorded calls: root#4, root#5` |
-| Different return value | `replay diverged every call matched, but the agent returned a different result than the recording` |
+| Calls never made | `replay diverged: this run finished without making recorded calls: root#4, root#5` |
+| Different return value | `replay diverged: every call matched, but the agent returned a different result than the recording` |
+| Changed call in place of an irreversible one that happened (`allow_code_change=True`) | ``replay diverged at root#1: the recorded irreversible call to `pay` went through, and this run's call there is different (`pay`)`` followed by `recorded:`/`this run:` lines and what to do |
 
 Raised from `jl.replay`/`jl.resume`, not returned in the result.
 
@@ -311,10 +310,8 @@ Raised by `jl.replay`, `jl.resume`, `jl.resolve`, `jl.journal.entries` and the C
 `jl.start` was given a `run_id` already in the journal, or a run is resumed or resolved while it is open in the same journal object.
 
 ```text
-run `dup` already exists in this journal (resuming runs comes in a later version)
+run `dup` already exists in this journal; continue it with jl.resume, or start a new run with another run_id
 ```
-
-The "comes in a later version" part is out of date: use `jl.resume` to continue a run.
 
 ### `RunNotFound`
 

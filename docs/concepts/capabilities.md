@@ -48,7 +48,7 @@ write elsewhere: CapabilityError: `write_file` can't be called: argument `path` 
 wider child: CapabilityError: `write_file` can't be called: argument `path` = "/etc/passwd" must be starting with "/tmp/reports/"
 second write: ok
 third write: CapabilityError: `write_file` can't be called: its capability allows 2 calls and they've been used
-not granted: CapabilityError: `delete_file` isn't among this run's grants; granting new tools mid-run needs an approval (M4)
+not granted: CapabilityError: `delete_file` isn't among this run's grants; add it to jl.start(grants=[...])
 ```
 
 ## Which tools a run may use
