@@ -8,6 +8,7 @@ pub mod config;
 pub mod estimate;
 pub mod journal;
 pub mod metrics;
+pub mod redact;
 pub mod report;
 pub mod scope;
 pub mod server;

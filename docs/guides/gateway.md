@@ -3,13 +3,13 @@
 The gateway runs Jackline's budgets and journal as an HTTP server in front of the model provider. Any agent can use it by changing one base URL, whatever language or framework it's written in.
 
 !!! warning "Preview"
-    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Tool and data-flow policy (W4), payload storage and erasure (W5) and replay (W7) aren't built yet.
+    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Tool and data-flow policy (W4) and replay (W7) aren't built yet.
 
 ## What it does and doesn't do
 
 | | |
 |---|---|
-| **Does** | Forwards `/v1/responses`, `/v1/chat/completions` and `/v1/embeddings` to OpenAI, and `/v1/messages` to Anthropic, streaming as it arrives. Reserves each call's worst-case cost on every scope on its path before forwarding it. Settles the real cost from the provider's usage. Journals every call, with hashes of the prompt and the output, never the text. In enforce mode, refuses calls over budget before they reach the provider. |
+| **Does** | Forwards `/v1/responses`, `/v1/chat/completions` and `/v1/embeddings` to OpenAI, and `/v1/messages` to Anthropic, streaming as it arrives. Reserves each call's worst-case cost on every scope on its path before forwarding it. Settles the real cost from the provider's usage. Journals every call, with hashes of the prompt and the output; stores their text only where you ask, redacted first. In enforce mode, refuses calls over budget before they reach the provider. |
 | **Doesn't** | Run your tools, so it can't stop a side effect from repeating after a crash or pause a call for a person's approval; the [library](../getting-started/quickstart.md) does that. Check tool calls or data flow yet. |
 
 Other paths under `/v1` are forwarded and journaled as `unmetered`.
@@ -193,6 +193,44 @@ laravel/ai works through the gateway unchanged: streaming, tool calls and refusa
     ```
 
 Code that calls OpenAI through `openai-php/laravel` doesn't read `OPENAI_URL`. Set `OPENAI_BASE_URL` for it too, or it keeps going to the provider directly, and fails if `OPENAI_API_KEY` now holds a gateway key.
+
+## Payloads, redaction and retention
+
+By default the journal keeps hashes of each prompt and output, never their text. Choose per scope:
+
+```toml
+payload_mode = "hashed"        # the default for every scope: hashes only
+
+[[payloads]]
+scope = "platform/org:*"
+mode = "full"                  # store prompts and outputs, redacted
+payload_ttl_days = 30          # delete stored payloads after 30 days
+entry_ttl_days = 365           # delete whole runs a year after their last call
+
+[[payloads]]
+scope = "platform/org:99"
+mode = "none"                  # metadata only, not even hashes
+
+[redaction]
+builtin = ["email", "phone", "iban", "card"]   # the default
+[[redaction.patterns]]
+name = "customer_id"
+regex = "CUST-\\d{6}"
+```
+
+The most specific matching rule wins. In `full` mode, each request is stored as the provider received it, and each response as the client received it. Both are redacted before they're written: matches become `[redacted:<name>]`. Card numbers must pass the Luhn check and IBANs the mod-97 check, so ordinary numbers aren't touched.
+
+Payloads are stored apart from the hash chain, which covers only their hashes. Deleting a payload leaves every chain verifiable:
+
+```bash
+jackline-gateway erase --scope platform/org:12
+```
+
+```bash
+jackline-gateway erase --run conv-77:3 --entries
+```
+
+`--entries` also deletes the calls themselves, as whole runs. Every erasure, and every retention pass, is recorded in a hash-chained log, and `verify` reports them as erasures, not tampering. The gateway applies retention every hour; `jackline-gateway prune` applies it now.
 
 ## Metrics and health
 

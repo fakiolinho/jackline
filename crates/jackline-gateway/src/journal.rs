@@ -1,13 +1,16 @@
 //! The gateway's journal: one row per call, in SQLite.
 //!
 //! A row is written before the call is forwarded and completed when it
-//! finishes. Prompts and outputs are never stored, only their BLAKE3 hashes,
-//! so the journal holds no personal data from the conversation (spec W5's
-//! `hashed` mode). Completed rows of a run form a hash chain in the order they
+//! finishes. Completed rows of a run form a hash chain in the order they
 //! finished; `verify` checks it.
 //!
-//! This slice keeps its own table. Moving the gateway onto the kernel's run
-//! journal, so the `jackline` CLI can read it, comes with W5.
+//! The chain covers BLAKE3 hashes of the prompt and the output, never their
+//! text. In `full` payload mode the redacted texts are stored in a separate
+//! table, so they can be erased (`erase`) or expire (`prune`) without breaking
+//! the chain. Every erasure is itself recorded, in a hash-chained log.
+//!
+//! The gateway keeps its own tables. Moving it onto the kernel's run journal,
+//! so the `jackline` CLI can read it, is still to do.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -16,7 +19,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
-pub const FORMAT: &str = "jackline-gateway-1";
+pub const FORMAT: &str = "jackline-gateway-2";
 
 /// What is known when a call starts.
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +42,8 @@ pub struct Start {
     pub output_cap: u64,
     pub request_hash: String,
     pub overhead_us: u64,
+    /// `full`, `hashed` or `none`.
+    pub payload_mode: String,
 }
 
 /// What is known when it ends.
@@ -134,6 +139,7 @@ impl Journal {
                 output_cap      INTEGER NOT NULL,
                 request_hash    TEXT    NOT NULL,
                 overhead_us     INTEGER NOT NULL,
+                payload_mode    TEXT    NOT NULL,
                 status          INTEGER,
                 cost_micros     INTEGER,
                 estimated       INTEGER,
@@ -150,6 +156,24 @@ impl Journal {
              );
              CREATE INDEX IF NOT EXISTS calls_started ON calls (started_ms);
              CREATE INDEX IF NOT EXISTS calls_scope ON calls (scope);
+             CREATE TABLE IF NOT EXISTS payloads (
+                call_id     INTEGER NOT NULL,
+                kind        TEXT    NOT NULL,
+                body        BLOB    NOT NULL,
+                redactions  INTEGER NOT NULL,
+                stored_ms   INTEGER NOT NULL,
+                PRIMARY KEY (call_id, kind)
+             );
+             CREATE TABLE IF NOT EXISTS erasures (
+                id          INTEGER PRIMARY KEY,
+                at_ms       INTEGER NOT NULL,
+                reason      TEXT    NOT NULL,
+                filter      TEXT    NOT NULL,
+                payloads    INTEGER NOT NULL,
+                calls       INTEGER NOT NULL,
+                prev_hash   TEXT    NOT NULL,
+                hash        TEXT    NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         conn.execute(
@@ -178,8 +202,9 @@ impl Journal {
         )?;
         conn.execute(
             "INSERT INTO calls (run_id, seq, started_ms, scope, endpoint, model, price_key, stream,
-                mode, verdict, detail, reserved_micros, input_bound, output_cap, request_hash, overhead_us)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                mode, verdict, detail, reserved_micros, input_bound, output_cap, request_hash, overhead_us,
+                payload_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 s.run_id,
                 seq,
@@ -197,6 +222,7 @@ impl Journal {
                 s.output_cap as i64,
                 s.request_hash,
                 s.overhead_us as i64,
+                s.payload_mode,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -318,6 +344,156 @@ impl Journal {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Store a call's request or response (already redacted).
+    pub fn store_payload(
+        &self,
+        call_id: i64,
+        kind: &str,
+        body: &[u8],
+        redactions: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute(
+            "INSERT OR REPLACE INTO payloads (call_id, kind, body, redactions, stored_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![call_id, kind, body, redactions as i64, now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// A stored request or response, if it was stored and not erased.
+    pub fn payload(&self, call_id: i64, kind: &str) -> Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock().expect("journal lock");
+        Ok(conn
+            .query_row(
+                "SELECT body FROM payloads WHERE call_id = ?1 AND kind = ?2",
+                params![call_id, kind],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Delete the payloads of every call in a scope (and the scopes under
+    /// it) or a run. With `entries`, also delete those calls' whole runs, so
+    /// the remaining runs' chains stay complete. The erasure is recorded.
+    pub fn erase(&self, filter: &Erase, entries: bool, now_ms: u64) -> Result<(u64, u64)> {
+        let mut conn = self.conn.lock().expect("journal lock");
+        let tx = conn.transaction()?;
+        let (clause, arg): (&str, String) = match filter {
+            Erase::Scope(s) => ("scope = ?1 OR scope LIKE ?1 || '/%'", s.clone()),
+            Erase::Run(r) => ("run_id = ?1", r.clone()),
+        };
+        let payloads = tx.execute(
+            &format!("DELETE FROM payloads WHERE call_id IN (SELECT id FROM calls WHERE {clause})"),
+            params![arg],
+        )? as u64;
+        let mut calls = 0;
+        if entries {
+            tx.execute(
+                &format!(
+                    "DELETE FROM payloads WHERE call_id IN (SELECT id FROM calls WHERE run_id IN
+                       (SELECT run_id FROM calls WHERE {clause}))"
+                ),
+                params![arg],
+            )?;
+            calls = tx.execute(
+                &format!(
+                    "DELETE FROM calls WHERE run_id IN (SELECT run_id FROM calls WHERE {clause})"
+                ),
+                params![arg],
+            )? as u64;
+        }
+        let description = match filter {
+            Erase::Scope(s) => format!("scope {s}"),
+            Erase::Run(r) => format!("run {r}"),
+        };
+        record_erasure(&tx, now_ms, "request", &description, payloads, calls)?;
+        tx.commit()?;
+        Ok((payloads, calls))
+    }
+
+    /// Apply retention: delete payloads older than their scope's
+    /// `payload_ttl_days`, and whole runs whose last call is older than
+    /// `entry_ttl_days`. Recorded as an erasure if anything was deleted.
+    pub fn prune(
+        &self,
+        now_ms: u64,
+        policy: impl Fn(&str) -> crate::config::PayloadPolicy,
+    ) -> Result<(u64, u64)> {
+        const DAY: u64 = 86_400_000;
+        let mut conn = self.conn.lock().expect("journal lock");
+        let tx = conn.transaction()?;
+        let stored: Vec<(i64, String, i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT p.call_id, p.kind, p.stored_ms, c.scope FROM payloads p JOIN calls c ON c.id = p.call_id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut payloads = 0u64;
+        for (id, kind, stored_ms, scope) in stored {
+            if let Some(ttl) = policy(&scope).payload_ttl_days {
+                if (stored_ms as u64) + ttl * DAY < now_ms {
+                    payloads += tx.execute(
+                        "DELETE FROM payloads WHERE call_id = ?1 AND kind = ?2",
+                        params![id, kind],
+                    )? as u64;
+                }
+            }
+        }
+        let runs: Vec<(String, i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT run_id, MAX(started_ms), (SELECT scope FROM calls c2 WHERE c2.run_id = c.run_id ORDER BY seq DESC LIMIT 1)
+                 FROM calls c GROUP BY run_id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut calls = 0u64;
+        for (run, last_ms, scope) in runs {
+            if let Some(ttl) = policy(&scope).entry_ttl_days {
+                if (last_ms as u64) + ttl * DAY < now_ms {
+                    payloads += tx.execute(
+                        "DELETE FROM payloads WHERE call_id IN (SELECT id FROM calls WHERE run_id = ?1)",
+                        params![run],
+                    )? as u64;
+                    calls +=
+                        tx.execute("DELETE FROM calls WHERE run_id = ?1", params![run])? as u64;
+                }
+            }
+        }
+        if payloads + calls > 0 {
+            record_erasure(
+                &tx,
+                now_ms,
+                "retention",
+                "expired by payload_ttl_days or entry_ttl_days",
+                payloads,
+                calls,
+            )?;
+        }
+        tx.commit()?;
+        Ok((payloads, calls))
+    }
+
+    /// Every erasure, oldest first.
+    pub fn erasures(&self) -> Result<Vec<ErasureRecord>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn
+            .prepare("SELECT at_ms, reason, filter, payloads, calls FROM erasures ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ErasureRecord {
+                at_ms: r.get::<_, i64>(0)? as u64,
+                reason: r.get(1)?,
+                what: r.get(2)?,
+                payloads: r.get::<_, i64>(3)? as u64,
+                calls: r.get::<_, i64>(4)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Check every run's hash chain. Returns the problems found.
     pub fn verify(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().expect("journal lock");
@@ -362,8 +538,122 @@ impl Journal {
             // row whose stored hash was rewritten breaks the next link.
             prev = Some((run, fseq, hash.unwrap_or_default()));
         }
+        let mut stmt = conn.prepare(
+            "SELECT id, at_ms, reason, filter, payloads, calls, prev_hash, hash FROM erasures ORDER BY id",
+        )?;
+        let erasures: Vec<ErasureRow> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut prev = String::new();
+        for (id, at, reason, filter, payloads, calls, prev_hash, hash) in erasures {
+            if prev_hash != prev {
+                problems.push(format!(
+                    "erasure {id} doesn't link to the erasure before it"
+                ));
+            }
+            if erasure_hash(&prev_hash, at, &reason, &filter, payloads, calls) != hash {
+                problems.push(format!("erasure {id} was changed after it was written"));
+            }
+            prev = hash;
+        }
         Ok(problems)
     }
+}
+
+/// One recorded erasure: a request, or retention.
+#[derive(Debug, Clone)]
+pub struct ErasureRecord {
+    pub at_ms: u64,
+    /// `request` (the `erase` command) or `retention`.
+    pub reason: String,
+    pub what: String,
+    pub payloads: u64,
+    pub calls: u64,
+}
+
+/// A row of the erasure log, as stored.
+type ErasureRow = (i64, i64, String, String, i64, i64, String, String);
+
+/// What to erase.
+#[derive(Debug, Clone)]
+pub enum Erase {
+    /// A scope and every scope under it.
+    Scope(String),
+    Run(String),
+}
+
+fn erasure_hash(
+    prev: &str,
+    at: i64,
+    reason: &str,
+    filter: &str,
+    payloads: i64,
+    calls: i64,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    for part in [
+        prev,
+        &at.to_string(),
+        reason,
+        filter,
+        &payloads.to_string(),
+        &calls.to_string(),
+    ] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn record_erasure(
+    conn: &Connection,
+    now_ms: u64,
+    reason: &str,
+    filter: &str,
+    payloads: u64,
+    calls: u64,
+) -> Result<()> {
+    let prev: String = conn
+        .query_row(
+            "SELECT hash FROM erasures ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let hash = erasure_hash(
+        &prev,
+        now_ms as i64,
+        reason,
+        filter,
+        payloads as i64,
+        calls as i64,
+    );
+    conn.execute(
+        "INSERT INTO erasures (at_ms, reason, filter, payloads, calls, prev_hash, hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            now_ms as i64,
+            reason,
+            filter,
+            payloads as i64,
+            calls as i64,
+            prev,
+            hash
+        ],
+    )?;
+    Ok(())
 }
 
 /// The hash of a completed row: every column except `hash`, in a fixed order.
@@ -415,6 +705,7 @@ mod tests {
             output_cap: 20,
             request_hash: "abc".into(),
             overhead_us: 300,
+            payload_mode: "full".into(),
         }
     }
 
@@ -457,5 +748,61 @@ mod tests {
         let problems = j.verify().unwrap();
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("changed"));
+    }
+
+    #[test]
+    fn payloads_can_be_erased_and_expire_without_breaking_chains() {
+        let dir = std::env::temp_dir().join(format!("jlgw-test-erase-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.db");
+        let _ = std::fs::remove_file(&path);
+        let j = Journal::open(&path).unwrap();
+        let mut ids = Vec::new();
+        for run in ["r1", "r2"] {
+            let mut st = start(run);
+            st.scope = format!("p/s:{run}");
+            let id = j.start(&st).unwrap();
+            j.store_payload(id, "request", b"hello", 0, 1).unwrap();
+            j.finish(
+                id,
+                &Finish {
+                    finished_ms: 2,
+                    status: 200,
+                    ..Finish::default()
+                },
+            )
+            .unwrap();
+            ids.push(id);
+        }
+        assert_eq!(
+            j.erase(&Erase::Scope("p/s:r1".into()), false, 10).unwrap(),
+            (1, 0)
+        );
+        assert!(j.payload(ids[0], "request").unwrap().is_none());
+        assert_eq!(
+            j.payload(ids[1], "request").unwrap().as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert!(
+            j.verify().unwrap().is_empty(),
+            "erasing a payload keeps the chain"
+        );
+        // Retention: payloads after 1 day, whole runs after 2.
+        let policy = |_: &str| crate::config::PayloadPolicy {
+            mode: crate::config::PayloadMode::Full,
+            payload_ttl_days: Some(1),
+            entry_ttl_days: Some(2),
+        };
+        assert_eq!(j.prune(86_400_000 + 10, policy).unwrap(), (1, 0));
+        assert_eq!(j.prune(3 * 86_400_000, policy).unwrap(), (0, 2));
+        assert!(j.rows_since(0).unwrap().is_empty());
+        assert!(j.verify().unwrap().is_empty());
+        assert_eq!(j.erasures().unwrap().len(), 3);
+        {
+            let conn = j.conn.lock().unwrap();
+            conn.execute("UPDATE erasures SET payloads = 0 WHERE id = 1", [])
+                .unwrap();
+        }
+        assert_eq!(j.verify().unwrap().len(), 1);
     }
 }

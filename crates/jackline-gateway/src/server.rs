@@ -16,10 +16,11 @@ use serde_json::{json, Value};
 
 use crate::budget::{BudgetStore, Budgets, Exceeded, Reservation};
 use crate::budget_redis::RedisBudgets;
-use crate::config::{Config, Mode, OnJournalError, StoreKind};
+use crate::config::{Config, Mode, OnJournalError, PayloadMode, StoreKind};
 use crate::estimate::{self, Endpoint, StreamWatcher};
 use crate::journal::{Finish, Journal, Start};
 use crate::metrics::Metrics;
+use crate::redact::Redactor;
 use crate::scope::Scope;
 
 pub struct App {
@@ -32,6 +33,7 @@ pub struct App {
     anthropic_key: Option<String>,
     gateway_keys: Vec<blake3::Hash>,
     run_counter: AtomicU64,
+    redactor: Redactor,
 }
 
 pub fn now_ms() -> u64 {
@@ -167,6 +169,7 @@ impl App {
             anthropic_key,
             gateway_keys,
             run_counter: AtomicU64::new(0),
+            redactor: Redactor::new(&config.redaction)?,
             config,
         }))
     }
@@ -202,6 +205,18 @@ impl App {
         }
     }
 
+    /// Redact and store a payload; a failure is logged, not fatal.
+    fn store_payload(&self, call_id: i64, kind: &str, body: &[u8]) {
+        let (text, redactions) = self.redactor.redact(&String::from_utf8_lossy(body));
+        if let Err(e) =
+            self.journal
+                .store_payload(call_id, kind, text.as_bytes(), redactions, now_ms())
+        {
+            self.metrics.count("journal_error");
+            tracing::error!(error = %e, "storing a payload failed");
+        }
+    }
+
     fn new_run_id(&self) -> String {
         let n = self.run_counter.fetch_add(1, Ordering::Relaxed);
         let h = blake3::hash(format!("{}:{}:{}", now_ms(), std::process::id(), n).as_bytes());
@@ -224,6 +239,32 @@ impl App {
         let h = blake3::hash(token.trim().as_bytes());
         self.gateway_keys.contains(&h)
     }
+}
+
+/// Apply the retention rules every hour, in the background.
+pub fn spawn_retention(app: Arc<App>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let app = app.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                app.journal.prune(now_ms(), |scope| {
+                    let s = Scope::parse(scope).unwrap_or_else(|_| Scope::default_scope());
+                    app.config.payload_policy(&s)
+                })
+            })
+            .await;
+            match result {
+                Ok(Ok((0, 0))) => {}
+                Ok(Ok((payloads, calls))) => {
+                    tracing::info!(payloads, calls, "retention pruned the journal")
+                }
+                Ok(Err(e)) => tracing::error!(error = %e, "retention failed"),
+                Err(e) => tracing::error!(error = %e, "retention task failed"),
+            }
+        }
+    });
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -579,6 +620,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     };
     app.metrics.count(&verdict);
 
+    let payloads = app.config.payload_policy(&scope);
     let start = Start {
         run_id: run_id.clone(),
         started_ms,
@@ -593,8 +635,12 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         reserved_micros: reservation.amount_micros,
         input_bound,
         output_cap,
-        request_hash: blake3::hash(&body).to_hex().to_string(),
+        request_hash: match payloads.mode {
+            PayloadMode::None => String::new(),
+            _ => blake3::hash(&body).to_hex().to_string(),
+        },
         overhead_us: t0.elapsed().as_micros() as u64,
+        payload_mode: payloads.mode.as_str().into(),
     };
     let row_id = match app.journal.start(&start) {
         Ok(id) => Some(id),
@@ -616,9 +662,17 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         }
     };
 
+    // In full mode the request is stored as the provider sees it, redacted
+    // before it reaches disk.
+    if let (PayloadMode::Full, Some(id)) = (payloads.mode, row_id) {
+        app.store_payload(id, "request", &forward_body);
+    }
+
     let mut call = Call {
         app: app.clone(),
         row_id,
+        payload_mode: payloads.mode,
+        capture: Vec::new(),
         reservation,
         endpoint,
         price_key,
@@ -803,6 +857,9 @@ struct Call {
     hasher: blake3::Hasher,
     watcher: StreamWatcher,
     json: Vec<u8>,
+    payload_mode: PayloadMode,
+    /// The response as it passed, kept in full mode only.
+    capture: Vec<u8>,
     sse: bool,
     status: u16,
     /// The request may have reached the provider.
@@ -815,6 +872,11 @@ const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 impl Call {
     fn observe(&mut self, bytes: &Bytes) {
         self.hasher.update(bytes);
+        if self.payload_mode == PayloadMode::Full
+            && self.capture.len() + bytes.len() <= MAX_JSON_BYTES
+        {
+            self.capture.extend_from_slice(bytes);
+        }
         if !self.metered {
             return;
         }
@@ -889,6 +951,9 @@ impl Call {
             self.app.metrics.observe_ttfb(t);
         }
         let Some(id) = self.row_id else { return };
+        if self.payload_mode == PayloadMode::Full && !self.capture.is_empty() {
+            self.app.store_payload(id, "response", &self.capture);
+        }
         let f = Finish {
             finished_ms: now_ms(),
             status: self.status,
@@ -898,7 +963,10 @@ impl Call {
             cached_tokens: usage.map(|u| u.cache_read_tokens),
             output_tokens: usage.map(|u| u.output_tokens),
             ttfb_ms: self.ttfb.map(|t| t.as_millis() as u64),
-            response_hash: Some(self.hasher.finalize().to_hex().to_string()),
+            response_hash: match self.payload_mode {
+                PayloadMode::None => None,
+                _ => Some(self.hasher.finalize().to_hex().to_string()),
+            },
             note,
         };
         if let Err(e) = self.app.journal.finish(id, &f) {
