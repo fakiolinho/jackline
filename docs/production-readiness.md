@@ -1,0 +1,95 @@
+# Road to production
+
+Jackline is alpha. This page says what "ready for production" means for it, where it stands, and what's left, in the order we plan to do it.
+
+## What "ready for production" means
+
+Jackline is security software: a team trusts it to stop overspending and harmful tool calls. So production-ready means more than "the tests pass":
+
+1. **Proven on real traffic.** At least one team has run it in front of a real provider on production traffic, and the numbers (cost accuracy, added latency, refusals) are published.
+2. **Its guarantees hold under attack and failure.** Every guarantee in the [specification](spec/guarantees.md) has a test, the journal detects every kind of tampering it claims to, and the parts that read untrusted input have been fuzzed and reviewed by someone outside the project.
+3. **Its utility is acceptable.** The data-flow defence doesn't refuse so much legitimate work that teams turn it off.
+4. **It's stable.** The API and the journal format are frozen at 1.0, with a migration path for older journals and a deprecation policy.
+5. **It's operable.** Teams can deploy, monitor and recover it with documented procedures.
+
+## Where it stands
+
+| | Today |
+|---|---|
+| Library (Python, TypeScript) | Works end to end; tested on Linux and macOS. Not used outside the project yet. |
+| Gateway | On `main`, not yet released. Tested against fake providers and one real client library; never against the real OpenAI or Anthropic APIs. |
+| Security | No action-based attack got through on AgentDojo with a scripted hijacked model. No outside review or fuzzing yet. |
+| Utility | 35% of AgentDojo tasks complete under strict labels, against 90% undefended (Claude Haiku 5.5). |
+| Journal | Hash-chained and tamper-evident for edits, but it misses truncation and extra fields, isn't signed, and the gateway's journal is separate from the library's. |
+| Stability | Pre-1.0: the API and the journal format may change. |
+
+## What's left
+
+Each workstream ends with an exit criterion that can be checked.
+
+### 1. Real-world proof
+
+- A nightly CI job that calls the real OpenAI and Anthropic APIs through the gateway, streaming and tool calls included, within a small fixed budget.
+- A load test of the gateway: added latency before forwarding stays under 5 ms at p95 at the expected request rate, with the journal on local disk and budgets in Redis.
+- A design-partner pilot, in the phases of the [gateway spec](spec/gateway.md#13-pilot-plan): shadow mode on staging, shadow mode on one production tenant, budgets enforced for that tenant, then all tenants.
+
+**Exit:** one production deployment where the gateway's daily cost matches the provider's usage within 1%, the added latency meets the target, and shadow mode raised no false refusal for a week. The numbers are published.
+
+### 2. Journal integrity, before any format freeze
+
+- Detect truncation of a run's last entries (a signed or externally anchored run head).
+- Cover the whole entry in the hash, so an added field is detected.
+- Compare the policy and the Jackline version on replay, not only `code_version` (guarantee G9).
+- Move the gateway onto the kernel's run journal, so one CLI and one format cover both.
+
+**Exit:** a test for each kind of tampering that `verify` claims to catch, and one journal format for the library and the gateway.
+
+### 3. Utility
+
+- Quarantined extraction (gateway W6, and its library counterpart): untrusted text goes through a model with no tools, which returns typed fields, and typed fields carry a weaker label that policies can allow.
+- A published AgentDojo run with a real model, next to the published CaMeL and FIDES numbers.
+
+**Exit:** the defence costs under 10 points of utility against no defence, with no successful action-based attack. Until then, budgets, replay and the journal are the reasons to adopt Jackline; the policy tier is offered as strict.
+
+### 4. Security review
+
+- Fuzz the parsers that read untrusted input: the canonical encoder, the gateway's event-stream reader, the tool gate, redaction, and the policy file loader.
+- Dependency auditing in CI (advisories and licences), and a software bill of materials with each release.
+- An outside review of the code against the [security model](security-model.md).
+
+**Exit:** fuzzing runs in CI without findings for a month, and the review's findings are fixed or documented.
+
+### 5. Correctness gaps
+
+- Cut synchronous Python tools off at the run's deadline.
+- Test the Windows builds in CI, Python and Node.js, and publish the Windows npm package.
+- Test the MCP adapter against real MCP servers.
+- A conservative input bound for Claude models (Anthropic's tokenizer isn't public).
+
+**Exit:** none of these is listed under "Known limitations" in the changelog.
+
+### 6. Stability: 1.0
+
+- Freeze the Python and TypeScript APIs and the journal format.
+- A migration command for journals written by 0.x versions.
+- A deprecation policy and the list of supported Python, Node.js and platform versions.
+
+**Exit:** 1.0 is released, and the changelog has had no "Breaking" entry for two minor versions before it.
+
+### 7. Operations
+
+- Runbooks for when Redis, the journal disk or the provider fails, matching the `on_error` and `on_journal_error` settings.
+- Example dashboards and alerts built on the gateway's Prometheus metrics.
+- A documented and tested deployment with several gateways behind a load balancer.
+- Postgres as a budget store, if a design partner needs it instead of Redis.
+
+**Exit:** a new team can deploy the gateway, see it on a dashboard and recover from each failure using only the docs.
+
+## Order
+
+1. **Real-world proof (1) and journal integrity (2), in parallel.** The pilot shows the value, and the format changes have to land before anything is frozen.
+2. **Utility (3).** It decides whether the policy tier can be sold on its own.
+3. **Security review (4) and stability (6), together.** The review should look at the code that 1.0 freezes.
+4. **Correctness gaps (5) and operations (7)** alongside, as the pilot and early users need them.
+
+Progress is tracked in the [changelog](https://github.com/fakiolinho/jackline/blob/main/CHANGELOG.md), whose "Known limitations" list should be empty at 1.0.
