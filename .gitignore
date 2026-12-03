@@ -14,5 +14,7 @@ __pycache__/
 node_modules/
 typescript/dist/
 typescript/native/*.node
-typescript/npm/*/*.node
+typescript/npm/
+typescript/artifacts/
+typescript/*.node
 *.tgz
