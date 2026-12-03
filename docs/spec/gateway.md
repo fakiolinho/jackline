@@ -1,6 +1,6 @@
 # Jackline gateway (M6, draft)
 
-**Status:** Draft 0.1, for review. Nothing here is implemented.
+**Status:** Draft 0.2. A first slice is built as a preview; see [Implementation status](#14-implementation-status) and the [gateway guide](../guides/gateway.md).
 **Date:** 2026-12-03
 **Builds on:** [`guarantees.md`](guarantees.md) (what the kernel promises) and [`kernel-architecture.md`](kernel-architecture.md) (how the kernel is built)
 
@@ -259,7 +259,28 @@ A pilot needs only configuration on the agent's side: the provider base URL poin
 
 **What to publish afterwards:** conversations served, cost accuracy, overspend prevented, latency added, incidents caught, and the replay suite's runtime and cost.
 
-## 14. Open questions
+## 14. Implementation status
+
+The preview (`crates/jackline-gateway`) covers:
+
+- **W1:** `/v1/responses` and `/v1/embeddings` forwarded with streaming as it arrives; other `/v1` paths forwarded unmetered; gateway keys; `/healthz` and `/metrics`. Chat Completions and Anthropic Messages aren't built yet.
+- **W2:** `usd`, `usd_per_day`, `steps` and `calls_per_minute` on nested scopes, reserved all or nothing before forwarding and settled from usage. Counters are in memory and rebuilt from the journal at startup, so it runs as a single node. The input bound counts bytes; there's no tokenizer yet.
+- **W3:** shadow and enforce modes, `jackline-gateway report`.
+- **W5, in part:** the journal stores hashes of prompts and outputs, never the text, with a hash chain per run and `jackline-gateway verify`. Storing payloads, redaction, retention and erasure aren't built. The journal is the gateway's own table, not yet the kernel's run journal.
+
+Measured against a fake provider on a laptop, the gateway added 0.08 ms at p50 and 0.19 ms at p95 before forwarding.
+
+### Findings from a design partner's stack (laravel/ai 1.4.1)
+
+These came from running a PHP agent's real HTTP client through the gateway, and they shaped the preview:
+
+1. **Streaming and tool calls pass through a proxy unchanged.** The client reads server-sent events as they arrive; the tool loop's two requests both go through the gateway.
+2. **Headers per turn need an HTTP middleware.** The client keeps its provider object after first use, so headers set in its config can't change per turn. A global HTTP middleware limited to the gateway's host works.
+3. **A 402 surfaces as "insufficient credits" and a 429 as "rate limited".** The gateway's own error body survives on the previous exception, so the agent can tell a Jackline refusal (`type: jackline_*`) from the provider's.
+4. **`Retry-After` must not be sent with a refusal.** The client retries a 429 that carries one of up to 10 seconds; a budget refusal would be retried before the agent saw it.
+5. **Other clients in the same app may bypass the gateway.** A second OpenAI client library in the same app reads a different base-URL setting, so pointing one client at the gateway doesn't cover the other.
+
+## 15. Open questions
 
 1. Gateway keys: one per environment, or one per tenant so a single tenant can be revoked?
 2. Do budgets live only in the gateway config, or can the agent's backend set per-tenant limits through an admin API?
