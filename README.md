@@ -13,7 +13,7 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 - **policy-checked on data flow:** untrusted or secret data can't reach the tools the policy forbids;
 - **journaled:** recorded before and after it runs, so runs can be resumed safely, audited and replayed as tests.
 
-> **Status: early prototype, milestone M5 (alpha) in progress.** Recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI work, from Python and now from TypeScript (Node.js 20+, new and less tried). On [AgentDojo](benchmarks/agentdojo/README.md), a fully hijacked scripted model got none of 935 action-based attacks through. With Claude Haiku 5.5, strict labels completed 35% of legitimate tasks against 90% undefended, which is the known cost of strict labels. Not for production use.
+> **Status: alpha, not yet ready for production.** The library works end to end from Python and TypeScript (Node.js 20+, newer and less tried): recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI. A [gateway](https://fakiolinho.github.io/jackline/guides/gateway/) brings budgets, tool policy, a privacy-aware journal and replay to agents in any language; it's on `main`, not yet in a release, and has only run against test servers. On [AgentDojo](benchmarks/agentdojo/README.md), a fully hijacked scripted model got none of 935 action-based attacks through. With Claude Haiku 5.5, strict labels completed 35% of legitimate tasks against 90% undefended, which is the known cost of strict labels. The API and the journal format may still change. What's left before production use is in the [road to production](docs/production-readiness.md).
 
 **Documentation: https://fakiolinho.github.io/jackline/**: [quickstart](https://fakiolinho.github.io/jackline/getting-started/quickstart/), [concepts](https://fakiolinho.github.io/jackline/concepts/overview/), [guides](https://fakiolinho.github.io/jackline/guides/anthropic/), [API reference](https://fakiolinho.github.io/jackline/reference/python-api/) and the [security model](https://fakiolinho.github.io/jackline/security-model/).
 
@@ -25,13 +25,13 @@ pip install --pre jackline
 
 Jackline is on [PyPI](https://pypi.org/project/jackline/). While it is in alpha, pip needs `--pre`. Releases are also on [GitHub Releases](https://github.com/fakiolinho/jackline/releases), with a CLI container at `ghcr.io/fakiolinho/jackline`.
 
-For TypeScript, the package will be on npmjs.org:
+For TypeScript, from npmjs.org (pre-releases are under the `next` tag):
 
 ```bash
-npm install jackline
+npm install jackline@next
 ```
 
-Until it is published there, [install it from source](https://fakiolinho.github.io/jackline/typescript/#install) (`npm ci && npm run build` in `typescript/`). See [Jackline for TypeScript](https://fakiolinho.github.io/jackline/typescript/).
+It works on macOS and Linux; the Windows build isn't published yet. See [Jackline for TypeScript](https://fakiolinho.github.io/jackline/typescript/).
 
 ## What works today
 
@@ -112,6 +112,18 @@ TypeScript: the same runtime on the same kernel, through a native addon ([`types
 
 Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py`, `python examples/m3_injection_demo.py` and `python examples/m4_crash_resume_demo.py` (no API key needed).
 
+### Gateway (M6, preview on `main`)
+
+`jackline-gateway` runs the kernel as an HTTP server in front of the model provider, so an agent in any language uses Jackline by changing one base URL. It covers OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming included. It adds:
+
+- **Budgets:** hard budgets on nested scopes (platform, organisation, store, conversation), shared across gateways through Redis.
+- **Shadow mode:** a report of what enforcing would have broken.
+- **Tool and data-flow policy:** checks on every tool call before the client sees it.
+- **A journal you can keep under GDPR:** hashes by default; full payloads only where you choose, redacted first; retention and erasure.
+- **Replay:** recorded runs served back for offline tests.
+
+It can't stop a tool's side effect from repeating after a crash, because the tools run in the agent's process; the library does that. See the [guide](https://fakiolinho.github.io/jackline/guides/gateway/) and the [spec](docs/spec/gateway.md).
+
 ### Developing
 
 Requires Rust (stable) and [uv](https://docs.astral.sh/uv/).
@@ -138,6 +150,7 @@ cd typescript && npm ci && npm run build && npm run lint && npm run typecheck &&
 | `crates/jackline-journal` | SQLite journal store |
 | `crates/jackline-py` | Python binding (PyO3) |
 | `crates/jackline-node` | Node.js binding (napi-rs) |
+| `crates/jackline-gateway` | The HTTP gateway (`jackline-gateway serve`, `report`, `replay`, ...) |
 | `typescript/` | The TypeScript package: `src/` (the host runtime), `test/`, `examples/`, and the napi-rs loader in `native/` |
 | `python/jackline` | The Python package, including the CLI (`jackline/cli.py`) |
 | `tests/`, `examples/` | Python tests and demos |
@@ -149,6 +162,8 @@ cd typescript && npm ci && npm run build && npm run lint && npm run typecheck &&
 | [`docs/spec/guarantees.md`](docs/spec/guarantees.md) | The guarantee specification: what Jackline promises, what it doesn't, and how each promise will be tested. |
 | [`docs/spec/python-api.md`](docs/spec/python-api.md) | Draft of the Python API: runs, handles and labels, tools and capabilities, policies, approvals, budgets, resume and replay, with a full example. |
 | [`docs/spec/kernel-architecture.md`](docs/spec/kernel-architecture.md) | Draft of the Rust kernel architecture: the effect protocol, call identity, labels, budget ledger, policy engine, journal, bindings, performance targets and the build order for the prototype. |
+| [`docs/spec/gateway.md`](docs/spec/gateway.md) | The gateway spec (M6): what a gateway can and can't enforce, its work items, and what's built. |
+| [`docs/production-readiness.md`](docs/production-readiness.md) | The road to production: what "production-ready" means for Jackline and what's left. |
 | [`docs/competitors.md`](docs/competitors.md) | Jackline against its closest competitors (Nudge, BAML, Chidori, ETAS, CaMeL), promise by promise, from reading their source code and papers. |
 | [`reports/Kedge language due diligence.md`](<reports/Kedge language due diligence.md>) | Due-diligence report: competitors, demand, feasibility, name check, adoption lessons and research papers. Explains why Jackline is a library first rather than a new language. Written under the earlier working name, "Kedge". |
 | [`research_notes/`](research_notes) | The underlying research notes, with sources. |
