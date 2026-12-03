@@ -3,14 +3,14 @@
 The gateway runs Jackline's budgets and journal as an HTTP server in front of the model provider. Any agent can use it by changing one base URL, whatever language or framework it's written in.
 
 !!! warning "Preview"
-    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Tool and data-flow policy (W4) isn't built yet.
+    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Running more than one Redis-less gateway, a tokenizer for Claude models, and quarantined extraction (W6) aren't built yet.
 
 ## What it does and doesn't do
 
 | | |
 |---|---|
 | **Does** | Forwards `/v1/responses`, `/v1/chat/completions` and `/v1/embeddings` to OpenAI, and `/v1/messages` to Anthropic, streaming as it arrives. Reserves each call's worst-case cost on every scope on its path before forwarding it. Settles the real cost from the provider's usage. Journals every call, with hashes of the prompt and the output; stores their text only where you ask, redacted first. In enforce mode, refuses calls over budget before they reach the provider. |
-| **Doesn't** | Run your tools, so it can't stop a side effect from repeating after a crash or pause a call for a person's approval; the [library](../getting-started/quickstart.md) does that. Check tool calls or data flow yet. |
+| **Doesn't** | Run your tools, so it can't stop a side effect from repeating after a crash or pause a call for a person's approval; the [library](../getting-started/quickstart.md) does that. Its data-flow labels are per context, not per value. |
 
 Other paths under `/v1` are forwarded and journaled as `unmetered`.
 
@@ -193,6 +193,65 @@ laravel/ai works through the gateway unchanged: streaming, tool calls and refusa
     ```
 
 Code that calls OpenAI through `openai-php/laravel` doesn't read `OPENAI_URL`. Set `OPENAI_BASE_URL` for it too, or it keeps going to the provider directly, and fails if `OPENAI_API_KEY` now holds a gateway key.
+
+## Tool and data-flow policy
+
+The gateway sees the tools a request offers, the tool calls in the response, and the tool results the client sends back in the next request. A policy uses that to check every tool call before the client sees it:
+
+```toml
+default_policy = "support"           # for scopes no scope_policy names
+
+[[scope_policy]]
+scope = "platform/org:*"
+policy = "support"
+
+[policy.support]
+allow_tools = ["search_orders", "search_documents", "refund_order"]
+# deny_unlisted = true is the default once allow_tools is set
+no_flow = [["secret:*", "send_email"]]
+refusal_text = "[Blocked: {reason}. Continue without {tool}.]"   # optional
+
+[policy.support.tool.search_documents]
+output_label = "untrusted"           # text written by third parties
+
+[policy.support.tool.get_customer]
+output_label = "secret:customer"
+
+[policy.support.tool.refund_order]
+requires_trusted = true              # refused while untrusted data is in context
+args.amount = { at_most = 100, required = true }
+args.currency = { one_of = ["EUR", "USD"] }
+args.order_id = { pattern = "ORD-\\d+" }
+```
+
+A request can name its policy with `X-Jackline-Policy`; otherwise the most specific `scope_policy` applies, then `default_policy`.
+
+**The checks.** A call is blocked when any of these holds:
+
+1. The tool isn't in `allow_tools`.
+2. An argument breaks its constraint: `at_most`, `at_least`, `one_of`, `pattern`, `max_length` or `required`.
+3. The tool is `requires_trusted` and the context is `untrusted`.
+4. A `no_flow` rule matches a label in the context and the tool.
+
+**Labels.** The context's labels come from the tool results in the request. Each result carries its tool's `output_label`, found through the call that produced it. A result whose call isn't in the request counts as `untrusted`. The client can add labels with `X-Jackline-Labels: pii,secret:x`. Once the agent's own code has checked a result, it can endorse it so it no longer taints the run:
+
+```bash
+curl -s http://127.0.0.1:8080/jackline/v1/endorse -H "Authorization: Bearer $KEY" -d '{"run_id": "conv-77", "call_ids": ["call_abc"]}'
+```
+
+Endorsements are per run, so send `X-Jackline-Run`.
+
+**Blocking.** The gateway never holds back text, only the events that make up a tool call, and only until the call is complete. In `enforce`, a blocked call is replaced by text the model and the client can read: the `refusal_text`, with `{tool}` and `{reason}` filled in.
+
+| API | Replacement |
+|---|---|
+| Responses | The `function_call` item becomes a `message` item at the same position. `response.completed` is rewritten to match. |
+| Chat Completions | The call is removed, and a content chunk carries the refusal. `finish_reason` becomes `stop` if no call is left. |
+| Messages | The `tool_use` block becomes a `text` block. `stop_reason` becomes `end_turn` if no call is left. |
+
+In `shadow`, nothing is changed. The journal records each call's verdict (`ok`, `would_block_tool`, `would_block_flow`, or `blocked_*` in enforce), and `report` counts them.
+
+This is coarse tainting, as in FIDES: once untrusted text is in the context, every `requires_trusted` tool is refused until the result is endorsed. It's safe, but it costs legitimate tasks. On AgentDojo, strict labels completed 35% of tasks, against 90% without them.
 
 ## Payloads, redaction and retention
 

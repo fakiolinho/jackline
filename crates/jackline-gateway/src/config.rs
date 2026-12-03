@@ -64,6 +64,11 @@ struct RawConfig {
     #[serde(default)]
     redaction: crate::redact::RedactionConfig,
     #[serde(default)]
+    policy: BTreeMap<String, crate::policy::RawPolicy>,
+    default_policy: Option<String>,
+    #[serde(default)]
+    scope_policy: Vec<RawScopePolicy>,
+    #[serde(default)]
     prices: BTreeMap<String, UsdPrice>,
     #[serde(default)]
     budget: Vec<RawBudget>,
@@ -102,6 +107,13 @@ fn default_key_env() -> String {
 }
 fn default_timeout() -> u64 {
     600
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawScopePolicy {
+    scope: String,
+    policy: String,
 }
 
 /// What the journal keeps of prompts and outputs (W5).
@@ -289,6 +301,7 @@ pub struct Config {
     pub payload_mode: PayloadMode,
     pub payload_rules: Vec<PayloadRule>,
     pub redaction: crate::redact::RedactionConfig,
+    pub policies: crate::policy::Policies,
     pub prices: Prices,
     pub budgets: Vec<BudgetRule>,
 }
@@ -333,6 +346,29 @@ impl Config {
                 },
             );
         }
+        let mut policies = crate::policy::Policies::default();
+        for (name, raw) in raw.policy {
+            let p = crate::policy::Policy::from_raw(&name, raw)?;
+            policies.by_name.insert(name, std::sync::Arc::new(p));
+        }
+        for sp in raw.scope_policy {
+            if !policies.by_name.contains_key(&sp.policy) {
+                bail!(
+                    "scope_policy for {}: no policy named {}",
+                    sp.scope,
+                    sp.policy
+                );
+            }
+            policies
+                .by_scope
+                .push((Pattern::parse(&sp.scope)?, sp.policy));
+        }
+        if let Some(d) = &raw.default_policy {
+            if !policies.by_name.contains_key(d) {
+                bail!("default_policy: no policy named {d}");
+            }
+        }
+        policies.default = raw.default_policy;
         let mut budgets = Vec::new();
         for b in raw.budget {
             let rule = BudgetRule {
@@ -392,6 +428,7 @@ impl Config {
                 })
                 .collect::<Result<_>>()?,
             redaction: raw.redaction,
+            policies,
             prices: Prices { book },
             budgets,
         })

@@ -268,6 +268,7 @@ The preview (`crates/jackline-gateway`) covers:
 - **W3:** shadow and enforce modes, `jackline-gateway report`.
 - **W5:** payload modes per scope (`full`, `hashed`, `none`), redaction before persistence (emails, phone numbers, IBANs, card numbers, custom patterns), retention (`payload_ttl_days`, `entry_ttl_days`), and `erase`. Payloads are stored apart from the hash chain, and erasures are recorded in their own hash-chained log, so `verify` tells erasure from tampering. The journal is the gateway's own, not yet the kernel's run journal, and its chain still doesn't detect the truncation of a run's last calls.
 
+- **W4:** named policies (`allow_tools`, argument constraints, `output_label`, `requires_trusted`, `no_flow`) chosen by header, scope or default; context labels from the tool results in the request, minus endorsed ones (`POST /jackline/v1/endorse`); tool calls held back until complete in Responses, Chat Completions and Messages streams and JSON, replaced by a text refusal in enforce mode and journaled as would-block in shadow.
 - **W7:** `jackline-gateway replay` serves runs recorded in `full` mode, from the journal or from `export`ed JSONL fixtures, matched by run and position; a differing request gets 409 with the first difference as a JSON path.
 
 Measured against a fake provider on a laptop, the gateway added 0.08 ms at p50 and 0.19 ms at p95 before forwarding.

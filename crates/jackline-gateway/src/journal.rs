@@ -60,6 +60,11 @@ pub struct Finish {
     pub ttfb_ms: Option<u64>,
     pub response_hash: Option<String>,
     pub note: Option<String>,
+    /// The worst tool-policy verdict: `ok`, `would_block_tool`,
+    /// `would_block_flow`, `blocked_tool` or `blocked_flow`.
+    pub tool_verdict: Option<String>,
+    /// Every checked tool call, as JSON.
+    pub tool_detail: Option<String>,
 }
 
 /// A call the gateway stopped in the middle of, closed at the next start.
@@ -95,6 +100,7 @@ pub struct Row {
     pub status: Option<u16>,
     pub overhead_us: u64,
     pub ttfb_ms: Option<u64>,
+    pub tool_verdict: Option<String>,
 }
 
 impl Journal {
@@ -149,6 +155,8 @@ impl Journal {
                 ttfb_ms         INTEGER,
                 response_hash   TEXT,
                 note            TEXT,
+                tool_verdict    TEXT,
+                tool_detail     TEXT,
                 fseq            INTEGER,
                 prev_hash       TEXT,
                 hash            TEXT,
@@ -173,6 +181,12 @@ impl Journal {
                 calls       INTEGER NOT NULL,
                 prev_hash   TEXT    NOT NULL,
                 hash        TEXT    NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS endorsements (
+                run_id      TEXT    NOT NULL,
+                call_id     TEXT    NOT NULL,
+                at_ms       INTEGER NOT NULL,
+                PRIMARY KEY (run_id, call_id)
              );
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
@@ -251,7 +265,8 @@ impl Journal {
         tx.execute(
             "UPDATE calls SET finished_ms = ?2, status = ?3, cost_micros = ?4, estimated = ?5,
                 input_tokens = ?6, cached_tokens = ?7, output_tokens = ?8, ttfb_ms = ?9,
-                response_hash = ?10, note = ?11, fseq = ?12, prev_hash = ?13
+                response_hash = ?10, note = ?11, fseq = ?12, prev_hash = ?13,
+                tool_verdict = ?14, tool_detail = ?15
              WHERE id = ?1",
             params![
                 id,
@@ -267,6 +282,8 @@ impl Journal {
                 f.note,
                 fseq,
                 prev_hash,
+                f.tool_verdict,
+                f.tool_detail,
             ],
         )?;
         let hash = row_hash(&tx, id)?;
@@ -315,7 +332,7 @@ impl Journal {
         let mut stmt = conn.prepare(
             "SELECT id, run_id, seq, started_ms, finished_ms, scope, endpoint, model, mode, verdict,
                 reserved_micros, cost_micros, estimated, input_tokens, cached_tokens, output_tokens,
-                status, overhead_us, ttfb_ms
+                status, overhead_us, ttfb_ms, tool_verdict
              FROM calls WHERE started_ms >= ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map(params![since_ms as i64], |r| {
@@ -339,6 +356,7 @@ impl Journal {
                 status: r.get::<_, Option<u16>>(16)?,
                 overhead_us: r.get::<_, i64>(17)? as u64,
                 ttfb_ms: r.get::<_, Option<i64>>(18)?.map(|v| v as u64),
+                tool_verdict: r.get(19)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -475,6 +493,27 @@ impl Journal {
         }
         tx.commit()?;
         Ok((payloads, calls))
+    }
+
+    /// Mark tool results of a run as endorsed: their labels no longer count.
+    pub fn endorse(&self, run_id: &str, call_ids: &[String], now_ms: u64) -> Result<usize> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut n = 0;
+        for id in call_ids {
+            n += conn.execute(
+                "INSERT OR IGNORE INTO endorsements (run_id, call_id, at_ms) VALUES (?1, ?2, ?3)",
+                params![run_id, id, now_ms as i64],
+            )?;
+        }
+        Ok(n)
+    }
+
+    /// The endorsed tool results of a run.
+    pub fn endorsed(&self, run_id: &str) -> Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare("SELECT call_id FROM endorsements WHERE run_id = ?1")?;
+        let rows = stmt.query_map(params![run_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// A run's calls in order, with their stored payloads (for replay and export).

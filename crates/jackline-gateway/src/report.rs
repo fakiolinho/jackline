@@ -50,6 +50,7 @@ fn percentile(sorted: &[u64], p: f64) -> Option<u64> {
 pub fn build(rows: &[Row], scope: Option<&str>, since: &str) -> Value {
     let rows: Vec<&Row> = rows.iter().filter(|r| in_scope(&r.scope, scope)).collect();
     let mut verdicts: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut tool_verdicts: BTreeMap<&str, u64> = BTreeMap::new();
     let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
     let mut groups: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
     let (mut cost, mut estimated_cost, mut estimated_calls, mut reserved_settled, mut cost_settled) =
@@ -61,6 +62,9 @@ pub fn build(rows: &[Row], scope: Option<&str>, since: &str) -> Value {
     let mut errors = 0;
     for r in &rows {
         *verdicts.entry(r.verdict.as_str()).or_default() += 1;
+        if let Some(t) = &r.tool_verdict {
+            *tool_verdicts.entry(t.as_str()).or_default() += 1;
+        }
         if let Some(reason) = r
             .verdict
             .strip_prefix("would_refuse_")
@@ -109,6 +113,7 @@ pub fn build(rows: &[Row], scope: Option<&str>, since: &str) -> Value {
         "scope": scope.unwrap_or("(all)"),
         "calls": rows.len(),
         "verdicts": verdicts,
+        "tool_verdicts": tool_verdicts,
         "would_refuse_or_refused_by_reason": reasons,
         "cost_usd": usd(cost),
         "estimated_cost_usd": usd(estimated_cost),
@@ -144,6 +149,15 @@ pub fn render_text(v: &Value) -> String {
     );
     line(&mut out, format!("Calls: {}", v["calls"]));
     if let Some(m) = v["verdicts"].as_object() {
+        for (k, n) in m {
+            line(&mut out, format!("  {k}: {n}"));
+        }
+    }
+    if let Some(m) = v["tool_verdicts"].as_object().filter(|m| !m.is_empty()) {
+        line(
+            &mut out,
+            "Tool calls checked (calls, by worst verdict):".into(),
+        );
         for (k, n) in m {
             line(&mut out, format!("  {k}: {n}"));
         }
