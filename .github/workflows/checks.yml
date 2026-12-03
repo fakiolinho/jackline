@@ -30,7 +30,14 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.1
         with:
           version: "0.13.1" # pinned: resolving "latest" can time out
-      - name: pre-commit (rustfmt, clippy, ruff, taplo, prettier, hygiene)
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - name: TypeScript dev dependencies (for the eslint and prettier hooks)
+        run: npm ci --prefix typescript
+      - name: pre-commit (rustfmt, clippy, ruff, taplo, prettier, eslint, hygiene)
         run: uvx pre-commit run --all-files --show-diff-on-failure
 
   rust:
@@ -73,6 +80,52 @@ jobs:
       - name: Demos
         run: for demo in examples/*.py; do echo "== $demo"; .venv/bin/python "$demo"; done
 
+  typescript:
+    name: TypeScript (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: [20, 22]
+    defaults:
+      run:
+        working-directory: typescript
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - run: npm ci
+      - name: Version matches Cargo.toml
+        run: node scripts/sync-version.mjs --check
+      - name: Build the addon and the package
+        run: npm run build
+      - name: The committed napi-rs loader is up to date
+        run: git diff --exit-code -- native/
+      - run: npm run lint
+      - run: npm run typecheck
+      # One leg also checks that the Python CLI reads journals written from
+      # TypeScript (test/cli-interop.test.ts finds it in .venv; elsewhere it skips).
+      - uses: astral-sh/setup-uv@v10.4.1
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 22
+        with:
+          version: "0.13.1" # pinned: resolving "latest" can time out
+      - name: Build the Python CLI
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 22
+        working-directory: .
+        run: |
+          uv venv
+          uv pip install maturin
+          .venv/bin/maturin develop --uv
+      - run: npm test
+      - name: Examples
+        run: npm run examples
+
   docs:
     name: Docs build
     runs-on: ubuntu-latest
@@ -87,7 +140,7 @@ jobs:
   all-checks:
     name: All checks passed
     if: always()
-    needs: [lint, rust, python, docs]
+    needs: [lint, rust, python, typescript, docs]
     runs-on: ubuntu-latest
     steps:
       - name: Require every check to have succeeded

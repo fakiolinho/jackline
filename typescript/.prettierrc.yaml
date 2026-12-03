@@ -1,0 +1,4 @@
+# TypeScript uses two-space indents; everything else follows the root config.
+printWidth: 120
+proseWrap: preserve
+tabWidth: 2

@@ -5,6 +5,7 @@ members = [
   "crates/jackline-core",
   "crates/jackline-journal",
   "crates/jackline-policy",
+  "crates/jackline-node",
   "crates/jackline-py",
 ]
 exclude = ["name-reservation"]

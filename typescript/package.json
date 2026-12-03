@@ -1,0 +1,73 @@
+{
+  "name": "jackline",
+  "version": "0.1.0-alpha.1",
+  "description": "A safety line for AI agents: budgets, permissions, data-flow policy and a replayable journal.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fakiolinho/jackline.git",
+    "directory": "typescript"
+  },
+  "homepage": "https://fakiolinho.github.io/jackline/typescript/",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "native/index.js",
+    "native/index.d.ts"
+  ],
+  "napi": {
+    "binaryName": "jackline",
+    "targets": [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin",
+      "x86_64-pc-windows-msvc"
+    ]
+  },
+  "scripts": {
+    "build": "npm run build:native && npm run build:ts",
+    "build:native": "napi build --platform --release --esm --manifest-path ../crates/jackline-node/Cargo.toml --output-dir native --js index.js --dts index.d.ts",
+    "build:native:debug": "napi build --platform --esm --manifest-path ../crates/jackline-node/Cargo.toml --output-dir native --js index.js --dts index.d.ts",
+    "build:ts": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "examples": "node scripts/run-examples.mjs",
+    "version:sync": "node scripts/sync-version.mjs"
+  },
+  "peerDependencies": {
+    "@anthropic-ai/sdk": ">=1.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@anthropic-ai/sdk": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@anthropic-ai/sdk": "^1.16.0",
+    "@eslint/js": "^9.39.5",
+    "@napi-rs/cli": "^3.11.1",
+    "@types/node": "^20.19.43",
+    "eslint": "^9.39.5",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.1",
+    "tsx": "^4.23.15",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^4.1.12"
+  }
+}

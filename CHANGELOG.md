@@ -4,6 +4,12 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **TypeScript package (`jackline` on npm).** The Python host runtime ported to TypeScript on the same kernel, through a native addon built with napi-rs (`crates/jackline-node`): runs, handles, tools, capabilities, budgets and sub-runs, labels and policy, approvals, crash-safe resume, `run.agent`, the mock model, and the Anthropic and MCP adapters. ESM, Node.js 20 or newer, strict types. It writes the same journal format, so the `jackline` CLI and the container image inspect TypeScript journals. Call identities are fixed when a call is made, so `run.gather` replays deterministically in any completion order. Deliberate differences from Python are listed in the docs' TypeScript API page.
+- **npm releases.** Version tags build the addon for the wheels' five platforms, pack `jackline` plus one package per platform, smoke-test them, attach them to the GitHub Release, and publish them to npmjs.org with trusted publishing and provenance once the owner has set it up (see RELEASING.md). The npm version comes from the root `Cargo.toml`.
+- **CI:** a TypeScript job (build, lint, typecheck, tests and examples on Linux and macOS with Node.js 20 and 22), and ESLint and Prettier for `typescript/` in pre-commit.
+
 ## [0.1.0-alpha.1] - 2026-12-03
 
 The first public alpha. The Python library works end to end; the API and the journal format may still change before 1.0. Not for production use.

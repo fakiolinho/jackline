@@ -4,6 +4,9 @@ This page covers installing Jackline from a release, from source, or as a contai
 
 Jackline needs **Python 3.11 or newer**. It has no required Python dependencies.
 
+!!! tip "TypeScript"
+    For Node.js, see [Jackline for TypeScript](../typescript/index.md#install).
+
 ## From a release
 
 Releases are published on GitHub. Wheels with the compiled Rust kernel are built for:

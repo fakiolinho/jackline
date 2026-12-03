@@ -35,7 +35,7 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-extend-exclude = ["name-reservation", "target", "*.md"] # code in prose is formatted by hand
+extend-exclude = ["name-reservation", "target", "typescript", "*.md"] # code in prose is formatted by hand
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "RUF"]

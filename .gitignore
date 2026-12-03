@@ -8,3 +8,13 @@ __pycache__/
 *.db-shm
 .pytest_cache/
 .env
+
+# TypeScript package (typescript/): dependencies and build outputs. The napi-rs
+# loader (native/index.js, native/index.d.ts) is generated but committed.
+node_modules/
+typescript/dist/
+typescript/native/*.node
+typescript/npm/
+typescript/artifacts/
+typescript/*.node
+*.tgz

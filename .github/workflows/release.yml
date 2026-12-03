@@ -1,11 +1,17 @@
 # Pushing a tag like v0.1.0 or v0.2.0-alpha.1 publishes a release:
 #   1. every check runs, and the tag must match the version in Cargo.toml;
 #   2. wheels are built for Linux, macOS and Windows, plus a source archive;
-#   3. each platform's wheel is installed and smoke-tested;
-#   4. a GitHub Release is created with the wheels, SHA256SUMS and build provenance;
-#   5. a container image with the CLI is pushed to ghcr.io;
-#   6. the package index on GitHub Pages is rebuilt to include the new version.
-# Versions with a hyphen (0.2.0-alpha.1) are published as pre-releases.
+#   3. the Node addon is built for the same five platforms and packed as npm
+#      packages (the main `jackline` package plus one per platform);
+#   4. each platform's wheel and npm package is installed and smoke-tested;
+#   5. a GitHub Release is created with the wheels, the npm .tgz files,
+#      SHA256SUMS and build provenance;
+#   6. a container image with the CLI is pushed to ghcr.io;
+#   7. the package index on GitHub Pages is rebuilt to include the new version;
+#   8. the npm packages are published to npmjs.org, once the repository
+#      variable NPM_PUBLISH is "true" (see RELEASING.md).
+# Versions with a hyphen (0.2.0-alpha.1) are published as pre-releases (on npm,
+# under the `next` tag).
 name: Release
 
 on:
@@ -43,6 +49,8 @@ jobs:
           if bad:
               sys.exit(f"::error::[workspace.dependencies] versions don't match {want}: {bad}")
           PY
+          # So must the npm package's (synced by typescript/scripts/sync-version.mjs).
+          node typescript/scripts/sync-version.mjs --check
           case "$version" in *-*) pre=true ;; *) pre=false ;; esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
@@ -87,6 +95,119 @@ jobs:
           name: dist-sdist
           path: dist
 
+  napi:
+    name: Node addon (${{ matrix.name }})
+    needs: [checks, version]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Linux builds use napi-rs's cross toolchain (glibc 2.17), like manylinux.
+          - { name: linux-x64-gnu, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, flags: --use-napi-cross }
+          - { name: linux-arm64-gnu, os: ubuntu-latest, target: aarch64-unknown-linux-gnu, flags: --use-napi-cross }
+          - { name: darwin-arm64, os: macos-latest, target: aarch64-apple-darwin, flags: "" }
+          - { name: darwin-x64, os: macos-latest, target: x86_64-apple-darwin, flags: "" }
+          - { name: win32-x64-msvc, os: windows-latest, target: x86_64-pc-windows-msvc, flags: "" }
+    defaults:
+      run:
+        shell: bash
+        working-directory: typescript
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - run: npm ci
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+          FLAGS: ${{ matrix.flags }}
+        run: |
+          # shellcheck disable=SC2086 # FLAGS is empty or a single flag
+          npm run build:native -- --target "$TARGET" $FLAGS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: napi-${{ matrix.name }}
+          path: typescript/native/*.node
+          if-no-files-found: error
+
+  npm-pack:
+    name: npm packages
+    needs: [version, napi]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: typescript
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - run: npm ci
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: napi-*
+          merge-multiple: true
+          path: typescript/artifacts
+      - name: Pack the main package and one package per platform (napi-rs layout)
+        run: |
+          npx napi create-npm-dirs
+          npx napi artifacts --output-dir artifacts --npm-dir npm
+          node scripts/sync-version.mjs --release
+          npm run build:ts
+          mkdir -p ../dist
+          npm pack --pack-destination ../dist
+          for dir in npm/*; do npm pack "./$dir" --pack-destination ../dist; done
+          ls -l ../dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-npm
+          path: dist/*.tgz
+          if-no-files-found: error
+
+  npm-smoke:
+    name: npm smoke test (${{ matrix.os }})
+    needs: npm-pack
+    runs-on: ${{ matrix.os }}
+    # Windows packages are built but the test suite doesn't run on Windows yet.
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, platform: linux-x64-gnu, experimental: false }
+          - { os: macos-latest, platform: darwin-arm64, experimental: false }
+          - { os: windows-latest, platform: win32-x64-msvc, experimental: true }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-npm
+          path: dist
+      - name: Install the packages for this platform and run the examples against them
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir smoke && cd smoke
+          npm init -y > /dev/null
+          npm pkg set type=module
+          npm install --no-audit --no-fund ../dist/jackline-[0-9]*.tgz "../dist/jackline-$PLATFORM-"*.tgz tsx
+          node -e "import('jackline').then((jl) => console.log('jackline', jl.version))"
+          cp ../typescript/examples/*.ts .
+          for example in *.ts; do echo "== $example"; npx tsx "$example"; done
+
   smoke:
     name: Smoke test (${{ matrix.os }})
     needs: wheels
@@ -126,7 +247,7 @@ jobs:
 
   github-release:
     name: GitHub Release
-    needs: [version, wheels, sdist, smoke]
+    needs: [version, wheels, sdist, smoke, npm-pack, npm-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -155,6 +276,7 @@ jobs:
           m = re.search(rf"^## \[{v}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.S | re.M)
           notes = (m.group(1).strip() if m else "") + "\n\n"
           notes += "## Install\n\n```bash\npip install jackline==%s --index-url https://fakiolinho.github.io/jackline/simple/\n```\n" % os.environ["VERSION"]
+          notes += "\nTypeScript: `npm install jackline@%s` once it is on npmjs.org; the npm packages (`jackline-*.tgz`) are attached below.\n" % os.environ["VERSION"]
           open("notes.md", "w").write(notes)
           PY
       - name: Create the release
@@ -223,3 +345,41 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run site.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+  # Publishes with npm trusted publishing (OIDC): no token is stored. Skipped
+  # until the owner sets the repository variable NPM_PUBLISH to "true" after the
+  # one-time setup in RELEASING.md.
+  npm-publish:
+    name: Publish to npmjs.org
+    needs: [version, github-release]
+    if: vars.NPM_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: npm with trusted publishing (11.5.1 or later)
+        run: npm install -g npm@^11.5.1
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-npm
+          path: dist
+      - name: Publish (platform packages first, then jackline)
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          tag=latest
+          if [ "$PRERELEASE" = "true" ]; then tag=next; fi
+          for tgz in dist/jackline-[a-z]*.tgz dist/jackline-[0-9]*.tgz; do
+            name=$(basename "$tgz" "-$VERSION.tgz")
+            if npm view "$name@$VERSION" version > /dev/null 2>&1; then
+              echo "$name@$VERSION is already published"
+              continue
+            fi
+            npm publish "$tgz" --provenance --access public --tag "$tag"
+          done
