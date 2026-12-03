@@ -3,14 +3,14 @@
 The gateway runs Jackline's budgets and journal as an HTTP server in front of the model provider. Any agent can use it by changing one base URL, whatever language or framework it's written in.
 
 !!! warning "Preview"
-    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Tool and data-flow policy (W4), payload storage and erasure (W5), replay (W7) and running several gateway nodes aren't built yet.
+    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Tool and data-flow policy (W4), payload storage and erasure (W5) and replay (W7) aren't built yet.
 
 ## What it does and doesn't do
 
 | | |
 |---|---|
 | **Does** | Forwards `/v1/responses`, `/v1/chat/completions` and `/v1/embeddings` to OpenAI, and `/v1/messages` to Anthropic, streaming as it arrives. Reserves each call's worst-case cost on every scope on its path before forwarding it. Settles the real cost from the provider's usage. Journals every call, with hashes of the prompt and the output, never the text. In enforce mode, refuses calls over budget before they reach the provider. |
-| **Doesn't** | Run your tools, so it can't stop a side effect from repeating after a crash or pause a call for a person's approval; the [library](../getting-started/quickstart.md) does that. Check tool calls or data flow yet. Share budgets across several gateway processes yet: run one. |
+| **Doesn't** | Run your tools, so it can't stop a side effect from repeating after a crash or pause a call for a person's approval; the [library](../getting-started/quickstart.md) does that. Check tool calls or data flow yet. |
 
 Other paths under `/v1` are forwarded and journaled as `unmetered`.
 
@@ -87,6 +87,20 @@ steps = 12
 ```
 
 Check the prices against the provider's pricing page: the gateway charges by them.
+
+### Several gateways
+
+By default, budget counters live in the gateway's memory and are rebuilt from its journal at startup, so one gateway process enforces them. To run several (behind a load balancer, say), keep the counters in Redis:
+
+```toml
+[budget_store]
+kind = "redis"
+url_env = "JACKLINE_REDIS_URL"  # holds redis://host:6379 or rediss://...
+key_prefix = "jackline"         # also the Redis Cluster hash tag
+on_error = "closed"             # refuse calls if Redis is down; "open" lets them through unchecked
+```
+
+Each reservation is one Lua script, so every limit on a call's path is checked and reserved atomically across all gateways. Daily counters expire after three days, per-minute counters after two minutes. Each gateway keeps its own journal. A gateway that stops mid-call settles that call's reservation as spent when it next starts; if it never restarts, that reservation stays held in Redis until the daily key expires (lifetime limits keep it).
 
 ```bash
 OPENAI_API_KEY=sk-... JACKLINE_GATEWAY_KEYS=gw-key-1 jackline-gateway serve --config jackline.toml

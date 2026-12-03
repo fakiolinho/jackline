@@ -56,6 +56,8 @@ struct RawConfig {
     #[serde(default)]
     auth: Auth,
     #[serde(default)]
+    budget_store: BudgetStoreConfig,
+    #[serde(default)]
     prices: BTreeMap<String, UsdPrice>,
     #[serde(default)]
     budget: Vec<RawBudget>,
@@ -94,6 +96,52 @@ fn default_key_env() -> String {
 }
 fn default_timeout() -> u64 {
     600
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreKind {
+    /// In the gateway's memory, rebuilt from its journal at startup. One gateway only.
+    #[default]
+    Memory,
+    /// In Redis, shared by every gateway that points at it.
+    Redis,
+}
+
+/// Where budget counters live (`[budget_store]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetStoreConfig {
+    #[serde(default)]
+    pub kind: StoreKind,
+    /// The environment variable with the Redis URL, like `redis://host:6379`.
+    #[serde(default = "default_redis_env")]
+    pub url_env: String,
+    /// Prefix (and Redis Cluster hash tag) for the counter keys.
+    #[serde(default = "default_key_prefix")]
+    pub key_prefix: String,
+    /// What to do when the store can't be reached: refuse the call (closed),
+    /// or forward it without a budget check (open).
+    #[serde(default = "default_on_journal_error")]
+    pub on_error: OnJournalError,
+}
+
+impl Default for BudgetStoreConfig {
+    fn default() -> Self {
+        BudgetStoreConfig {
+            kind: StoreKind::Memory,
+            url_env: default_redis_env(),
+            key_prefix: default_key_prefix(),
+            on_error: OnJournalError::Closed,
+        }
+    }
+}
+
+fn default_redis_env() -> String {
+    "JACKLINE_REDIS_URL".into()
+}
+fn default_key_prefix() -> String {
+    "jackline".into()
 }
 
 /// Where `/v1/messages` (Anthropic's Messages API) goes.
@@ -181,6 +229,7 @@ pub struct Config {
     pub upstream: Upstream,
     pub anthropic: Option<AnthropicUpstream>,
     pub auth: Auth,
+    pub budget_store: BudgetStoreConfig,
     pub prices: Prices,
     pub budgets: Vec<BudgetRule>,
 }
@@ -269,6 +318,7 @@ impl Config {
             upstream: raw.upstream,
             anthropic: raw.anthropic,
             auth: raw.auth,
+            budget_store: raw.budget_store,
             prices: Prices { book },
             budgets,
         })

@@ -72,9 +72,9 @@ fn main() -> Result<()> {
             let config = Config::load(&config)?;
             let listen = config.listen;
             let mode = config.mode;
-            let app = server::App::new(config)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async move {
+                let app = server::App::new(config).await?;
                 let listener = tokio::net::TcpListener::bind(listen).await?;
                 tracing::info!(%listen, mode = mode.as_str(), "jackline gateway listening");
                 axum::serve(listener, server::router(app))

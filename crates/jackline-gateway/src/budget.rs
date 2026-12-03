@@ -1,4 +1,4 @@
-//! Budgets on nested scopes (W2, single node).
+//! Budgets on nested scopes (W2).
 //!
 //! A call is charged to every scope on its path. Before it runs, its
 //! worst-case cost is reserved on every scope whose rules limit money, all or
@@ -6,7 +6,8 @@
 //!
 //! Windows: `usd` and `steps` count over the scope's lifetime, `usd_per_day`
 //! over the current UTC day, `calls_per_minute` over the current minute.
-//! Counters live in memory and are rebuilt from the journal at startup.
+//! Counters live in memory and are rebuilt from the journal at startup, or in
+//! Redis, shared by every gateway that uses it (`budget_redis`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -14,11 +15,11 @@ use std::sync::Mutex;
 use crate::config::BudgetRule;
 use crate::scope::Scope;
 
-const DAY_MS: u64 = 86_400_000;
-const MINUTE_MS: u64 = 60_000;
+pub(crate) const DAY_MS: u64 = 86_400_000;
+pub(crate) const MINUTE_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Window {
+pub(crate) enum Window {
     Life,
     Day(u64),
     Minute(u64),
@@ -70,7 +71,7 @@ impl Exceeded {
 /// A reservation to settle later: the counters it touched.
 #[derive(Debug, Clone, Default)]
 pub struct Reservation {
-    money: Vec<(String, Window)>,
+    pub(crate) money: Vec<(String, Window)>,
     pub amount_micros: u64,
 }
 
@@ -80,12 +81,24 @@ pub struct Budgets {
     counters: Mutex<HashMap<(String, Window), Counter>>,
 }
 
-struct Check<'a> {
-    key: (String, Window),
-    rule: &'a BudgetRule,
-    limit: &'static str,
-    limit_value: u64,
-    money: bool,
+pub(crate) struct Check<'a> {
+    pub key: (String, Window),
+    pub rule: &'a BudgetRule,
+    pub limit: &'static str,
+    pub limit_value: u64,
+    pub money: bool,
+}
+
+impl Check<'_> {
+    pub fn exceeded(&self, would_be: u64) -> Exceeded {
+        Exceeded {
+            scope: self.key.0.clone(),
+            rule: self.rule.pattern.as_str().to_string(),
+            limit: self.limit,
+            limit_value: self.limit_value,
+            would_be,
+        }
+    }
 }
 
 impl Budgets {
@@ -96,7 +109,7 @@ impl Budgets {
         }
     }
 
-    fn checks(&self, scope: &Scope, now_ms: u64) -> Vec<Check<'_>> {
+    pub(crate) fn checks(&self, scope: &Scope, now_ms: u64) -> Vec<Check<'_>> {
         let day = Window::Day(now_ms / DAY_MS);
         let minute = Window::Minute(now_ms / MINUTE_MS);
         let mut out = Vec::new();
@@ -149,13 +162,7 @@ impl Budgets {
                 cur.calls + 1
             };
             if would_be > c.limit_value {
-                exceeded = Some(Exceeded {
-                    scope: c.key.0.clone(),
-                    rule: c.rule.pattern.as_str().to_string(),
-                    limit: c.limit,
-                    limit_value: c.limit_value,
-                    would_be,
-                });
+                exceeded = Some(c.exceeded(would_be));
                 break;
             }
         }
@@ -226,6 +233,46 @@ impl Budgets {
             .get(&(scope.to_string(), Window::Day(now_ms / DAY_MS)))
             .map(|c| (c.spent_micros, c.reserved_micros))
             .unwrap_or_default()
+    }
+}
+
+/// Where budget counters live.
+pub enum BudgetStore {
+    /// In this process; rebuilt from the journal at startup.
+    Memory(Budgets),
+    /// In Redis, shared by every gateway that uses it.
+    Redis(crate::budget_redis::RedisBudgets),
+}
+
+impl BudgetStore {
+    /// Reserve on every scope of the path, all or nothing (see `Budgets::reserve`).
+    pub async fn reserve(
+        &self,
+        scope: &Scope,
+        amount_micros: u64,
+        now_ms: u64,
+        force: bool,
+    ) -> anyhow::Result<(Reservation, Option<Exceeded>)> {
+        match self {
+            BudgetStore::Memory(b) => Ok(b.reserve(scope, amount_micros, now_ms, force)),
+            BudgetStore::Redis(r) => r.reserve(scope, amount_micros, now_ms, force).await,
+        }
+    }
+
+    /// Replace a reservation with the real cost. With Redis this runs in the
+    /// background, so it can be called while a response is being dropped.
+    pub fn settle(&self, reservation: &Reservation, actual_micros: u64) {
+        match self {
+            BudgetStore::Memory(b) => b.settle(reservation, actual_micros),
+            BudgetStore::Redis(r) => r.settle_in_background(reservation, actual_micros),
+        }
+    }
+
+    pub fn memory(&self) -> Option<&Budgets> {
+        match self {
+            BudgetStore::Memory(b) => Some(b),
+            BudgetStore::Redis(_) => None,
+        }
     }
 }
 

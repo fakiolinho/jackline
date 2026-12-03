@@ -264,7 +264,7 @@ A pilot needs only configuration on the agent's side: the provider base URL poin
 The preview (`crates/jackline-gateway`) covers:
 
 - **W1:** `/v1/responses`, `/v1/chat/completions` and `/v1/embeddings` to OpenAI and `/v1/messages` to Anthropic, with streaming as it arrives; other `/v1` paths forwarded unmetered; gateway keys (as a bearer token or `x-api-key`); `/healthz` and `/metrics`.
-- **W2:** `usd`, `usd_per_day`, `steps` and `calls_per_minute` on nested scopes, reserved all or nothing before forwarding and settled from usage. Counters are in memory and rebuilt from the journal at startup, so it runs as a single node. The input bound counts bytes, then tokens with the model's tokenizer (OpenAI models) when bytes alone would break a money limit.
+- **W2:** `usd`, `usd_per_day`, `steps` and `calls_per_minute` on nested scopes, reserved all or nothing before forwarding and settled from usage. Counters are in memory and rebuilt from the journal at startup (one gateway), or in Redis, shared by several gateways, with each reservation one atomic Lua script. Postgres isn't supported. The input bound counts bytes, then tokens with the model's tokenizer (OpenAI models) when bytes alone would break a money limit.
 - **W3:** shadow and enforce modes, `jackline-gateway report`.
 - **W5, in part:** the journal stores hashes of prompts and outputs, never the text, with a hash chain per run and `jackline-gateway verify`. Storing payloads, redaction, retention and erasure aren't built. The journal is the gateway's own table, not yet the kernel's run journal.
 

@@ -14,8 +14,9 @@ use axum::Router;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
-use crate::budget::{Budgets, Exceeded, Reservation};
-use crate::config::{Config, Mode, OnJournalError};
+use crate::budget::{BudgetStore, Budgets, Exceeded, Reservation};
+use crate::budget_redis::RedisBudgets;
+use crate::config::{Config, Mode, OnJournalError, StoreKind};
 use crate::estimate::{self, Endpoint, StreamWatcher};
 use crate::journal::{Finish, Journal, Start};
 use crate::metrics::Metrics;
@@ -24,7 +25,7 @@ use crate::scope::Scope;
 pub struct App {
     pub config: Config,
     pub journal: Journal,
-    pub budgets: Budgets,
+    pub budgets: BudgetStore,
     pub metrics: Metrics,
     client: reqwest::Client,
     upstream_key: String,
@@ -43,7 +44,7 @@ pub fn now_ms() -> u64 {
 impl App {
     /// Open the journal, rebuild the budget counters from it, and read keys
     /// from the environment.
-    pub fn new(config: Config) -> anyhow::Result<Arc<Self>> {
+    pub async fn new(config: Config) -> anyhow::Result<Arc<Self>> {
         let upstream_key = std::env::var(&config.upstream.api_key_env).map_err(|_| {
             anyhow::anyhow!(
                 "the provider key isn't set: export {}",
@@ -76,11 +77,11 @@ impl App {
             })?),
             None => None,
         };
-        Self::build(config, upstream_key, anthropic_key, gateway_keys)
+        Self::build(config, upstream_key, anthropic_key, gateway_keys).await
     }
 
     /// Like `new`, with the provider key and the gateway keys passed in.
-    pub fn with_keys(
+    pub async fn with_keys(
         config: Config,
         upstream_key: &str,
         anthropic_key: Option<&str>,
@@ -96,9 +97,10 @@ impl App {
             anthropic_key.map(str::to_string),
             keys,
         )
+        .await
     }
 
-    fn build(
+    async fn build(
         config: Config,
         upstream_key: String,
         anthropic_key: Option<String>,
@@ -113,19 +115,45 @@ impl App {
         let journal = Journal::open(&config.journal)?;
         let now = now_ms();
         let closed = journal.close_interrupted(now)?;
-        if closed > 0 {
+        if !closed.is_empty() {
             tracing::warn!(
-                calls = closed,
+                calls = closed.len(),
                 "closed calls the last run of the gateway left open"
             );
         }
-        let budgets = Budgets::new(config.budgets.clone());
-        for row in journal.rows_since(0)? {
-            if let Ok(scope) = Scope::parse(&row.scope) {
-                let cost = row.cost_micros.unwrap_or(row.reserved_micros);
-                budgets.replay(&scope, row.started_ms, cost, now);
+        let budgets = match config.budget_store.kind {
+            StoreKind::Memory => {
+                let budgets = Budgets::new(config.budgets.clone());
+                for row in journal.rows_since(0)? {
+                    if let Ok(scope) = Scope::parse(&row.scope) {
+                        let cost = row.cost_micros.unwrap_or(row.reserved_micros);
+                        budgets.replay(&scope, row.started_ms, cost, now);
+                    }
+                }
+                BudgetStore::Memory(budgets)
             }
-        }
+            StoreKind::Redis => {
+                let env = &config.budget_store.url_env;
+                let url = std::env::var(env)
+                    .map_err(|_| anyhow::anyhow!("budget_store is redis, but {env} isn't set"))?;
+                let redis = RedisBudgets::connect(
+                    config.budgets.clone(),
+                    &url,
+                    &config.budget_store.key_prefix,
+                )
+                .await?;
+                // Redis keeps the counters; only what this gateway left
+                // reserved when it stopped needs settling, at its reservation.
+                for call in &closed {
+                    if let Ok(scope) = Scope::parse(&call.scope) {
+                        let r =
+                            redis.reservation_for(&scope, call.started_ms, call.reserved_micros);
+                        redis.settle(&r, call.reserved_micros).await?;
+                    }
+                }
+                BudgetStore::Redis(redis)
+            }
+        };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(config.upstream.timeout_seconds))
             .connect_timeout(Duration::from_secs(10))
@@ -141,6 +169,37 @@ impl App {
             run_counter: AtomicU64::new(0),
             config,
         }))
+    }
+
+    /// Reserve on the budget store. If the store can't be reached, the call
+    /// is refused (`on_error = "closed"`) or let through unchecked (`open`).
+    async fn reserve(
+        &self,
+        endpoint: Endpoint,
+        scope: &Scope,
+        amount: u64,
+        now: u64,
+        force: bool,
+    ) -> Result<(Reservation, Option<Exceeded>), Response> {
+        match self.budgets.reserve(scope, amount, now, force).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.metrics.count("budget_store_error");
+                tracing::error!(error = %e, "budget store unavailable");
+                if self.config.budget_store.on_error == OnJournalError::Closed {
+                    Err(api_error(
+                        endpoint,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "jackline_budget_store_unavailable",
+                        "budget_store_unavailable",
+                        "Jackline gateway: the budget store can't be reached, so the call wasn't forwarded.",
+                        Value::Null,
+                    ))
+                } else {
+                    Ok((Reservation::default(), None))
+                }
+            }
+        }
     }
 
     fn new_run_id(&self) -> String {
@@ -421,11 +480,20 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     };
 
     let (verdict, reservation, refusal): (String, Reservation, Option<Response>) = if !metered {
-        let (r, _) = app.budgets.reserve(&scope, 0, started_ms, true);
+        let (r, _) = match app.reserve(endpoint, &scope, 0, started_ms, true).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
         ("unmetered".into(), r, None)
     } else if let Some(amount) = bound {
         let shadow = mode == Mode::Shadow;
-        let (mut r, mut exceeded) = app.budgets.reserve(&scope, amount, started_ms, false);
+        let (mut r, mut exceeded) = match app
+            .reserve(endpoint, &scope, amount, started_ms, false)
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
         // The byte bound is fast but loose. Before refusing on money, count
         // the input with the model's tokenizer, where it's known.
         if exceeded
@@ -441,7 +509,13 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 if let Some(tight) = app.config.prices.book.bound(key, tokens, output_cap, false) {
                     input_bound = tokens;
                     detail.insert("input_tokens_counted".into(), json!(tokens));
-                    (r, exceeded) = app.budgets.reserve(&scope, tight, started_ms, false);
+                    (r, exceeded) = match app
+                        .reserve(endpoint, &scope, tight, started_ms, false)
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(resp) => return resp,
+                    };
                 }
             }
         }
@@ -453,7 +527,13 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 input_bound,
                 output_cap,
             ));
-            (r, _) = app.budgets.reserve(&scope, amount, started_ms, true);
+            (r, _) = match app
+                .reserve(endpoint, &scope, amount, started_ms, true)
+                .await
+            {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
         }
         match exceeded {
             None => ("ok".into(), r, None),
@@ -473,10 +553,16 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         }
     } else if mode == Mode::Shadow {
         detail.insert("model".into(), json!(model));
-        let (r, _) = app.budgets.reserve(&scope, 0, started_ms, true);
+        let (r, _) = match app.reserve(endpoint, &scope, 0, started_ms, true).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
         ("would_refuse_unknown_price".into(), r, None)
     } else {
-        let (r, _) = app.budgets.reserve(&scope, 0, started_ms, true);
+        let (r, _) = match app.reserve(endpoint, &scope, 0, started_ms, true).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
         let msg = format!(
             "Jackline gateway: no price for model {:?}; add it under [prices] so its cost can be bounded.",
             model.as_deref().unwrap_or("")
