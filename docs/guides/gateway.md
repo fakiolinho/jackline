@@ -3,7 +3,7 @@
 The gateway runs Jackline's budgets and journal as an HTTP server in front of the model provider. Any agent can use it by changing one base URL, whatever language or framework it's written in.
 
 !!! warning "Preview"
-    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Running more than one Redis-less gateway, a tokenizer for Claude models, and quarantined extraction (W6) aren't built yet.
+    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Quarantined extraction (W6) and a tokenizer for Claude models aren't built yet.
 
 ## What it does and doesn't do
 
