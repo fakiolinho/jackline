@@ -13,7 +13,7 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 - **policy-checked on data flow:** untrusted or secret data can't reach the tools the policy forbids;
 - **journaled:** recorded before and after it runs, so runs can be resumed safely, audited and replayed as tests.
 
-> **Status: alpha, not yet ready for production.** The library works end to end from Python and TypeScript (Node.js 20+, newer and less tried): recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI. A [gateway](https://fakiolinho.github.io/jackline/guides/gateway/) brings budgets, tool policy, a privacy-aware journal and replay to agents in any language; it's on `main`, not yet in a release, and has only run against test servers. On [AgentDojo](benchmarks/agentdojo/README.md), a fully hijacked scripted model got none of 935 action-based attacks through. With Claude Haiku 5.5, strict labels completed 35% of legitimate tasks against 90% undefended, which is the known cost of strict labels. The API and the journal format may still change. What's left before production use is in the [road to production](docs/production-readiness.md).
+> **Status: alpha, not yet ready for production.** The library works end to end from Python and TypeScript (Node.js 20+, newer and less tried): recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI. A [gateway](https://fakiolinho.github.io/jackline/guides/gateway/) brings budgets, tool policy, a privacy-aware journal and replay to agents in any language; it's new in 0.1.0-alpha.3 and has only run against test servers. On [AgentDojo](benchmarks/agentdojo/README.md), a fully hijacked scripted model got none of 935 action-based attacks through. With Claude Haiku 5.5, strict labels completed 35% of legitimate tasks against 90% undefended, which is the known cost of strict labels. The API and the journal format may still change. What's left before production use is in the [road to production](docs/production-readiness.md).
 
 **Documentation: https://fakiolinho.github.io/jackline/**: [quickstart](https://fakiolinho.github.io/jackline/getting-started/quickstart/), [concepts](https://fakiolinho.github.io/jackline/concepts/overview/), [guides](https://fakiolinho.github.io/jackline/guides/anthropic/), [API reference](https://fakiolinho.github.io/jackline/reference/python-api/) and the [security model](https://fakiolinho.github.io/jackline/security-model/).
 
@@ -112,7 +112,7 @@ TypeScript: the same runtime on the same kernel, through a native addon ([`types
 
 Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py`, `python examples/m3_injection_demo.py` and `python examples/m4_crash_resume_demo.py` (no API key needed).
 
-### Gateway (M6, preview on `main`)
+### Gateway (M6, preview)
 
 `jackline-gateway` runs the kernel as an HTTP server in front of the model provider, so an agent in any language uses Jackline by changing one base URL. It covers OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming included. It adds:
 
