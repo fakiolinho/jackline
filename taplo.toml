@@ -1,4 +1,4 @@
-exclude = ["target/**", "name-reservation/**", ".venv/**"]
+exclude = ["target/**", "name-reservation/**", ".venv/**", "typescript/node_modules/**"]
 
 [formatting]
 align_entries = false

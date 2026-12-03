@@ -5,3 +5,8 @@ name-reservation/
 benchmarks/agentdojo/results/
 site/
 Cargo.lock
+typescript/node_modules/
+typescript/dist/
+typescript/native/
+typescript/npm/
+typescript/package-lock.json
