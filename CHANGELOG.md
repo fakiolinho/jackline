@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- **Jackline is on PyPI:** `pip install --pre jackline`. The docs now install from PyPI; the GitHub Pages index remains for GitHub-only installs.
+
 ## [0.1.0-alpha.2] - 2026-12-03
 
 The second alpha adds the TypeScript package and publishing to npm, PyPI and crates.io. The known limitations of 0.1.0-alpha.1 still apply.

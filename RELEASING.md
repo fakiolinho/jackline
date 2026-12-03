@@ -11,7 +11,7 @@ GitHub Packages has no Python registry, so the Python release is published in th
 | Wheels for Linux (x86_64, aarch64), macOS (arm64, x86_64) and Windows (x64), plus a source archive, `SHA256SUMS` and build provenance | [GitHub Releases](https://github.com/fakiolinho/jackline/releases) | download, or use the index below |
 | A pip package index that points at those wheels, with hashes | GitHub Pages: `https://fakiolinho.github.io/jackline/simple/` | `pip install jackline --index-url https://fakiolinho.github.io/jackline/simple/` |
 | A container image with the `jackline` CLI (linux/amd64 and linux/arm64) | [GitHub Container Registry](https://github.com/fakiolinho/jackline/pkgs/container/jackline) | `docker pull ghcr.io/fakiolinho/jackline:<version>` |
-| The Python wheels and source archive | [PyPI](https://pypi.org/project/jackline/), once set up | `pip install jackline` |
+| The Python wheels and source archive | [PyPI](https://pypi.org/project/jackline/) | `pip install jackline` |
 | The Rust crates `jackline-budget`, `jackline-policy`, `jackline-core` and `jackline-journal` | [crates.io](https://crates.io/crates/jackline-core), once set up | `cargo add jackline-core` |
 | npm packages: `jackline` plus one native package per platform (`jackline-linux-x64-gnu`, `jackline-linux-arm64-gnu`, `jackline-darwin-arm64`, `jackline-darwin-x64`, `jackline-win32-x64-msvc`), also attached to the GitHub Release as `.tgz` files | [npmjs.org](https://www.npmjs.com/package/jackline), once the one-time setup below is done | `npm install jackline` |
 
@@ -74,7 +74,7 @@ GitHub Packages has no Python registry, so the Python release is published in th
 7. **Check that the release installs:**
 
     ```bash
-    pip install jackline==0.2.0 --index-url https://fakiolinho.github.io/jackline/simple/
+    pip install jackline==0.2.0
     ```
 
     ```bash
@@ -121,7 +121,7 @@ GitHub Packages has no Python registry, so the Python release is published in th
 
     From the next release on, the workflow publishes every package.
 
-- **PyPI (trusted publishing).** PyPI lets you register a trusted publisher before the project exists, so nothing is uploaded by hand:
+- **PyPI (trusted publishing).** PyPI lets you register a trusted publisher before the project exists, so nothing is uploaded by hand. (Done: `jackline` was created on PyPI by 0.1.0-alpha.2.)
 
     1. Sign in at [pypi.org](https://pypi.org) (two-factor authentication is required), open [Your account → Publishing](https://pypi.org/manage/account/publishing/), and add a pending GitHub publisher: project name `jackline`, owner `fakiolinho`, repository `jackline`, workflow `release.yml`, environment left empty.
     2. Turn the job on:
