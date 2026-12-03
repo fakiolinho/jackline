@@ -35,7 +35,7 @@ import {
   type RefusalData,
 } from "./errors.js";
 import { openJournal, type JournalLike } from "./journal.js";
-import { manifestDigest, type NativeKernel } from "./native.js";
+import { manifestDigest, modelMessage, type NativeKernel } from "./native.js";
 import { readers, type Constraint, type Label, type LabelSpec, type Policy, type Readers } from "./policy.js";
 import { strictSchema, validate, type JsonSchema } from "./schema.js";
 
@@ -757,6 +757,10 @@ type Proposal = Json & { status: string; identity: string };
 
 const DEADLINE = Symbol("deadline");
 
+function deadlineRefusal(message: string): RefusalData {
+  return { code: "deadline", message, model_message: modelMessage("deadline") };
+}
+
 // ---------------------------------------------------------------- runs
 
 /** One execution of an agent function. The only door to the outside world. */
@@ -820,7 +824,7 @@ export class Run {
     if (status === "replayed_error") {
       const message = proposal.message as string;
       if (proposal.error_type === "DeadlineExceeded") {
-        throw new DeadlineExceeded({ code: "deadline", message }, proposal.identity);
+        throw new DeadlineExceeded(deadlineRefusal(message), proposal.identity);
       }
       throw new EffectFailed(proposal.error_type as string, message, proposal.identity);
     }
@@ -907,7 +911,7 @@ export class Run {
           // (Python's `except TimeoutError` conflates the two.)
           void work.catch(() => undefined);
           const message = `\`${target}\` was still running at the run's deadline`;
-          const err = new DeadlineExceeded({ code: "deadline", message }, proposal.identity);
+          const err = new DeadlineExceeded(deadlineRefusal(message), proposal.identity);
           controller.abort(err);
           s.kernel.completeError(s.key, proposal.effect_id as number, "DeadlineExceeded", message, null);
           throw err;

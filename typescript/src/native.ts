@@ -45,6 +45,11 @@ export function manifestDigest(manifest: unknown): string {
   }
 }
 
+/** What a model is told when a call with this refusal code is refused. */
+export function modelMessage(code: string): string {
+  return binding.modelMessage(code);
+}
+
 /** The hex canonical CBOR encoding of a value, as the kernel hashes it. */
 export function canonicalHex(value: unknown): string {
   try {

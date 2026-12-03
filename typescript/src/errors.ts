@@ -3,6 +3,8 @@
  * the same hierarchy and the same fields (in camelCase).
  */
 
+import { modelMessage } from "../native/index.js";
+
 /** A finding from the policy: which rule matched, and why. */
 export interface Finding {
   rule: string;
@@ -100,7 +102,7 @@ export class Refused extends JacklineError {
     this.needed = refusal.needed ?? null;
     this.available = refusal.available ?? null;
     this.findings = refusal.findings ?? [];
-    this.modelMessage = refusal.model_message ?? "Refused: that action isn't allowed.";
+    this.modelMessage = refusal.model_message ?? modelMessage(refusal.code);
     this.identity = identity;
   }
 }
@@ -141,7 +143,10 @@ export class PolicyViolation extends Refused {
   }
 }
 
-/** The policy wants a human to approve this call, and no approver was given. */
+/**
+ * The policy (or `cap.requiringApproval()`) wants a human to approve this
+ * call, and the run has no `approver`. Pass one to `start` or `resume`.
+ */
 export class ApprovalRequired extends PolicyViolation {}
 
 /** A human said no to this call. */

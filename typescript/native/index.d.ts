@@ -78,6 +78,9 @@ export interface DecideOptions {
 /** The canonical digest of a tool manifest (name, description, schema), for pinning. */
 export declare function manifestDigest(manifest: any): string
 
+/** What a model is told when a call with this refusal code is refused. */
+export declare function modelMessage(code: string): string
+
 export interface NarrowOptions {
   maxCalls?: number
   expiresMs?: number

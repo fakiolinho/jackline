@@ -3,7 +3,9 @@
 import { spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 
-for (const file of readdirSync("examples").filter((f) => f.endsWith(".ts")).sort()) {
+for (const file of readdirSync("examples")
+  .filter((f) => f.endsWith(".ts"))
+  .sort()) {
   console.log(`== examples/${file}`);
   const proc = spawnSync(process.execPath, ["--import", "tsx", `examples/${file}`], { stdio: "inherit" });
   if (proc.status !== 0) {

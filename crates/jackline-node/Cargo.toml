@@ -10,8 +10,8 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-jackline-core = { version = "0.1.0-dev", path = "../jackline-core" }
-jackline-journal = { version = "0.1.0-dev", path = "../jackline-journal" }
+jackline-core = { workspace = true }
+jackline-journal = { workspace = true }
 napi = { version = "3.16.3", default-features = false, features = ["dyn-symbols", "napi6", "serde-json"] }
 napi-derive = "3.7.2"
 serde = "1.0.229"

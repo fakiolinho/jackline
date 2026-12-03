@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "jackline-node"
-version = "0.1.0-dev"
+version = "0.1.0-alpha.1"
 dependencies = [
  "jackline-core",
  "jackline-journal",

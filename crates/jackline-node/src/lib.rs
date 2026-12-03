@@ -892,6 +892,12 @@ impl Kernel {
     }
 }
 
+/// What a model is told when a call with this refusal code is refused.
+#[napi]
+pub fn model_message(code: String) -> String {
+    jackline_core::kernel::model_message(&code).to_string()
+}
+
 /// The canonical digest of a tool manifest (name, description, schema), for pinning.
 #[napi]
 pub fn manifest_digest(manifest: Value) -> String {
