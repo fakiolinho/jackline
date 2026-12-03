@@ -1,6 +1,6 @@
 {
   "name": "jackline",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "A safety line for AI agents: budgets, permissions, data-flow policy and a replayable journal.",
   "license": "MIT",
   "repository": {
