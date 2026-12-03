@@ -3,7 +3,7 @@
 The gateway runs Jackline's budgets and journal as an HTTP server in front of the model provider. Any agent can use it by changing one base URL, whatever language or framework it's written in.
 
 !!! warning "Preview"
-    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Tool and data-flow policy (W4), payload storage and erasure (W5), replay (W7) and running several gateway nodes aren't built yet. It isn't in a release yet: build it from source.
+    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Tool and data-flow policy (W4), payload storage and erasure (W5), replay (W7) and running several gateway nodes aren't built yet.
 
 ## What it does and doesn't do
 
@@ -14,15 +14,37 @@ The gateway runs Jackline's budgets and journal as an HTTP server in front of th
 
 Other paths under `/v1` are forwarded and journaled as `unmetered`.
 
-## Build and run
+## Install
 
-You need Rust (stable).
+Each [release](https://github.com/fakiolinho/jackline/releases) from 0.1.0-alpha.3 on has the binary attached as `jackline-gateway-<version>-<target>.tar.gz` (`.zip` on Windows):
+
+| Platform | Target |
+|---|---|
+| Linux x86_64 (static, any distribution) | `x86_64-unknown-linux-musl` |
+| Linux aarch64 (static) | `aarch64-unknown-linux-musl` |
+| macOS, Apple silicon | `aarch64-apple-darwin` |
+| macOS, Intel | `x86_64-apple-darwin` |
+| Windows x64 | `x86_64-pc-windows-msvc` |
+
+Or run the container, for linux/amd64 and linux/arm64:
+
+```bash
+docker run --rm -p 8080:8080 -v "$PWD:/etc/jackline" -e OPENAI_API_KEY -e JACKLINE_GATEWAY_KEYS ghcr.io/fakiolinho/jackline-gateway:latest serve --config /etc/jackline/jackline.toml
+```
+
+In a container, set `listen = "0.0.0.0:8080"` in the config, and put the journal on a mounted volume so it outlives the container.
+
+To build it from source instead, with Rust (stable):
 
 ```bash
 cargo build --release -p jackline-gateway
 ```
 
-The binary is `target/release/jackline-gateway`. Write a `jackline.toml`:
+The binary is `target/release/jackline-gateway`.
+
+## Run
+
+Write a `jackline.toml`:
 
 ```toml
 listen = "127.0.0.1:8080"
@@ -67,7 +89,7 @@ steps = 12
 Check the prices against the provider's pricing page: the gateway charges by them.
 
 ```bash
-OPENAI_API_KEY=sk-... JACKLINE_GATEWAY_KEYS=gw-key-1 ./target/release/jackline-gateway serve --config jackline.toml
+OPENAI_API_KEY=sk-... JACKLINE_GATEWAY_KEYS=gw-key-1 jackline-gateway serve --config jackline.toml
 ```
 
 Point your agent at the gateway and give it a gateway key instead of the provider key:
@@ -105,7 +127,7 @@ A streamed Chat Completions call reports its usage only if the request sets `str
 Start in `shadow`. Every check runs and is journaled with its verdict (`ok`, `would_refuse_budget`, `would_refuse_rate`, `would_refuse_unknown_price`), and every request is forwarded unchanged. After a while:
 
 ```bash
-./target/release/jackline-gateway report --config jackline.toml --since 7d --scope platform/org:12
+jackline-gateway report --config jackline.toml --since 7d --scope platform/org:12
 ```
 
 The report shows:

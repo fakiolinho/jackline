@@ -1,0 +1,35 @@
+# The Jackline gateway in a container, built by the release workflow from the
+# release's static Linux binaries (gateway-dist/).
+#
+#   docker run --rm -p 8080:8080 -v "$PWD:/etc/jackline" \
+#     -e OPENAI_API_KEY -e JACKLINE_GATEWAY_KEYS \
+#     ghcr.io/fakiolinho/jackline-gateway serve --config /etc/jackline/jackline.toml
+#
+# Set `listen = "0.0.0.0:8080"` in the config so the port is reachable.
+FROM debian:bookworm-slim
+
+LABEL org.opencontainers.image.source="https://github.com/fakiolinho/jackline" \
+      org.opencontainers.image.description="Jackline gateway: budgets, shadow mode and a journal in front of model providers" \
+      org.opencontainers.image.licenses="MIT"
+
+ARG TARGETARCH
+COPY gateway-dist/ /tmp/gateway/
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "$TARGETARCH" in \
+         amd64) target=x86_64-unknown-linux-musl ;; \
+         arm64) target=aarch64-unknown-linux-musl ;; \
+         *) echo "unsupported architecture $TARGETARCH" && exit 1 ;; \
+       esac \
+    && tar -xzf /tmp/gateway/jackline-gateway-*-"$target".tar.gz -C /tmp/gateway \
+    && install -m 0755 /tmp/gateway/jackline-gateway-*-"$target"/jackline-gateway /usr/local/bin/jackline-gateway \
+    && rm -rf /tmp/gateway \
+    && useradd --create-home --uid 1000 jackline \
+    && mkdir -p /var/lib/jackline && chown jackline /var/lib/jackline
+
+USER jackline
+WORKDIR /var/lib/jackline
+EXPOSE 8080
+ENTRYPOINT ["jackline-gateway"]
+CMD ["--help"]
