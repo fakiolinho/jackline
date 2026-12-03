@@ -216,6 +216,10 @@ fn start_app(
         base_url = "http://{upstream}/v1"
         [anthropic]
         base_url = "http://{upstream}/v1"
+        [prices."gpt-5.5"]
+        input = 1.0
+        cached_input = 0.1
+        output = 10.0
         [prices."gpt-test"]
         input = 1.0
         cached_input = 0.1
@@ -705,4 +709,23 @@ async fn messages_without_an_anthropic_upstream_are_refused() {
         .await
         .unwrap();
     assert_eq!(r.status(), 404);
+}
+
+#[tokio::test]
+async fn the_tokenizer_count_lets_through_what_the_byte_bound_would_refuse() {
+    // About 18,000 bytes of text, about 4,000 tokens: at $1 per million input
+    // tokens the byte bound reserves $0.018, the token count about $0.005.
+    let text = "The quick brown fox jumps over the lazy dog. ".repeat(400);
+    let budget = "[[budget]]\nscope = \"p\"\nusd = 0.010";
+    let env = setup("tokenizer", "enforce", budget).await;
+    for (model, expected) in [("gpt-test", 402), ("gpt-5.5", 200)] {
+        let body = json!({"model": model, "input": text, "max_output_tokens": 100});
+        let r = env
+            .post_to("/v1/responses", body, model)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), expected, "{model}");
+        let _ = r.bytes().await;
+    }
 }

@@ -104,6 +104,12 @@ impl App {
         anthropic_key: Option<String>,
         gateway_keys: Vec<blake3::Hash>,
     ) -> anyhow::Result<Arc<Self>> {
+        // Load the tokenizers in the background, so the first call that
+        // needs one doesn't wait half a second for it.
+        std::thread::spawn(|| {
+            let _ = tiktoken_rs::o200k_base_singleton();
+            let _ = tiktoken_rs::cl100k_base_singleton();
+        });
         let journal = Journal::open(&config.journal)?;
         let now = now_ms();
         let closed = journal.close_interrupted(now)?;
@@ -337,7 +343,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     // The worst case: every input token, and the output cap.
     let mut detail = serde_json::Map::new();
     let mut forward_body = body.clone();
-    let (input_bound, output_cap) = match (&mut json_body, endpoint) {
+    let (mut input_bound, output_cap) = match (&mut json_body, endpoint) {
         (Some(b), Endpoint::Embeddings) => (estimate::input_token_bound(b), 0),
         (Some(b), Endpoint::Responses | Endpoint::ChatCompletions | Endpoint::Messages) => {
             // The fields each API caps output with, and the one the gateway
@@ -419,7 +425,36 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         ("unmetered".into(), r, None)
     } else if let Some(amount) = bound {
         let shadow = mode == Mode::Shadow;
-        let (r, exceeded) = app.budgets.reserve(&scope, amount, started_ms, shadow);
+        let (mut r, mut exceeded) = app.budgets.reserve(&scope, amount, started_ms, false);
+        // The byte bound is fast but loose. Before refusing on money, count
+        // the input with the model's tokenizer, where it's known.
+        if exceeded
+            .as_ref()
+            .is_some_and(|e| e.limit.starts_with("usd"))
+        {
+            let counted = match (&json_body, &model) {
+                (Some(b), Some(m)) => estimate::input_token_count(m, b),
+                _ => None,
+            };
+            if let Some(tokens) = counted.filter(|t| *t < input_bound) {
+                let key = price_key.as_deref().unwrap_or_default();
+                if let Some(tight) = app.config.prices.book.bound(key, tokens, output_cap, false) {
+                    input_bound = tokens;
+                    detail.insert("input_tokens_counted".into(), json!(tokens));
+                    (r, exceeded) = app.budgets.reserve(&scope, tight, started_ms, false);
+                }
+            }
+        }
+        if exceeded.is_some() && shadow {
+            // Shadow forwards the call anyway, so its cost is reserved anyway.
+            let amount = r.amount_micros.max(amount_for(
+                &app,
+                price_key.as_deref(),
+                input_bound,
+                output_cap,
+            ));
+            (r, _) = app.budgets.reserve(&scope, amount, started_ms, true);
+        }
         match exceeded {
             None => ("ok".into(), r, None),
             Some(e) => {
@@ -620,6 +655,13 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     builder
         .body(Body::from_stream(chunks))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// The worst-case cost for a priced model.
+fn amount_for(app: &App, price_key: Option<&str>, input: u64, output: u64) -> u64 {
+    price_key
+        .and_then(|k| app.config.prices.book.bound(k, input, output, false))
+        .unwrap_or(0)
 }
 
 fn header_value(s: &str) -> HeaderValue {
