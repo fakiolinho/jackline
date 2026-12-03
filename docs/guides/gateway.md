@@ -3,13 +3,13 @@
 The gateway runs Jackline's budgets and journal as an HTTP server in front of the model provider. Any agent can use it by changing one base URL, whatever language or framework it's written in.
 
 !!! warning "Preview"
-    This is the first slice of the [gateway spec](../spec/gateway.md): the OpenAI Responses API and embeddings, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Tool and data-flow policy (W4), payload storage and erasure (W5), replay (W7) and running several gateway nodes aren't built yet. It isn't in a release yet: build it from source.
+    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Tool and data-flow policy (W4), payload storage and erasure (W5), replay (W7) and running several gateway nodes aren't built yet. It isn't in a release yet: build it from source.
 
 ## What it does and doesn't do
 
 | | |
 |---|---|
-| **Does** | Forwards `/v1/responses` and `/v1/embeddings` to the provider, streaming as it arrives. Reserves each call's worst-case cost on every scope on its path before forwarding it. Settles the real cost from the provider's usage. Journals every call, with hashes of the prompt and the output, never the text. In enforce mode, refuses calls over budget before they reach the provider. |
+| **Does** | Forwards `/v1/responses`, `/v1/chat/completions` and `/v1/embeddings` to OpenAI, and `/v1/messages` to Anthropic, streaming as it arrives. Reserves each call's worst-case cost on every scope on its path before forwarding it. Settles the real cost from the provider's usage. Journals every call, with hashes of the prompt and the output, never the text. In enforce mode, refuses calls over budget before they reach the provider. |
 | **Doesn't** | Run your tools, so it can't stop a side effect from repeating after a crash or pause a call for a person's approval; the [library](../getting-started/quickstart.md) does that. Check tool calls or data flow yet. Share budgets across several gateway processes yet: run one. |
 
 Other paths under `/v1` are forwarded and journaled as `unmetered`.
@@ -33,6 +33,11 @@ default_max_output_tokens = 4096  # used when a request sets no max_output_token
 [upstream]
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"    # the provider key stays in the gateway
+
+# Optional: forward /v1/messages to Anthropic.
+[anthropic]
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
 
 [auth]
 keys_env = "JACKLINE_GATEWAY_KEYS"  # comma-separated keys your clients send
@@ -65,7 +70,10 @@ Check the prices against the provider's pricing page: the gateway charges by the
 OPENAI_API_KEY=sk-... JACKLINE_GATEWAY_KEYS=gw-key-1 ./target/release/jackline-gateway serve --config jackline.toml
 ```
 
-Point your agent's OpenAI base URL at `http://127.0.0.1:8080/v1` and give it a gateway key instead of the provider key.
+Point your agent at the gateway and give it a gateway key instead of the provider key:
+
+- **OpenAI SDKs:** base URL `http://127.0.0.1:8080/v1`. The key goes in `Authorization: Bearer`, as usual.
+- **Anthropic SDKs:** base URL `http://127.0.0.1:8080`, since they add `/v1/messages` themselves. The key goes in `x-api-key`, as usual. Headers such as `anthropic-version` and `anthropic-beta` pass through.
 
 ## Scopes and runs
 
@@ -86,7 +94,9 @@ A call is charged to every scope on its path that a budget matches. In a pattern
 | `steps` | Calls | The scope's lifetime |
 | `calls_per_minute` | Calls | The current minute |
 
-**The worst case.** Before a call, the gateway reserves its input bound times the input price, plus `max_output_tokens` times the output price. Without a tokenizer, the input bound counts every byte of text in the request, which overestimates. When a request sets no `max_output_tokens`, enforce mode adds `default_max_output_tokens` to it, since without a cap the worst case has no limit. Shadow mode never changes requests.
+**The worst case.** Before a call, the gateway reserves its input bound times the input price, plus the output cap times the output price. The output cap is `max_output_tokens` (Responses), `max_completion_tokens` or `max_tokens` times `n` (Chat Completions), or `max_tokens` (Messages). Without a tokenizer, the input bound counts every byte of text in the request, which overestimates. When a Responses or Chat Completions request sets no cap, enforce mode adds `default_max_output_tokens` to it, since without a cap the worst case has no limit. (The Messages API always requires `max_tokens`.)
+
+A streamed Chat Completions call reports its usage only if the request sets `stream_options.include_usage`. Enforce mode adds it, which adds one last chunk with an empty `choices` list to the stream; the official SDKs handle it. Shadow mode never changes requests, so in shadow such a stream is charged its reservation and marked as estimated.
 
 **Settling.** The provider's reported usage replaces the reservation. If a stream breaks or the client disconnects before the usage arrives, the reservation is kept as the cost and marked as estimated. A provider error with no usage costs nothing.
 
@@ -109,7 +119,7 @@ The report shows:
 
 Add `--json` for a machine-readable report. `jackline-gateway verify` checks the journal's hash chains.
 
-In `enforce`, a call that would break a limit gets the provider's error format, so SDKs raise their usual exception:
+In `enforce`, a call that would break a limit gets the provider's error format (OpenAI's, or Anthropic's on `/v1/messages`), so SDKs raise their usual exception:
 
 - **402** for money and step limits, with `type: "jackline_budget_exceeded"`;
 - **429** for `calls_per_minute`, with `type: "jackline_rate_limited"`;

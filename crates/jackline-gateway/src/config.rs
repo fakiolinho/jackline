@@ -52,6 +52,7 @@ struct RawConfig {
     #[serde(default = "default_max_body")]
     max_request_bytes: usize,
     upstream: Upstream,
+    anthropic: Option<AnthropicUpstream>,
     #[serde(default)]
     auth: Auth,
     #[serde(default)]
@@ -93,6 +94,23 @@ fn default_key_env() -> String {
 }
 fn default_timeout() -> u64 {
     600
+}
+
+/// Where `/v1/messages` (Anthropic's Messages API) goes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnthropicUpstream {
+    #[serde(default = "default_anthropic_url")]
+    pub base_url: String,
+    #[serde(default = "default_anthropic_key_env")]
+    pub api_key_env: String,
+}
+
+fn default_anthropic_url() -> String {
+    "https://api.anthropic.com/v1".into()
+}
+fn default_anthropic_key_env() -> String {
+    "ANTHROPIC_API_KEY".into()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -161,6 +179,7 @@ pub struct Config {
     pub on_journal_error: OnJournalError,
     pub max_request_bytes: usize,
     pub upstream: Upstream,
+    pub anthropic: Option<AnthropicUpstream>,
     pub auth: Auth,
     pub prices: Prices,
     pub budgets: Vec<BudgetRule>,
@@ -227,10 +246,18 @@ impl Config {
             }
             budgets.push(rule);
         }
-        if !raw.upstream.base_url.starts_with("http://")
-            && !raw.upstream.base_url.starts_with("https://")
-        {
-            bail!("upstream.base_url must start with http:// or https://");
+        for (name, url) in [
+            ("upstream.base_url", Some(&raw.upstream.base_url)),
+            (
+                "anthropic.base_url",
+                raw.anthropic.as_ref().map(|a| &a.base_url),
+            ),
+        ] {
+            if let Some(url) = url {
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    bail!("{name} must start with http:// or https://");
+                }
+            }
         }
         Ok(Config {
             listen: raw.listen,
@@ -240,6 +267,7 @@ impl Config {
             on_journal_error: raw.on_journal_error,
             max_request_bytes: raw.max_request_bytes,
             upstream: raw.upstream,
+            anthropic: raw.anthropic,
             auth: raw.auth,
             prices: Prices { book },
             budgets,
