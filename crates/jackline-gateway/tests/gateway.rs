@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 
 const GATEWAY_KEY: &str = "gw-test-key";
 const PROVIDER_KEY: &str = "sk-provider";
+const ANTHROPIC_KEY: &str = "sk-ant-provider";
 
 #[derive(Clone, Debug)]
 struct Seen {
@@ -73,6 +74,89 @@ async fn fake_responses(State(log): State<Log>, req: Request) -> Response {
         .unwrap()
 }
 
+fn data(v: Value) -> Bytes {
+    Bytes::from(format!("data: {v}\n\n"))
+}
+
+/// A fake Chat Completions API: usage only when the request asks for it.
+async fn fake_chat(State(log): State<Log>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(req.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    log.lock().unwrap().push(Seen {
+        headers,
+        body: body.clone(),
+    });
+    let usage = json!({"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 400}, "completion_tokens": 50});
+    if body["stream"] != json!(true) {
+        return axum::Json(json!({"id": "c", "choices": [], "usage": usage})).into_response();
+    }
+    let mut chunks = vec![
+        data(json!({"choices": [{"delta": {"content": "Hi"}}]})),
+        data(json!({"choices": [{"delta": {"content": " there"}}]})),
+    ];
+    if body.pointer("/stream_options/include_usage") == Some(&json!(true)) {
+        chunks.push(data(json!({"choices": [], "usage": usage})));
+    }
+    chunks.push(Bytes::from("data: [DONE]\n\n"));
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(futures_util::stream::iter(
+            chunks.into_iter().map(Ok::<_, std::io::Error>),
+        )))
+        .unwrap()
+}
+
+fn anthropic_event(v: Value) -> Bytes {
+    Bytes::from(format!(
+        "event: {}\ndata: {}\n\n",
+        v["type"].as_str().unwrap(),
+        v
+    ))
+}
+
+/// A fake Anthropic Messages API.
+async fn fake_messages(State(log): State<Log>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(req.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    log.lock().unwrap().push(Seen {
+        headers,
+        body: body.clone(),
+    });
+    let start_usage = json!({"input_tokens": 600, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 400, "output_tokens": 1});
+    if body["stream"] != json!(true) {
+        let mut usage = start_usage.clone();
+        usage["output_tokens"] = json!(50);
+        return axum::Json(json!({"type": "message", "content": [], "usage": usage}))
+            .into_response();
+    }
+    let chunks = vec![
+        anthropic_event(json!({"type": "message_start", "message": {"usage": start_usage}})),
+        anthropic_event(
+            json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}}),
+        ),
+        anthropic_event(
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 50}}),
+        ),
+        anthropic_event(json!({"type": "message_stop"})),
+    ];
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(futures_util::stream::iter(
+            chunks.into_iter().map(Ok::<_, std::io::Error>),
+        )))
+        .unwrap()
+}
+
 async fn spawn(router: Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -100,6 +184,8 @@ async fn setup(name: &str, mode: &str, budgets: &str) -> Env {
     let upstream = spawn(
         Router::new()
             .route("/v1/responses", axum::routing::post(fake_responses))
+            .route("/v1/chat/completions", axum::routing::post(fake_chat))
+            .route("/v1/messages", axum::routing::post(fake_messages))
             .with_state(log.clone()),
     )
     .await;
@@ -128,6 +214,8 @@ fn start_app(
         default_max_output_tokens = 1000
         [upstream]
         base_url = "http://{upstream}/v1"
+        [anthropic]
+        base_url = "http://{upstream}/v1"
         [prices."gpt-test"]
         input = 1.0
         cached_input = 0.1
@@ -136,7 +224,13 @@ fn start_app(
         "#,
         journal.display()
     );
-    App::with_keys(Config::parse(&text).unwrap(), PROVIDER_KEY, &[GATEWAY_KEY]).unwrap()
+    App::with_keys(
+        Config::parse(&text).unwrap(),
+        PROVIDER_KEY,
+        Some(ANTHROPIC_KEY),
+        &[GATEWAY_KEY],
+    )
+    .unwrap()
 }
 
 impl Env {
@@ -474,4 +568,141 @@ async fn bad_scopes_and_unknown_paths_are_refused() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+}
+
+impl Env {
+    fn post_to(&self, path: &str, body: Value, run: &str) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("http://{}{path}", self.gateway))
+            .bearer_auth(GATEWAY_KEY)
+            .header("x-jackline-scope", "p")
+            .header("x-jackline-run", run)
+            .json(&body)
+    }
+}
+
+async fn drain(r: reqwest::Response) -> String {
+    String::from_utf8_lossy(&r.bytes().await.unwrap()).into_owned()
+}
+
+#[tokio::test]
+async fn chat_streams_in_enforce_ask_for_usage_and_are_settled_from_it() {
+    let env = setup("chat-enforce", "enforce", "").await;
+    let body = json!({"model": "gpt-test", "messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 100});
+    let r = env
+        .post_to("/v1/chat/completions", body, "c:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(drain(r).await.contains("[DONE]"));
+    let seen = env.log.lock().unwrap()[0].body.clone();
+    assert_eq!(seen["stream_options"]["include_usage"], true);
+    assert_eq!(seen["max_tokens"], 100, "an existing cap is kept");
+    let rows = wait_for_finished(&env, 1).await;
+    assert_eq!(rows[0].endpoint, "chat_completions");
+    assert_eq!(rows[0].cost_micros, Some(USAGE_COST_MICROS));
+    assert!(!rows[0].estimated);
+}
+
+#[tokio::test]
+async fn chat_streams_in_shadow_are_unchanged_and_estimated_without_usage() {
+    let env = setup("chat-shadow", "shadow", "").await;
+    let body = json!({"model": "gpt-test", "messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 100, "n": 2});
+    let r = env
+        .post_to("/v1/chat/completions", body.clone(), "c:1")
+        .send()
+        .await
+        .unwrap();
+    let _ = drain(r).await;
+    assert_eq!(
+        env.log.lock().unwrap()[0].body,
+        body,
+        "shadow never changes a request"
+    );
+    let rows = wait_for_finished(&env, 1).await;
+    assert!(rows[0].estimated);
+    assert!(
+        rows[0].reserved_micros >= 2 * 100 * 10,
+        "two choices, each up to the cap"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_messages_go_to_anthropic_with_its_key() {
+    let env = setup("messages", "shadow", "").await;
+    let body = json!({"model": "claude-opus-5-5", "max_tokens": 100, "stream": true, "messages": [{"role": "user", "content": "hi"}]});
+    let r = env
+        .client
+        .post(format!("http://{}/v1/messages", env.gateway))
+        .header("x-api-key", GATEWAY_KEY)
+        .header("anthropic-version", "2023-06-01")
+        .header("x-jackline-scope", "p")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(drain(r).await.contains("message_stop"));
+    let seen = env.log.lock().unwrap()[0].clone();
+    assert_eq!(seen.headers["x-api-key"], ANTHROPIC_KEY);
+    assert_eq!(seen.headers["anthropic-version"], "2023-06-01");
+    assert!(seen.headers.get("authorization").is_none());
+    let rows = wait_for_finished(&env, 1).await;
+    // 600 input at $4, 400 cache reads at $0.20, 50 output at $20 per million.
+    assert_eq!(rows[0].cost_micros, Some(2400 + 80 + 1000));
+    assert_eq!(
+        (
+            rows[0].input_tokens,
+            rows[0].cached_tokens,
+            rows[0].output_tokens
+        ),
+        (Some(1000), Some(400), Some(50))
+    );
+}
+
+#[tokio::test]
+async fn anthropic_refusals_use_anthropics_error_shape() {
+    let env = setup(
+        "messages-refuse",
+        "enforce",
+        "[[budget]]\nscope = \"p\"\nusd = 0.000001",
+    )
+    .await;
+    let body = json!({"model": "claude-opus-5-5", "max_tokens": 100, "messages": [{"role": "user", "content": "hi"}]});
+    let r = env
+        .post_to("/v1/messages", body, "m:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 402);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["type"], "error");
+    assert_eq!(v["error"]["type"], "jackline_budget_exceeded");
+    assert!(env.log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn messages_without_an_anthropic_upstream_are_refused() {
+    let journal = temp_journal("no-anthropic");
+    let text = format!(
+        "journal = \"{}\"\n[upstream]\nbase_url = \"http://127.0.0.1:9/v1\"\n",
+        journal.display()
+    );
+    let app = App::with_keys(
+        Config::parse(&text).unwrap(),
+        PROVIDER_KEY,
+        None,
+        &[GATEWAY_KEY],
+    )
+    .unwrap();
+    let gateway = spawn(server::router(app)).await;
+    let r = reqwest::Client::new()
+        .post(format!("http://{gateway}/v1/messages"))
+        .header("x-api-key", GATEWAY_KEY)
+        .json(&json!({"model": "claude-opus-5-5", "max_tokens": 10, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
 }

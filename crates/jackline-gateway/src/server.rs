@@ -28,6 +28,7 @@ pub struct App {
     pub metrics: Metrics,
     client: reqwest::Client,
     upstream_key: String,
+    anthropic_key: Option<String>,
     gateway_keys: Vec<blake3::Hash>,
     run_counter: AtomicU64,
 }
@@ -69,25 +70,38 @@ impl App {
             }
             keys
         };
-        Self::build(config, upstream_key, gateway_keys)
+        let anthropic_key = match &config.anthropic {
+            Some(a) => Some(std::env::var(&a.api_key_env).map_err(|_| {
+                anyhow::anyhow!("the Anthropic key isn't set: export {}", a.api_key_env)
+            })?),
+            None => None,
+        };
+        Self::build(config, upstream_key, anthropic_key, gateway_keys)
     }
 
     /// Like `new`, with the provider key and the gateway keys passed in.
     pub fn with_keys(
         config: Config,
         upstream_key: &str,
+        anthropic_key: Option<&str>,
         gateway_keys: &[&str],
     ) -> anyhow::Result<Arc<Self>> {
         let keys = gateway_keys
             .iter()
             .map(|k| blake3::hash(k.as_bytes()))
             .collect();
-        Self::build(config, upstream_key.to_string(), keys)
+        Self::build(
+            config,
+            upstream_key.to_string(),
+            anthropic_key.map(str::to_string),
+            keys,
+        )
     }
 
     fn build(
         config: Config,
         upstream_key: String,
+        anthropic_key: Option<String>,
         gateway_keys: Vec<blake3::Hash>,
     ) -> anyhow::Result<Arc<Self>> {
         let journal = Journal::open(&config.journal)?;
@@ -116,6 +130,7 @@ impl App {
             journal,
             client,
             upstream_key,
+            anthropic_key,
             gateway_keys,
             run_counter: AtomicU64::new(0),
             config,
@@ -132,11 +147,13 @@ impl App {
         if self.config.auth.disabled {
             return true;
         }
-        let Some(token) = headers
+        // OpenAI SDKs send `Authorization: Bearer`, Anthropic's send `x-api-key`.
+        let bearer = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-        else {
+            .and_then(|v| v.strip_prefix("Bearer "));
+        let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+        let Some(token) = bearer.or(api_key) else {
             return false;
         };
         let h = blake3::hash(token.trim().as_bytes());
@@ -166,10 +183,21 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
 
 /// An error in the provider's format, so SDKs raise their usual exception.
 /// Never sends `Retry-After`: clients would retry a budget refusal.
-fn openai_error(status: StatusCode, ty: &str, code: &str, message: &str, extra: Value) -> Response {
-    let body = json!({
-        "error": {"message": message, "type": ty, "code": code, "param": null, "jackline": extra}
-    });
+fn api_error(
+    endpoint: Endpoint,
+    status: StatusCode,
+    ty: &str,
+    code: &str,
+    message: &str,
+    extra: Value,
+) -> Response {
+    let body = if endpoint == Endpoint::Messages {
+        json!({"type": "error", "error": {"type": ty, "message": message, "jackline": extra}})
+    } else {
+        json!({
+            "error": {"message": message, "type": ty, "code": code, "param": null, "jackline": extra}
+        })
+    };
     (
         status,
         [("content-type", "application/json")],
@@ -198,6 +226,7 @@ const HOP_BY_HOP: &[&str] = &[
     "trailer",
     "transfer-encoding",
     "upgrade",
+    "x-api-key",
     // The gateway reads streams as they pass, so it asks for them uncompressed.
     "accept-encoding",
 ];
@@ -205,8 +234,10 @@ const HOP_BY_HOP: &[&str] = &[
 async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_string();
+    let endpoint = Endpoint::from_path(&path);
     if !path.starts_with("/v1/") {
-        return openai_error(
+        return api_error(
+            endpoint,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             "not_found",
@@ -216,7 +247,8 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     if !app.authorized(&parts.headers) {
         app.metrics.count("unauthorized");
-        return openai_error(
+        return api_error(
+            endpoint,
             StatusCode::UNAUTHORIZED,
             "invalid_request_error",
             "invalid_api_key",
@@ -224,10 +256,21 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             Value::Null,
         );
     }
+    if endpoint == Endpoint::Messages && app.anthropic_key.is_none() {
+        return api_error(
+            endpoint,
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "not_found",
+            "Jackline gateway: no [anthropic] upstream is configured.",
+            Value::Null,
+        );
+    }
     let body = match axum::body::to_bytes(body, app.config.max_request_bytes).await {
         Ok(b) => b,
         Err(_) => {
-            return openai_error(
+            return api_error(
+                endpoint,
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid_request_error",
                 "request_too_large",
@@ -243,7 +286,8 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         Some(s) => match Scope::parse(s) {
             Ok(s) => s,
             Err(e) => {
-                return openai_error(
+                return api_error(
+                    endpoint,
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     "invalid_scope",
@@ -257,7 +301,8 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let run_id = match header(&parts.headers, "x-jackline-run") {
         Some(r) if r.len() <= 256 && !r.chars().any(char::is_control) => r.to_string(),
         Some(_) => {
-            return openai_error(
+            return api_error(
+                endpoint,
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "invalid_run",
@@ -273,7 +318,6 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         (m, _) => m,
     };
 
-    let endpoint = Endpoint::from_path(&path);
     let mut json_body: Option<Value> = if endpoint == Endpoint::Other {
         None
     } else {
@@ -294,26 +338,69 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let mut detail = serde_json::Map::new();
     let mut forward_body = body.clone();
     let (input_bound, output_cap) = match (&mut json_body, endpoint) {
-        (Some(b), Endpoint::Responses) => {
-            let cap = b.get("max_output_tokens").and_then(Value::as_u64);
+        (Some(b), Endpoint::Embeddings) => (estimate::input_token_bound(b), 0),
+        (Some(b), Endpoint::Responses | Endpoint::ChatCompletions | Endpoint::Messages) => {
+            // The fields each API caps output with, and the one the gateway
+            // adds in enforce mode. The Messages API requires `max_tokens`.
+            let (fields, add): (&[&str], Option<&str>) = match endpoint {
+                Endpoint::Responses => (&["max_output_tokens"], Some("max_output_tokens")),
+                Endpoint::ChatCompletions => (
+                    &["max_completion_tokens", "max_tokens"],
+                    Some("max_completion_tokens"),
+                ),
+                _ => (&["max_tokens"], None),
+            };
+            let mut changed = false;
+            let cap = fields
+                .iter()
+                .find_map(|f| b.get(*f).and_then(Value::as_u64));
             let cap = match cap {
                 Some(c) => c,
                 None => {
                     let d = app.config.default_max_output_tokens;
-                    if mode == Mode::Enforce {
+                    match add {
                         // Without a cap the worst case is unbounded.
-                        b["max_output_tokens"] = json!(d);
-                        forward_body = Bytes::from(b.to_string());
-                        detail.insert("output_cap_added".into(), json!(d));
-                    } else {
-                        detail.insert("no_output_cap".into(), json!(true));
+                        Some(field) if mode == Mode::Enforce => {
+                            b[field] = json!(d);
+                            changed = true;
+                            detail.insert("output_cap_added".into(), json!(d));
+                        }
+                        _ => {
+                            detail.insert("no_output_cap".into(), json!(true));
+                        }
                     }
                     d
                 }
             };
-            (estimate::input_token_bound(b), cap)
+            // Chat Completions can ask for several choices, each up to the cap.
+            let choices = match endpoint {
+                Endpoint::ChatCompletions => b.get("n").and_then(Value::as_u64).unwrap_or(1).max(1),
+                _ => 1,
+            };
+            // A Chat Completions stream reports usage only when asked to.
+            if endpoint == Endpoint::ChatCompletions && stream {
+                let asked = b
+                    .pointer("/stream_options/include_usage")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if !asked && mode == Mode::Enforce {
+                    match b.get_mut("stream_options").and_then(Value::as_object_mut) {
+                        Some(o) => {
+                            o.insert("include_usage".into(), json!(true));
+                        }
+                        None => b["stream_options"] = json!({"include_usage": true}),
+                    }
+                    changed = true;
+                    detail.insert("stream_usage_added".into(), json!(true));
+                } else if !asked {
+                    detail.insert("no_stream_usage".into(), json!(true));
+                }
+            }
+            if changed {
+                forward_body = Bytes::from(b.to_string());
+            }
+            (estimate::input_token_bound(b), cap.saturating_mul(choices))
         }
-        (Some(b), Endpoint::Embeddings) => (estimate::input_token_bound(b), 0),
         _ => (0, 0),
     };
     let price_key = model.as_deref().and_then(|m| app.config.prices.key_for(m));
@@ -344,7 +431,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                     (
                         format!("refused_{kind}"),
                         r,
-                        Some(budget_refusal(&e, &run_id)),
+                        Some(budget_refusal(endpoint, &e, &run_id)),
                     )
                 }
             }
@@ -359,7 +446,8 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             "Jackline gateway: no price for model {:?}; add it under [prices] so its cost can be bounded.",
             model.as_deref().unwrap_or("")
         );
-        let refusal = openai_error(
+        let refusal = api_error(
+            endpoint,
             StatusCode::BAD_REQUEST,
             "jackline_unknown_price",
             "unknown_price",
@@ -394,7 +482,8 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             tracing::error!(error = %e, "journal write failed");
             if app.config.on_journal_error == OnJournalError::Closed {
                 app.budgets.settle(&reservation, 0);
-                return openai_error(
+                return api_error(
+                    endpoint,
                     StatusCode::SERVICE_UNAVAILABLE,
                     "jackline_journal_unavailable",
                     "journal_unavailable",
@@ -416,7 +505,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         started: t0,
         ttfb: None,
         hasher: blake3::Hasher::new(),
-        watcher: StreamWatcher::default(),
+        watcher: StreamWatcher::new(endpoint),
         json: Vec::new(),
         sse: false,
         status: 0,
@@ -432,9 +521,14 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     app.metrics.observe_overhead(t0.elapsed());
 
     // Forward.
+    // Anthropic's API is a separate upstream with its own key header.
+    let (base_url, anthropic_key) = match (&app.config.anthropic, &app.anthropic_key) {
+        (Some(a), Some(k)) if endpoint == Endpoint::Messages => (a.base_url.as_str(), Some(k)),
+        _ => (app.config.upstream.base_url.as_str(), None),
+    };
     let url = format!(
         "{}{}{}",
-        app.config.upstream.base_url.trim_end_matches('/'),
+        base_url.trim_end_matches('/'),
         &path["/v1".len()..],
         parts
             .uri
@@ -445,8 +539,11 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let mut upstream = app
         .client
         .request(parts.method.clone(), &url)
-        .bearer_auth(&app.upstream_key)
         .body(forward_body);
+    upstream = match anthropic_key {
+        Some(k) => upstream.header("x-api-key", k),
+        None => upstream.bearer_auth(&app.upstream_key),
+    };
     for (name, value) in &parts.headers {
         let n = name.as_str();
         if HOP_BY_HOP.contains(&n) || n.starts_with("x-jackline-") {
@@ -461,7 +558,8 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             call.sent = !e.is_connect();
             call.status = 502;
             call.finish(None, &format!("upstream error: {e}"));
-            return openai_error(
+            return api_error(
+                endpoint,
                 StatusCode::BAD_GATEWAY,
                 "jackline_upstream_error",
                 "upstream_error",
@@ -535,11 +633,12 @@ fn exceeded_json(e: &Exceeded) -> Value {
     })
 }
 
-fn budget_refusal(e: &Exceeded, run_id: &str) -> Response {
+fn budget_refusal(endpoint: Endpoint, e: &Exceeded, run_id: &str) -> Response {
     let mut extra = exceeded_json(e);
     extra["run_id"] = json!(run_id);
     if e.is_rate() {
-        openai_error(
+        api_error(
+            endpoint,
             StatusCode::TOO_MANY_REQUESTS,
             "jackline_rate_limited",
             "rate_limited",
@@ -551,7 +650,8 @@ fn budget_refusal(e: &Exceeded, run_id: &str) -> Response {
             extra,
         )
     } else {
-        openai_error(
+        api_error(
+            endpoint,
             StatusCode::PAYMENT_REQUIRED,
             "jackline_budget_exceeded",
             "budget_exceeded",

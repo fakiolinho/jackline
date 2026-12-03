@@ -8,8 +8,12 @@ use serde_json::Value;
 pub enum Endpoint {
     /// OpenAI Responses API (`/v1/responses`).
     Responses,
+    /// OpenAI Chat Completions (`/v1/chat/completions`).
+    ChatCompletions,
     /// OpenAI embeddings (`/v1/embeddings`).
     Embeddings,
+    /// Anthropic Messages API (`/v1/messages`).
+    Messages,
     /// Anything else under `/v1`: forwarded and journaled, not priced.
     Other,
 }
@@ -18,7 +22,9 @@ impl Endpoint {
     pub fn from_path(path: &str) -> Self {
         match path {
             "/v1/responses" => Endpoint::Responses,
+            "/v1/chat/completions" => Endpoint::ChatCompletions,
             "/v1/embeddings" => Endpoint::Embeddings,
+            "/v1/messages" => Endpoint::Messages,
             _ => Endpoint::Other,
         }
     }
@@ -26,7 +32,9 @@ impl Endpoint {
     pub fn as_str(self) -> &'static str {
         match self {
             Endpoint::Responses => "responses",
+            Endpoint::ChatCompletions => "chat_completions",
             Endpoint::Embeddings => "embeddings",
+            Endpoint::Messages => "messages",
             Endpoint::Other => "other",
         }
     }
@@ -78,6 +86,15 @@ const NOT_SENT_TO_MODEL: &[&str] = &[
     "safety_identifier",
     "encoding_format",
     "dimensions",
+    "stream_options",
+    "max_completion_tokens",
+    "max_tokens",
+    "n",
+    "seed",
+    "stop_sequences",
+    "top_k",
+    "logprobs",
+    "top_logprobs",
 ];
 
 /// Token usage from a Responses API `usage` object or an embeddings `usage`.
@@ -100,19 +117,55 @@ pub fn usage_from(endpoint: Endpoint, usage: &Value) -> Option<Usage> {
                 cache_read_tokens: cached,
             })
         }
+        Endpoint::ChatCompletions => {
+            let input = n(usage.get("prompt_tokens")?)?;
+            let cached = usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(n)
+                .unwrap_or(0)
+                .min(input);
+            Some(Usage {
+                input_tokens: input - cached,
+                output_tokens: n(usage.get("completion_tokens")?)?,
+                cache_write_tokens: 0,
+                cache_read_tokens: cached,
+            })
+        }
         Endpoint::Embeddings => Some(Usage {
             input_tokens: n(usage.get("prompt_tokens")?)?,
             ..Usage::default()
+        }),
+        // Anthropic reports cache writes and reads apart from `input_tokens`.
+        Endpoint::Messages => Some(Usage {
+            input_tokens: n(usage.get("input_tokens")?)?,
+            output_tokens: n(usage.get("output_tokens")?)?,
+            cache_write_tokens: usage
+                .get("cache_creation_input_tokens")
+                .and_then(n)
+                .unwrap_or(0),
+            cache_read_tokens: usage
+                .get("cache_read_input_tokens")
+                .and_then(n)
+                .unwrap_or(0),
         }),
         Endpoint::Other => None,
     }
 }
 
-/// Watches a Responses API event stream as it passes through and keeps the
-/// final usage. Server-sent events are split on blank lines; only `data:`
-/// lines are read. Chunks are never held back: this only reads them.
-#[derive(Debug, Default)]
+/// Watches an event stream as it passes through and keeps the final usage.
+/// Server-sent events are split on blank lines; only `data:` lines are read.
+/// Chunks are never held back: this only reads them.
+///
+/// - Responses API: the usage is on `response.completed` (or `incomplete`,
+///   `failed`).
+/// - Chat Completions: the last chunk has `usage` when the request set
+///   `stream_options.include_usage`; the stream ends with `[DONE]`.
+/// - Anthropic Messages: `message_start` has the input usage and each
+///   `message_delta` the running output count; the stream ends with
+///   `message_stop`.
+#[derive(Debug)]
 pub struct StreamWatcher {
+    endpoint: Endpoint,
     buf: Vec<u8>,
     pub usage: Option<Value>,
     /// `completed`, `incomplete` or `failed`, from the final event.
@@ -123,6 +176,16 @@ pub struct StreamWatcher {
 const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 
 impl StreamWatcher {
+    pub fn new(endpoint: Endpoint) -> Self {
+        StreamWatcher {
+            endpoint,
+            buf: Vec::new(),
+            usage: None,
+            final_status: None,
+            events: 0,
+        }
+    }
+
     pub fn feed(&mut self, chunk: &[u8]) {
         self.buf.extend_from_slice(chunk);
         while let Some(end) = find_event_end(&self.buf) {
@@ -144,20 +207,55 @@ impl StreamWatcher {
             .map(|d| d.strip_prefix(' ').unwrap_or(d))
             .collect::<Vec<_>>()
             .join("\n");
-        if data.is_empty() || data == "[DONE]" {
+        if data == "[DONE]" {
+            self.final_status = Some("completed".into());
+            return;
+        }
+        if data.is_empty() {
             return;
         }
         let Ok(v) = serde_json::from_str::<Value>(&data) else {
             return;
         };
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
-        if let Some(status) = ty.strip_prefix("response.") {
-            if matches!(status, "completed" | "incomplete" | "failed") {
-                self.final_status = Some(status.to_string());
-                if let Some(u) = v.pointer("/response/usage").filter(|u| !u.is_null()) {
+        match self.endpoint {
+            Endpoint::Responses => {
+                if let Some(status) = ty.strip_prefix("response.") {
+                    if matches!(status, "completed" | "incomplete" | "failed") {
+                        self.final_status = Some(status.to_string());
+                        if let Some(u) = v.pointer("/response/usage").filter(|u| !u.is_null()) {
+                            self.usage = Some(u.clone());
+                        }
+                    }
+                }
+            }
+            Endpoint::ChatCompletions => {
+                if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                     self.usage = Some(u.clone());
                 }
             }
+            Endpoint::Messages => match ty {
+                "message_start" => {
+                    if let Some(u) = v.pointer("/message/usage").filter(|u| u.is_object()) {
+                        self.usage = Some(u.clone());
+                    }
+                }
+                "message_delta" => {
+                    if let (Some(Value::Object(delta)), Some(Value::Object(base))) =
+                        (v.get("usage"), self.usage.as_mut())
+                    {
+                        for (k, val) in delta {
+                            if !val.is_null() {
+                                base.insert(k.clone(), val.clone());
+                            }
+                        }
+                    }
+                }
+                "message_stop" => self.final_status = Some("completed".into()),
+                "error" => self.final_status = Some("failed".into()),
+                _ => {}
+            },
+            Endpoint::Embeddings | Endpoint::Other => {}
         }
     }
 }
@@ -214,7 +312,7 @@ mod tests {
             "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
         );
         for split in [1, 7, 50, stream.len()] {
-            let mut w = StreamWatcher::default();
+            let mut w = StreamWatcher::new(Endpoint::Responses);
             for c in stream.as_bytes().chunks(split) {
                 w.feed(c);
             }
@@ -222,5 +320,39 @@ mod tests {
             assert_eq!(w.final_status.as_deref(), Some("completed"));
             assert_eq!(w.usage.as_ref().unwrap()["output_tokens"], 2);
         }
+    }
+
+    #[test]
+    fn chat_streams_take_the_usage_chunk() {
+        let mut w = StreamWatcher::new(Endpoint::ChatCompletions);
+        w.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}],\"usage\":null}\n\n");
+        w.feed(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n");
+        w.feed(b"data: [DONE]\n\n");
+        assert_eq!(w.final_status.as_deref(), Some("completed"));
+        let u = usage_from(Endpoint::ChatCompletions, w.usage.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            (u.input_tokens, u.cache_read_tokens, u.output_tokens),
+            (5, 4, 3)
+        );
+    }
+
+    #[test]
+    fn anthropic_streams_merge_start_and_delta_usage() {
+        let mut w = StreamWatcher::new(Endpoint::Messages);
+        w.feed(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}\n\n");
+        w.feed(b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Hi\"}}\n\n");
+        w.feed(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n");
+        w.feed(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+        assert_eq!(w.final_status.as_deref(), Some("completed"));
+        let u = usage_from(Endpoint::Messages, w.usage.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            (
+                u.input_tokens,
+                u.cache_write_tokens,
+                u.cache_read_tokens,
+                u.output_tokens
+            ),
+            (20, 5, 100, 42)
+        );
     }
 }
