@@ -271,8 +271,57 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
+        .route("/jackline/v1/endorse", axum::routing::post(endorse))
         .fallback(proxy)
         .with_state(app)
+}
+
+/// `POST /jackline/v1/endorse` with `{"run_id": "...", "call_ids": [...]}`:
+/// those tool results no longer taint the run's context.
+async fn endorse(State(app): State<Arc<App>>, req: Request) -> Response {
+    let endpoint = Endpoint::Other;
+    if !app.authorized(req.headers()) {
+        return api_error(
+            endpoint,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "invalid_api_key",
+            "Jackline gateway: missing or unknown gateway key.",
+            Value::Null,
+        );
+    }
+    let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let run = v.get("run_id").and_then(Value::as_str);
+    let ids: Option<Vec<String>> = v.get("call_ids").and_then(Value::as_array).map(|a| {
+        a.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    });
+    let (Some(run), Some(ids)) = (run, ids) else {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_endorsement",
+            "Jackline gateway: send {\"run_id\": \"...\", \"call_ids\": [\"...\"]}.",
+            Value::Null,
+        );
+    };
+    match app.journal.endorse(run, &ids, now_ms()) {
+        Ok(n) => axum::Json(json!({"run_id": run, "endorsed": n})).into_response(),
+        Err(e) => api_error(
+            endpoint,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
 }
 
 async fn healthz() -> &'static str {
@@ -620,6 +669,50 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     };
     app.metrics.count(&verdict);
 
+    // Tool and data-flow policy (W4).
+    let policy = match (endpoint, &json_body) {
+        (Endpoint::Responses | Endpoint::ChatCompletions | Endpoint::Messages, Some(_)) => {
+            match app
+                .config
+                .policies
+                .select(header(&parts.headers, "x-jackline-policy"), &scope)
+            {
+                Ok(p) => p,
+                Err(msg) => {
+                    app.budgets.settle(&reservation, 0);
+                    return api_error(
+                        endpoint,
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "unknown_policy",
+                        &format!("Jackline gateway: {msg}"),
+                        Value::Null,
+                    );
+                }
+            }
+        }
+        _ => None,
+    };
+    let labels = match (&policy, &json_body) {
+        (Some(p), Some(b)) => {
+            let endorsed = app.journal.endorsed(&run_id).unwrap_or_default();
+            let client: Vec<String> = header(&parts.headers, "x-jackline-labels")
+                .map(|h| {
+                    h.split(',')
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let labels = crate::policy::context_labels(p, endpoint, b, &endorsed, &client);
+            detail.insert("policy".into(), json!(p.name));
+            if !labels.is_empty() {
+                detail.insert("labels".into(), json!(labels));
+            }
+            labels
+        }
+        _ => Default::default(),
+    };
     let payloads = app.config.payload_policy(&scope);
     let start = Start {
         run_id: run_id.clone(),
@@ -673,6 +766,8 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         row_id,
         payload_mode: payloads.mode,
         capture: Vec::new(),
+        policy: policy.map(|p| (p, labels)),
+        gate: None,
         reservation,
         endpoint,
         price_key,
@@ -751,6 +846,17 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("text/event-stream"));
+    if response.status().is_success() {
+        if let Some((policy, labels)) = call.policy.take() {
+            call.gate = Some(crate::toolgate::ToolGate::new(
+                endpoint,
+                policy,
+                labels,
+                mode == Mode::Enforce,
+                call.sse,
+            ));
+        }
+    }
 
     let mut builder = Response::builder().status(response.status().as_u16());
     for (name, value) in response.headers() {
@@ -780,15 +886,32 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         .bytes_stream()
         .map(move |chunk| {
             let mut c = on_chunk.lock().expect("call lock");
-            match &chunk {
-                Ok(bytes) => c.observe(bytes),
-                Err(e) => c.note_error(e),
+            match chunk {
+                Ok(bytes) => {
+                    c.observe(&bytes);
+                    let out = match c.gate.as_mut() {
+                        Some(g) => Bytes::from(g.feed(&bytes)),
+                        None => bytes,
+                    };
+                    c.sent(&out);
+                    Ok(out)
+                }
+                Err(e) => {
+                    c.note_error(&e);
+                    Err(e)
+                }
             }
-            chunk
         })
         .chain(futures_util::stream::once(async move {
-            on_end.lock().expect("call lock").complete();
-            Ok(Bytes::new())
+            let mut c = on_end.lock().expect("call lock");
+            let tail = c
+                .gate
+                .as_mut()
+                .map(|g| Bytes::from(g.finish()))
+                .unwrap_or_default();
+            c.sent(&tail);
+            c.complete();
+            Ok(tail)
         }))
         .filter(|c| futures_util::future::ready(!matches!(c, Ok(b) if b.is_empty())));
     // If the client goes away, the stream is dropped; `Call`'s Drop settles it.
@@ -857,6 +980,12 @@ struct Call {
     hasher: blake3::Hasher,
     watcher: StreamWatcher,
     json: Vec<u8>,
+    /// The policy and the context labels, if a policy applies.
+    policy: Option<(
+        Arc<crate::policy::Policy>,
+        std::collections::BTreeSet<String>,
+    )>,
+    gate: Option<crate::toolgate::ToolGate>,
     payload_mode: PayloadMode,
     /// The response as it passed, kept in full mode only.
     capture: Vec<u8>,
@@ -870,13 +999,18 @@ struct Call {
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 
 impl Call {
-    fn observe(&mut self, bytes: &Bytes) {
+    /// What the client receives: hashed, and kept in full payload mode.
+    fn sent(&mut self, bytes: &[u8]) {
         self.hasher.update(bytes);
         if self.payload_mode == PayloadMode::Full
             && self.capture.len() + bytes.len() <= MAX_JSON_BYTES
         {
             self.capture.extend_from_slice(bytes);
         }
+    }
+
+    /// What the provider sent: read for usage.
+    fn observe(&mut self, bytes: &Bytes) {
         if !self.metered {
             return;
         }
@@ -968,7 +1102,16 @@ impl Call {
                 _ => Some(self.hasher.finalize().to_hex().to_string()),
             },
             note,
+            tool_verdict: self.gate.as_ref().and_then(|g| g.verdict()),
+            tool_detail: self
+                .gate
+                .as_ref()
+                .filter(|g| !g.findings.is_empty())
+                .and_then(|g| serde_json::to_string(&g.findings).ok()),
         };
+        if let Some(v) = &f.tool_verdict {
+            self.app.metrics.count(&format!("tool_{v}"));
+        }
         if let Err(e) = self.app.journal.finish(id, &f) {
             self.app.metrics.count("journal_error");
             tracing::error!(error = %e, "journal write failed");
