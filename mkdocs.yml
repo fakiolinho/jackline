@@ -124,6 +124,7 @@ nav:
   - Design:
       - Python API design: spec/python-api.md
       - Kernel architecture: spec/kernel-architecture.md
+      - Gateway (M6 draft): spec/gateway.md
       - Competitors: competitors.md
       - AgentDojo plan: benchmarks/agentdojo-plan.md
   - Help:
