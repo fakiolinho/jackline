@@ -20,10 +20,10 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 ## Install
 
 ```bash
-pip install jackline --index-url https://fakiolinho.github.io/jackline/simple/
+pip install --pre jackline
 ```
 
-Releases are published on [GitHub Releases](https://github.com/fakiolinho/jackline/releases), with a pip index on GitHub Pages and a CLI container at `ghcr.io/fakiolinho/jackline`. Until the first version is tagged, [install from source](https://fakiolinho.github.io/jackline/getting-started/installation/#from-source).
+Jackline is on [PyPI](https://pypi.org/project/jackline/). While it is in alpha, pip needs `--pre`. Releases are also on [GitHub Releases](https://github.com/fakiolinho/jackline/releases), with a CLI container at `ghcr.io/fakiolinho/jackline`.
 
 For TypeScript, the package will be on npmjs.org:
 

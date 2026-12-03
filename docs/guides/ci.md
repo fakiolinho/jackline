@@ -159,13 +159,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Jackline isn't on PyPI yet, so it is built from source, which needs Rust.
-      - uses: dtolnay/rust-toolchain@stable
-
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install "jackline @ git+https://github.com/fakiolinho/jackline@main" pytest pytest-asyncio pyyaml
+          pip install --pre jackline pytest pytest-asyncio pyyaml
           pip install -e .
 
       - name: Lint agent code

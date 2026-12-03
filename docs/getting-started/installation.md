@@ -17,41 +17,37 @@ Releases are published on GitHub. Wheels with the compiled Rust kernel are built
 | macOS | arm64 (Apple silicon), x86_64 |
 | Windows | x64 (experimental) |
 
-Install from Jackline's package index, which serves the wheels attached to [GitHub Releases](https://github.com/fakiolinho/jackline/releases):
+Install from [PyPI](https://pypi.org/project/jackline/):
 
 === "pip"
 
     ```bash
-    pip install jackline --index-url https://fakiolinho.github.io/jackline/simple/
+    pip install --pre jackline
     ```
 
 === "uv"
 
     ```bash
-    uv pip install jackline --index-url https://fakiolinho.github.io/jackline/simple/
+    uv pip install --pre jackline
     ```
 
 === "uv project"
 
-    ```toml title="pyproject.toml"
-    [project]
-    dependencies = ["jackline"]
-
-    [[tool.uv.index]]
-    name = "jackline"
-    url = "https://fakiolinho.github.io/jackline/simple/"
-    explicit = true
-
-    [tool.uv.sources]
-    jackline = { index = "jackline" }
+    ```bash
+    uv add --prerelease allow jackline
     ```
 
-Use `--index-url` rather than `--extra-index-url`. That way `jackline` can only come from this index, never from a package of the same name somewhere else. Every link in the index carries a SHA-256 hash, and pip checks it.
+Every version so far is a pre-release (an alpha), so pip and uv need `--pre` (or `--prerelease allow`), or an exact pin: `jackline==0.1.0a2`. Once 1.0 is out, a plain `pip install jackline` will do.
 
-To install a pre-release, add `--pre`, or pin it exactly: `jackline==0.2.0a1`.
+### From GitHub only
 
-!!! note "Not on PyPI yet"
-    Jackline isn't published on PyPI yet. GitHub's own package registry has no Python support, so releases are served from GitHub until then.
+The same wheels are attached to [GitHub Releases](https://github.com/fakiolinho/jackline/releases), and Jackline's own package index on GitHub Pages serves them, with a SHA-256 hash on every link. Use it if you can't reach PyPI, or want packages that come only from this repository:
+
+```bash
+pip install --pre jackline --index-url https://fakiolinho.github.io/jackline/simple/
+```
+
+Use `--index-url` rather than `--extra-index-url`, so that `jackline` can't come from anywhere else.
 
 ### Optional: the Anthropic adapter
 
