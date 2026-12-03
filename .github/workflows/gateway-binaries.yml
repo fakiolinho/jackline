@@ -22,7 +22,7 @@ jobs:
     name: Gateway (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - { name: linux-x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-musl, run: true }
@@ -54,7 +54,7 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then bin="$bin.exe"; fi
           "$bin" --version
           "$bin" serve --help > /dev/null
-          if [ "$RUNNER_OS" = "Linux" ]; then file "$bin" | tee /dev/stderr | grep -q "statically linked"; fi
+          if [ "$RUNNER_OS" = "Linux" ]; then file "$bin" | tee /dev/stderr | grep -Eq "statically linked|static-pie linked"; fi
       - name: Package
         env:
           TARGET: ${{ matrix.target }}
