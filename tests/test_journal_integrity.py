@@ -65,7 +65,10 @@ async def test_a_journal_key_signs_run_heads(tmp_path, monkeypatch):
     assert len(jl.journal.entries("r1", journal=db)) > 0
     # Truncate and move the head to match, without the key.
     edit(db, "DELETE FROM entries WHERE kind = 'run_ended'")
-    edit(db, "UPDATE heads SET seq = seq - 1, hash = (SELECT hash FROM entries e WHERE e.run_id = heads.run_id ORDER BY seq DESC LIMIT 1)")
+    edit(
+        db,
+        "UPDATE heads SET seq = seq - 1, hash = (SELECT hash FROM entries e WHERE e.run_id = heads.run_id ORDER BY seq DESC LIMIT 1)",
+    )
     with pytest.raises(jl.JournalTampered, match="signature"):
         jl.journal.entries("r1", journal=db)
     # Without the key, that edit can't be told apart from a crashed run.
