@@ -23,6 +23,15 @@ use crate::metrics::Metrics;
 use crate::redact::Redactor;
 use crate::scope::Scope;
 
+/// The client builder for upstream (provider) calls. Its TLS offers hybrid
+/// post-quantum key exchange (X25519MLKEM768) first: the crate enables
+/// rustls's `prefer-post-quantum` feature, which reqwest leaves off.
+pub fn upstream_client(timeout: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(10))
+}
+
 pub struct App {
     pub config: Config,
     pub journal: Journal,
@@ -156,10 +165,8 @@ impl App {
                 BudgetStore::Redis(redis)
             }
         };
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.upstream.timeout_seconds))
-            .connect_timeout(Duration::from_secs(10))
-            .build()?;
+        let client =
+            upstream_client(Duration::from_secs(config.upstream.timeout_seconds)).build()?;
         Ok(Arc::new(App {
             metrics: Metrics::default(),
             budgets,
