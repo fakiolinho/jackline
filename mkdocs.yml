@@ -127,6 +127,7 @@ nav:
       - Kernel architecture: spec/kernel-architecture.md
       - Gateway (M6 draft): spec/gateway.md
       - Road to production: production-readiness.md
+      - Dogwood interop (assessment): spec/dogwood-interop.md
       - Competitors: competitors.md
       - AgentDojo plan: benchmarks/agentdojo-plan.md
   - Help:

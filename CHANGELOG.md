@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **Competitors: AWS Greenlight,** compared with Jackline, and an assessment of reading Dogwood tool rules in the gateway (`docs/spec/dogwood-interop.md`).
+
 ## [0.1.0-alpha.3] - 2026-12-03
 
 The first release with the gateway (`jackline-gateway`), a preview: it has been tested against fake providers and one real client library, not yet against the real OpenAI or Anthropic APIs. The library's known limitations from 0.1.0-alpha.1 still apply; see the road to production for what's left.

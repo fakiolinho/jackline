@@ -1,6 +1,6 @@
 # Jackline vs its closest competitors
 
-**Date:** 2026-12-02
+**Date:** 2026-12-02, with AWS Greenlight added 2026-12-05
 **Compared against:** the guarantee spec, [`docs/spec/guarantees.md`](spec/guarantees.md) (G1–G9)
 **Method:** source code read directly from each repository (shallow clones, read only, nothing built or run), plus the full papers for CaMeL, FIDES, Progent and ETAS. Detailed notes with file and line references are in [`research_notes/Competitor deep read/`](<https://github.com/fakiolinho/jackline/tree/main/research_notes/Competitor%20deep%20read>).
 
@@ -14,6 +14,8 @@
 - **Approvals show the model's own description,** or can be cached and widened for the rest of the run.
 
 **Replay is the one area where competitors are strong** (Nudge, Chidori), so Jackline shouldn't lead with "durable and replayable". It should lead with enforcement, and with the sharpest contrast: **zero duplicate payments on resume.**
+
+**Cloud platforms have entered.** AWS Greenlight (preview, December 2026) checks every tool call an agent makes against rules that are formally proved before they apply. Tool permissions and argument limits are becoming a platform feature. Spend budgets, data-flow labels, crash-safe resume and running outside one cloud are not part of it; see [the section below](#platform-entrants-aws-greenlight).
 
 **For decision D6, the relationship with BAML and Nudge: complement them.** Both could run on top of Jackline as front ends, with Jackline enforcing underneath.
 
@@ -47,6 +49,27 @@
 **ETAS** (arXiv 2607.17780, plus a public `etas-project` codebase). A large research prototype (about 837k lines of Rust, one author) in its own language, with no Python embedding. It independently reaches several of Jackline's design choices: hard budgets, `Untrusted` and `Secret` types, approvals tied to an input hash, and a rule never to retry an unknown write on resume. Its proofs cover the order of operations, not arguments or data flow, and aren't machine-checked. The headline "67.8% fewer tokens" comes from 12 synthetic workflows and one model; the repo's own live test of the lossy part measured 4.46%. It is worth citing as related work, but not something a Python team can adopt.
 
 **CaMeL** (arXiv 2503.18813, Google DeepMind and others) **with FIDES and Progent.** The strongest research on stopping prompt injection by design. CaMeL runs the agent's plan in its own Python interpreter, so it sees every branch; FIDES owns the agent loop. Both are research code, not products. Two lessons changed Jackline's spec (see below). Also, CaMeL's released policies contain bugs: one check is inverted, and another checks the wrong argument. That is evidence that hand-written Python policies are error-prone and that Jackline's policies need a declarative, checkable core.
+
+## Platform entrants: AWS Greenlight
+
+**Added 2026-12-05,** from AWS's announcement (1 December 2026), InfoQ's coverage (4 December) and the Dogwood repository. AWS's own product and limitations pages weren't read, so check details there.
+
+**What it is.** Greenlight drafts rules for an agent's tool calls from its tool schemas and recorded traces. A person approves the rule set, and automated reasoning checks properties of the rules (each comes back Verified, Not verified or Inconclusive). The approved rules are then enforced before every action, outside the agent, in Amazon Bedrock AgentCore Gateway or Strands Box. It extends AgentCore Policy, which already authorized tool calls with Cedar. Rules are written in Dogwood, an open-source (Apache-2.0) extension of Cedar. Dogwood adds conditions over earlier calls in the same session ("an approval within the last hour"), with counts and sums over a window of 24 hours by default. Greenlight is in preview in seven AWS regions; pricing isn't published.
+
+| | Greenlight | Jackline |
+|---|---|---|
+| Tool allow-lists and argument limits | ✅ with formal checks of the rules | ✅ gateway policy (W4), no formal checks |
+| Conditions over earlier calls in a session | ✅ Dogwood, 24-hour window by default | ❌ |
+| Spend budgets on model calls, reserved before the call (G2) | ❌ not described | ✅ nested scopes, shared across gateways |
+| Data-flow labels against prompt injection (G4) | ❌ not described | ✅ library per value; gateway per context |
+| Approvals | Of the rule set, before it applies | Of each action, bound to its arguments (G5, library) |
+| Write-ahead journal and safe resume (G6, G8) | ❌ not described | ✅ library |
+| Replay | Recorded calls, to test rules before enabling them | Whole runs, as offline tests in CI (G7) |
+| Where it runs | AWS's gateway and sandbox | Any cloud and provider, as a library or a gateway |
+
+**Where it is weaker.** It checks each action against rules over the action's arguments and the session's history, not against where the data came from. A tool's input is treated as "any value of its type", so a call whose arguments an injected instruction chose looks the same as one the user asked for. An early independent review found that a "never more than $500" refund rule didn't stop a second refund of the same order.
+
+**What it means.** Tool permissions alone are becoming a commodity on the big platforms, with formal checks Jackline doesn't have. Jackline's distinct ground is the combination: hard spend budgets, data-flow labels, crash-safe execution and portability across clouds and providers. Dogwood being open source is an opening, not only a threat: the [Dogwood interop assessment](spec/dogwood-interop.md) looks at whether Jackline should read Dogwood rules.
 
 ## What changed in the spec (draft 0.2)
 
@@ -87,7 +110,8 @@
 1. **Lead with enforcement, not durability.** Chidori and Nudge already own "replayable". Jackline's message is budgets, permissions, data-flow rules and action-bound approvals, with "zero duplicate payments on resume" as the demo.
 2. **D6: complement BAML and Nudge rather than compete.** The cheapest first integration is an adapter for BAML's current version: BAML builds the request, Jackline runs and checks it, BAML parses the result. Nudge's generated Python could run on a Jackline-backed runtime. Both turn potential rivals into distribution.
 3. **Watch BoundaryML.** If it ships its sandbox and a hosted effect proxy, it moves onto Jackline's ground. Python-first users who don't want a new language, and the data-flow and approval guarantees nobody else has, are where Jackline stays distinct.
-4. **Benchmark honestly.** Compare against FIDES's taint-tracking baseline, which is like-for-like for G4, and report approvals per solved task alongside attack success.
+4. **Don't sell tool permissions on their own.** After AWS Greenlight, allow-lists and argument limits are a platform feature with formal checks. Sell them as part of the combination (budgets, data-flow labels, safe resume, any cloud), and consider reading Dogwood rules so teams write them once.
+5. **Benchmark honestly.** Compare against FIDES's taint-tracking baseline, which is like-for-like for G4, and report approvals per solved task alongside attack success.
 
 ## Sources
 
@@ -95,4 +119,5 @@
 - BAML: [github.com/boundaryml/baml](https://github.com/boundaryml/baml), [docs](https://docs.boundaryml.com)
 - Chidori: ThousandBirdsInc on GitHub
 - ETAS: [arXiv 2607.17780](https://arxiv.org/abs/2607.17780)
+- AWS Greenlight: [AWS announcement](https://aws.amazon.com/about-aws/whats-new/2026/12/aws-greenlight-preview/), [InfoQ](https://www.infoq.com/news/2026/12/aws-greenlight-agents/) · Dogwood: [github.com/dogwood-policy/dogwood](https://github.com/dogwood-policy/dogwood/), [docs](https://dogwood-policy.github.io/dogwood/)
 - CaMeL: [arXiv 2503.18813](https://arxiv.org/abs/2503.18813) · FIDES: [arXiv 2505.23643](https://arxiv.org/abs/2505.23643) · Progent: [arXiv 2504.11703](https://arxiv.org/abs/2504.11703)
