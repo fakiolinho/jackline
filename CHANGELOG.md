@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.1.0-alpha.4] - 2026-12-05
+
+Post-quantum egress for the gateway: it prefers hybrid post-quantum key exchange with providers, records the key exchange of every call in the journal, can refuse calls that aren't post-quantum, and exports evidence for an auditor. Also signed run heads, the saves report, fuzzing and more tests. Still an alpha: the gateway has been tested against fake providers and one real client library, not yet against the real OpenAI or Anthropic APIs.
+
 ### Added
 
 - **Gateway: post-quantum evidence export.** `jackline-gateway evidence export --from --to [--scope] [--json]` writes evidence of post-quantum key exchange on agent egress for an auditor, from the journal opened read-only: the post-quantum share overall and by host, classical, refused, would-refuse and unknown calls counted apart, the numbers placed against NIST IR 8547, the EU PQC roadmap and CNSA 2.0, and what it doesn't cover (certificate signatures, calls that bypass the gateway). It includes each call's TLS record and row hash, its runs' heads with their signature status, and the chains' verification; it exits 1 if a run in the window fails it.
