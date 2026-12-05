@@ -86,6 +86,51 @@ jobs:
       - name: Demos
         run: for demo in examples/*.py; do echo "== $demo"; .venv/bin/python "$demo"; done
 
+  # Informational: line coverage for Rust and the Python layer, written to the
+  # job summary. Not part of the "All checks passed" gate.
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          version: "0.13.1"
+      - name: Redis for the gateway tests
+        run: |
+          docker run -d --name redis -p 6379:6379 redis:7-alpine
+          echo "JACKLINE_TEST_REDIS_URL=redis://127.0.0.1:6379" >> "$GITHUB_ENV"
+      - name: Rust
+        run: |
+          cargo llvm-cov --workspace --exclude jackline-py --exclude jackline-node --summary-only | tee rust-coverage.txt
+      - name: Python
+        run: |
+          uv venv --python 3.12
+          uv pip install maturin pytest pytest-asyncio pytest-cov pydantic anthropic
+          .venv/bin/maturin develop --uv
+          .venv/bin/pytest -q --cov=jackline --cov-report=term | tee python-coverage.txt
+      - name: Summary
+        run: |
+          {
+            echo "## Coverage"
+            echo
+            echo "### Rust (lines, per file)"
+            echo '```'
+            cat rust-coverage.txt
+            echo '```'
+            echo "### Python layer (\`python/jackline\`)"
+            echo '```'
+            sed -n '/coverage:/,$p' python-coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   typescript:
     name: TypeScript (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}

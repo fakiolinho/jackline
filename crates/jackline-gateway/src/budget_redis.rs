@@ -80,7 +80,13 @@ pub struct RedisBudgets {
 impl RedisBudgets {
     pub async fn connect(rules: Vec<BudgetRule>, url: &str, prefix: &str) -> Result<Self> {
         let client = redis::Client::open(url).context("bad Redis URL")?;
-        let conn = ConnectionManager::new(client)
+        // Fail fast when Redis is down, so `on_error` decides within a
+        // second or two instead of the request hanging.
+        let config = redis::aio::ConnectionManagerConfig::new()
+            .set_number_of_retries(1)
+            .set_connection_timeout(Some(std::time::Duration::from_secs(1)))
+            .set_response_timeout(Some(std::time::Duration::from_secs(1)));
+        let conn = ConnectionManager::new_with_config(client, config)
             .await
             .context("can't connect to Redis")?;
         Ok(RedisBudgets {
@@ -228,6 +234,19 @@ impl RedisBudgets {
             money,
             amount_micros: amount,
         }
+    }
+
+    /// Spent and reserved money on a scope over its lifetime (for tests).
+    pub async fn lifetime(&self, scope: &str) -> Result<(u64, u64)> {
+        let mut conn = self.conn.clone();
+        let key = self.key(scope, Window::Life);
+        let (spent, reserved): (Option<i64>, Option<i64>) = redis::cmd("HMGET")
+            .arg(&key)
+            .arg("spent")
+            .arg("reserved")
+            .query_async(&mut conn)
+            .await?;
+        Ok((spent.unwrap_or(0) as u64, reserved.unwrap_or(0) as u64))
     }
 
     /// Spent and reserved money on a scope today (for tests).

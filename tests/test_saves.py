@@ -95,3 +95,46 @@ async def test_since_filters_and_bad_input(tmp_path, capsys):
     assert main(["--journal", str(db), "--json", "saves", "--since", "1h"]) == 0
     assert json.loads(capsys.readouterr().out)["runs"] == 1
     assert main(["--journal", str(db), "saves", "--since", "soon"]) == 2
+
+
+class Crash(BaseException):
+    """Stands in for the process dying."""
+
+
+BANK: dict[str, float] = {}
+CRASH = {"after_paying": False}
+
+
+def check_payment(args: dict, key: str):
+    return jl.committed({"paid": BANK[key]}) if key in BANK else jl.not_committed()
+
+
+@jl.tool(effect="irreversible", reconcile=check_payment)
+def charge(amount: float, ctx: jl.EffectContext) -> dict:
+    BANK.setdefault(ctx.idempotency_key, amount)
+    if CRASH["after_paying"]:
+        CRASH["after_paying"] = False
+        raise Crash()
+    return {"paid": amount}
+
+
+async def charge_once(run: jl.Run) -> dict:
+    return run.reveal(await run.call(charge, amount=30.0))
+
+
+async def test_saves_counts_a_duplicate_payment_prevented(tmp_path, capsys):
+    import pytest
+
+    db = tmp_path / "runs.db"
+    BANK.clear()
+    CRASH["after_paying"] = True
+    with pytest.raises(Crash):
+        await jl.start(charge_once, run_id="pay", journal=db)
+    result = await jl.resume(charge_once, "pay", journal=db)
+    assert result.status == "completed", result.error
+    assert list(BANK.values()) == [30.0], "paid once"
+
+    assert main(["--journal", str(db), "--json", "saves"]) == 0
+    assert json.loads(capsys.readouterr().out)["duplicate_actions_prevented"] == 1
+    assert main(["--journal", str(db), "saves"]) == 0
+    assert "1 irreversible actions not repeated after a crash" in capsys.readouterr().out

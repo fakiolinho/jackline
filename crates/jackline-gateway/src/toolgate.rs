@@ -186,13 +186,56 @@ impl ToolGate {
                 Err(_) => json,
             };
         }
-        // Whatever is still held (a stream that ended mid-call) is released.
+        // The stream ended while a tool call was still incomplete. It was
+        // never checked, so in enforce mode it's dropped, not released;
+        // shadow mode never changes a response, so it passes there.
         let mut out = std::mem::take(&mut self.buf);
-        for (_, item) in std::mem::take(&mut self.held) {
-            out.extend(item.events.concat());
+        let held = std::mem::take(&mut self.held);
+        let chat_held = std::mem::take(&mut self.chat_held);
+        let chat_calls = std::mem::take(&mut self.chat_calls);
+        if !self.enforce {
+            for (_, item) in held {
+                out.extend(item.events.concat());
+            }
+            for chunk in chat_held {
+                out.extend(sse_event(None, &chunk));
+            }
+            return out;
         }
-        for chunk in std::mem::take(&mut self.chat_held) {
-            out.extend(sse_event(None, &chunk));
+        let incomplete = |tool: &str| Finding {
+            call_id: String::new(),
+            tool: tool.to_string(),
+            rule: "incomplete".into(),
+            message: format!(
+                "the stream ended before the call to {tool} was complete, so it wasn't checked"
+            ),
+            blocked: true,
+        };
+        for (_, item) in held {
+            let tool = item
+                .events
+                .iter()
+                .find_map(|e| {
+                    let (_, v) = parse_event(e);
+                    v.and_then(|v| {
+                        v.pointer("/item/name")
+                            .or_else(|| v.pointer("/content_block/name"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                })
+                .unwrap_or_else(|| "?".into());
+            self.findings.push(incomplete(&tool));
+        }
+        let keys: HashSet<(u64, u64)> = chat_calls.keys().copied().collect();
+        for call in chat_calls.values() {
+            self.findings.push(incomplete(&call.name));
+        }
+        for mut chunk in chat_held {
+            strip_chat_calls(&mut chunk, &keys);
+            if chunk_has_content(&chunk) {
+                out.extend(sse_event(None, &chunk));
+            }
         }
         out
     }
@@ -604,7 +647,7 @@ impl ToolGate {
             .iter()
             .filter(|f| f.rule != "ok")
             .map(|f| match f.rule.as_str() {
-                "not_granted" | "argument" => "tool",
+                "not_granted" | "argument" | "incomplete" => "tool",
                 _ => "flow",
             })
             .max_by_key(|k| if *k == "flow" { 2 } else { 1 });
@@ -782,6 +825,26 @@ mod tests {
         let mut g = gate(Endpoint::Responses, false, true, &[]);
         assert_eq!(feed_all(&mut g, &stream), original);
         assert_eq!(g.verdict().as_deref(), Some("would_block_tool"));
+    }
+
+    #[test]
+    fn an_incomplete_call_is_dropped_in_enforce_and_passed_in_shadow() {
+        let stream = responses_stream("search");
+        let cut = &stream[..4]; // ends after the call's arguments, before it's done
+        let original: String = cut
+            .iter()
+            .map(|e| String::from_utf8_lossy(e).into_owned())
+            .collect();
+        let mut shadow = gate(Endpoint::Responses, false, true, &[]);
+        assert_eq!(feed_all(&mut shadow, cut), original);
+        let mut enforce = gate(Endpoint::Responses, true, true, &[]);
+        let out = feed_all(&mut enforce, cut);
+        assert!(
+            out.contains("Let me ") && !out.contains("function_call"),
+            "{out}"
+        );
+        assert_eq!(enforce.findings[0].rule, "incomplete");
+        assert_eq!(enforce.verdict().as_deref(), Some("blocked_tool"));
     }
 
     #[test]
