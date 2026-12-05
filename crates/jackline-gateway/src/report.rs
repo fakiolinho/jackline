@@ -62,6 +62,7 @@ struct Tally {
     flow: BTreeMap<String, u64>,
     flow_by_tool: BTreeMap<String, u64>,
     flow_labels: BTreeMap<String, u64>,
+    not_pq_egress: u64,
 }
 
 impl Tally {
@@ -81,11 +82,12 @@ impl Tally {
                 "by_tool": self.flow_by_tool,
                 "labels_in_context": self.flow_labels,
             },
+            "calls_over_non_post_quantum_tls": self.not_pq_egress,
         })
     }
 
     fn is_empty(&self) -> bool {
-        self.overspend_calls + self.rate_limited + self.unknown_price == 0
+        self.overspend_calls + self.rate_limited + self.unknown_price + self.not_pq_egress == 0
             && self.tool.is_empty()
             && self.flow.is_empty()
     }
@@ -133,6 +135,23 @@ fn saves(rows: &[&Row]) -> Value {
             Some("rate") => tally.rate_limited += 1,
             Some("unknown_price") => tally.unknown_price += 1,
             _ => {}
+        }
+        // Upstream connections that weren't post-quantum, under `pq = "enforce"`.
+        let egress_shadow = match r.egress.as_deref() {
+            Some("refused_not_pq") => Some(false),
+            Some("would_refuse_not_pq") => Some(true),
+            _ => None,
+        };
+        if let Some(shadow) = egress_shadow {
+            let t = if shadow { &mut would } else { &mut enforced };
+            t.not_pq_egress += 1;
+            incidents.push(json!({
+                "at_ms": r.started_ms, "run_id": r.run_id, "scope": r.scope, "shadow": shadow,
+                "kind": "non_post_quantum_egress",
+                "what": format!("{} over {}",
+                    r.upstream_host.as_deref().unwrap_or("the provider"),
+                    r.tls_group.as_deref().or(r.tls_version.as_deref()).unwrap_or("plain HTTP")),
+            }));
         }
         // Tool findings: blocked in enforce mode, would-block in shadow.
         let findings: Vec<Value> = r
@@ -186,6 +205,54 @@ fn saves(rows: &[&Row]) -> Value {
         "would_have_in_shadow": if would.is_empty() { Value::Null } else { would.json() },
         "personal_data_redacted": redactions,
         "recent": incidents,
+    })
+}
+
+/// Post-quantum key exchange on calls that reached a provider, by host.
+fn egress(rows: &[&Row]) -> Value {
+    #[derive(Default)]
+    struct Host {
+        calls: u64,
+        pq: u64,
+        groups: BTreeMap<String, u64>,
+    }
+    let mut hosts: BTreeMap<String, Host> = BTreeMap::new();
+    let (mut calls, mut pq, mut unknown) = (0u64, 0u64, 0u64);
+    for r in rows {
+        // Refused at connect: nothing was sent, so it isn't counted here.
+        let Some(e) = r.egress.as_deref().filter(|e| *e != "refused_not_pq") else {
+            continue;
+        };
+        calls += 1;
+        let h = hosts
+            .entry(r.upstream_host.clone().unwrap_or_else(|| "?".into()))
+            .or_default();
+        h.calls += 1;
+        if e == "pq" {
+            pq += 1;
+            h.pq += 1;
+        }
+        if e == "unknown" {
+            unknown += 1;
+        }
+        let group = match (&r.tls_version, &r.tls_group) {
+            _ if e == "unknown" => "unknown".to_string(),
+            (None, _) => "plain HTTP".to_string(),
+            (Some(_), Some(g)) => g.clone(),
+            (Some(v), None) => format!("{v}, no key exchange"),
+        };
+        *h.groups.entry(group).or_default() += 1;
+    }
+    let share = |pq: u64, n: u64| (n > 0).then(|| (pq as f64 / n as f64 * 1000.0).round() / 10.0);
+    json!({
+        "calls": calls,
+        "post_quantum_calls": pq,
+        "post_quantum_percent": share(pq, calls),
+        "unknown_calls": unknown,
+        "by_host": hosts.iter().map(|(host, h)| json!({
+            "host": host, "calls": h.calls, "post_quantum_calls": h.pq,
+            "post_quantum_percent": share(h.pq, h.calls), "key_exchange": h.groups,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -270,6 +337,7 @@ pub fn build(rows: &[Row], scope: Option<&str>, since: &str) -> Value {
         },
         "provider_response_started_ms": {"p50": percentile(&ttfbs, 0.5), "p95": percentile(&ttfbs, 0.95)},
         "saves": saves(&rows),
+        "egress": egress(&rows),
         "by_scope": top.iter().take(20).map(|(s, (n, c, w))| json!({
             "scope": s, "calls": n, "cost_usd": usd(*c), "would_refuse": w
         })).collect::<Vec<_>>(),
@@ -296,6 +364,15 @@ fn render_tally(out: &mut String, t: &Value, would: bool) {
                 0 => String::new(),
                 k => format!(" ({k} more with no recorded cost)"),
             }
+        ));
+    }
+    if let Some(n) = t["calls_over_non_post_quantum_tls"]
+        .as_u64()
+        .filter(|n| *n > 0)
+    {
+        out.push_str(&format!(
+            "  {n} calls {} because the provider connection wasn't post-quantum\n",
+            verb("refused", "would have been refused")
         ));
     }
     if let Some(r) = t["rate_limited_calls"].as_u64().filter(|r| *r > 0) {
@@ -462,6 +539,33 @@ pub fn render_text(v: &Value) -> String {
                     r["calls"],
                     r["cost_usd"],
                     r["would_refuse"]
+                ),
+            );
+        }
+    }
+    let e = &v["egress"];
+    if e["calls"].as_u64().unwrap_or(0) > 0 {
+        line(
+            &mut out,
+            format!(
+                "Post-quantum key exchange: {} of {} calls that reached a provider ({}%)",
+                e["post_quantum_calls"], e["calls"], e["post_quantum_percent"]
+            ),
+        );
+        for h in e["by_host"].as_array().into_iter().flatten() {
+            let groups: Vec<String> = h["key_exchange"]
+                .as_object()
+                .map(|m| m.iter().map(|(k, n)| format!("{k} ×{n}")).collect())
+                .unwrap_or_default();
+            line(
+                &mut out,
+                format!(
+                    "  {}: {} of {} ({}%), {}",
+                    h["host"].as_str().unwrap_or(""),
+                    h["post_quantum_calls"],
+                    h["calls"],
+                    h["post_quantum_percent"],
+                    groups.join(", ")
                 ),
             );
         }

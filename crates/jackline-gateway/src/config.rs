@@ -72,6 +72,8 @@ struct RawConfig {
     prices: BTreeMap<String, UsdPrice>,
     #[serde(default)]
     budget: Vec<RawBudget>,
+    #[serde(default)]
+    egress: crate::egress::EgressConfig,
 }
 
 fn default_listen() -> SocketAddr {
@@ -304,6 +306,7 @@ pub struct Config {
     pub policies: crate::policy::Policies,
     pub prices: Prices,
     pub budgets: Vec<BudgetRule>,
+    pub egress: crate::egress::EgressConfig,
 }
 
 fn micros(usd: f64, what: &str) -> Result<u64> {
@@ -318,9 +321,12 @@ impl Config {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("can't read {}", path.display()))?;
         let mut config = Self::parse(&text).with_context(|| format!("in {}", path.display()))?;
-        if config.journal.is_relative() {
-            if let Some(dir) = path.parent() {
+        if let Some(dir) = path.parent() {
+            if config.journal.is_relative() {
                 config.journal = dir.join(&config.journal);
+            }
+            if let Some(ca) = config.egress.ca_file.as_mut().filter(|c| c.is_relative()) {
+                *ca = dir.join(&*ca);
             }
         }
         Ok(config)
@@ -431,6 +437,7 @@ impl Config {
             policies,
             prices: Prices { book },
             budgets,
+            egress: raw.egress,
         })
     }
 }

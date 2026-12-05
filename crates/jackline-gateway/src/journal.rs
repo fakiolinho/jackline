@@ -65,7 +65,21 @@ pub struct Finish {
     pub tool_verdict: Option<String>,
     /// Every checked tool call, as JSON.
     pub tool_detail: Option<String>,
+    /// The provider's host (with the port, if not the default).
+    pub upstream_host: Option<String>,
+    /// `TLSv1.3` or `TLSv1.2`; `None` for plain HTTP or no connection.
+    pub tls_version: Option<String>,
+    /// The negotiated key exchange group, for example `X25519MLKEM768`.
+    pub tls_group: Option<String>,
+    /// `pq`, `not_pq`, `would_refuse_not_pq`, `refused_not_pq` or `unknown`;
+    /// `None` if the call wasn't forwarded.
+    pub egress: Option<String>,
 }
+
+/// Columns added after `FORMAT` was fixed. They are hashed only when set, so
+/// rows written before them keep their hashes, and setting or clearing one
+/// later still breaks the chain.
+const LATER_COLUMNS: [&str; 4] = ["upstream_host", "tls_version", "tls_group", "egress"];
 
 /// A call the gateway stopped in the middle of, closed at the next start.
 #[derive(Debug, Clone)]
@@ -77,6 +91,8 @@ pub struct Interrupted {
 
 pub struct Journal {
     conn: Mutex<Connection>,
+    /// The journal has `LATER_COLUMNS` (one opened read-only may not).
+    egress_columns: bool,
     /// Signs run heads (`JACKLINE_JOURNAL_KEY`), so truncation is detected.
     key: Option<[u8; 32]>,
 }
@@ -109,6 +125,11 @@ pub struct Row {
     pub tool_detail: Option<String>,
     /// Personal data replaced before this call's payloads were stored.
     pub redactions: u64,
+    pub upstream_host: Option<String>,
+    pub tls_version: Option<String>,
+    pub tls_group: Option<String>,
+    /// See `Finish::egress`.
+    pub egress: Option<String>,
 }
 
 impl Journal {
@@ -129,6 +150,7 @@ impl Journal {
         }
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         Ok(Journal {
+            egress_columns: missing_columns(&conn)?.is_empty(),
             conn: Mutex::new(conn),
             key: jackline_core::seal::key_from_env(),
         })
@@ -221,7 +243,13 @@ impl Journal {
         if format != FORMAT {
             anyhow::bail!("journal format is {format}, this gateway writes {FORMAT}");
         }
+        // Added with ALTER TABLE, in new journals too, so the columns are in
+        // the same order everywhere.
+        for column in missing_columns(&conn)? {
+            conn.execute(&format!("ALTER TABLE calls ADD COLUMN {column} TEXT"), [])?;
+        }
         Ok(Journal {
+            egress_columns: true,
             conn: Mutex::new(conn),
             key,
         })
@@ -287,7 +315,8 @@ impl Journal {
             "UPDATE calls SET finished_ms = ?2, status = ?3, cost_micros = ?4, estimated = ?5,
                 input_tokens = ?6, cached_tokens = ?7, output_tokens = ?8, ttfb_ms = ?9,
                 response_hash = ?10, note = ?11, fseq = ?12, prev_hash = ?13,
-                tool_verdict = ?14, tool_detail = ?15
+                tool_verdict = ?14, tool_detail = ?15, upstream_host = ?16, tls_version = ?17,
+                tls_group = ?18, egress = ?19
              WHERE id = ?1",
             params![
                 id,
@@ -305,6 +334,10 @@ impl Journal {
                 prev_hash,
                 f.tool_verdict,
                 f.tool_detail,
+                f.upstream_host,
+                f.tls_version,
+                f.tls_group,
+                f.egress,
             ],
         )?;
         let hash = row_hash(&tx, id)?;
@@ -359,13 +392,19 @@ impl Journal {
 
     pub fn rows_since(&self, since_ms: u64) -> Result<Vec<Row>> {
         let conn = self.conn.lock().expect("journal lock");
-        let mut stmt = conn.prepare(
+        let egress = if self.egress_columns {
+            LATER_COLUMNS.join(", ")
+        } else {
+            "NULL, NULL, NULL, NULL".to_string()
+        };
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, run_id, seq, started_ms, finished_ms, scope, endpoint, model, mode, verdict,
                 reserved_micros, cost_micros, estimated, input_tokens, cached_tokens, output_tokens,
                 status, overhead_us, ttfb_ms, tool_verdict, detail, tool_detail,
-                (SELECT COALESCE(SUM(redactions), 0) FROM payloads p WHERE p.call_id = calls.id)
-             FROM calls WHERE started_ms >= ?1 ORDER BY id",
-        )?;
+                (SELECT COALESCE(SUM(redactions), 0) FROM payloads p WHERE p.call_id = calls.id),
+                {egress}
+             FROM calls WHERE started_ms >= ?1 ORDER BY id"
+        ))?;
         let rows = stmt.query_map(params![since_ms as i64], |r| {
             Ok(Row {
                 id: r.get(0)?,
@@ -391,6 +430,10 @@ impl Journal {
                 detail: r.get(20)?,
                 tool_detail: r.get(21)?,
                 redactions: r.get::<_, i64>(22)? as u64,
+                upstream_host: r.get(23)?,
+                tls_version: r.get(24)?,
+                tls_group: r.get(25)?,
+                egress: r.get(26)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -803,6 +846,18 @@ fn record_erasure(
     Ok(())
 }
 
+/// Which of `LATER_COLUMNS` the calls table lacks.
+fn missing_columns(conn: &Connection) -> Result<Vec<&'static str>> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('calls')")?;
+    let have: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(LATER_COLUMNS
+        .into_iter()
+        .filter(|c| !have.iter().any(|h| h == c))
+        .collect())
+}
+
 /// The hash of a completed row: every column except `hash`, in a fixed order.
 fn row_hash(conn: &Connection, id: i64) -> Result<String> {
     let mut stmt = conn.prepare("SELECT * FROM calls WHERE id = ?1")?;
@@ -815,6 +870,9 @@ fn row_hash(conn: &Connection, id: i64) -> Result<String> {
                 continue;
             }
             let v: rusqlite::types::Value = r.get(i)?;
+            if v == rusqlite::types::Value::Null && LATER_COLUMNS.contains(&name.as_str()) {
+                continue;
+            }
             let text = match v {
                 rusqlite::types::Value::Null => "\u{0}null".to_string(),
                 rusqlite::types::Value::Integer(n) => format!("i{n}"),
@@ -854,6 +912,68 @@ mod tests {
             overhead_us: 300,
             payload_mode: "full".into(),
         }
+    }
+
+    #[test]
+    fn journals_written_before_the_tls_columns_still_verify() {
+        let dir = std::env::temp_dir().join(format!("jlgw-test-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.db");
+        let _ = std::fs::remove_file(&path);
+        let done = Finish {
+            finished_ms: 2,
+            status: 200,
+            ..Finish::default()
+        };
+        // A journal as an older gateway left it: no TLS columns.
+        {
+            let j = Journal::open(&path).unwrap();
+            for _ in 0..2 {
+                let id = j.start(&start("r1")).unwrap();
+                j.finish(id, &done).unwrap();
+            }
+            let conn = j.conn.lock().unwrap();
+            for c in LATER_COLUMNS {
+                conn.execute(&format!("ALTER TABLE calls DROP COLUMN {c}"), [])
+                    .unwrap();
+            }
+        }
+        let old = Journal::open_read_only(&path).unwrap();
+        assert!(old.verify().unwrap().is_empty());
+        assert_eq!(old.rows_since(0).unwrap()[0].egress, None);
+        drop(old);
+
+        // This gateway adds the columns; the old rows keep their hashes.
+        let j = Journal::open(&path).unwrap();
+        assert!(j.verify().unwrap().is_empty());
+        let id = j.start(&start("r1")).unwrap();
+        j.finish(
+            id,
+            &Finish {
+                upstream_host: Some("api.openai.com".into()),
+                tls_version: Some("TLSv1.3".into()),
+                tls_group: Some("X25519MLKEM768".into()),
+                egress: Some("pq".into()),
+                ..done.clone()
+            },
+        )
+        .unwrap();
+        assert!(j.verify().unwrap().is_empty());
+        let rows = j.rows_since(0).unwrap();
+        assert_eq!(rows[2].tls_group.as_deref(), Some("X25519MLKEM768"));
+        assert_eq!(rows[2].egress.as_deref(), Some("pq"));
+
+        // Rewriting the group, or adding one to an old row, is found.
+        {
+            let conn = j.conn.lock().unwrap();
+            conn.execute("UPDATE calls SET tls_group = 'X25519' WHERE id = ?1", [id])
+                .unwrap();
+            conn.execute("UPDATE calls SET egress = 'pq' WHERE seq = 0", [])
+                .unwrap();
+        }
+        let problems = j.verify().unwrap();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems.iter().all(|p| p.contains("changed")));
     }
 
     #[test]
