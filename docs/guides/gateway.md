@@ -302,10 +302,10 @@ The gateway offers hybrid post-quantum key exchange (X25519MLKEM768) first on ev
 pq = "observe"            # the default: record the key exchange of every call
 # pq = "warn"             # also log a warning for each call that isn't post-quantum
 # pq = "enforce"          # refuse to send a call over a connection that isn't post-quantum
-# ca_file = "upstream.pem"  # trust only these certificates, for a private or test upstream
+# ca_file = "upstream.pem"  # trust only these certificates (instead of the system's), for a private or test upstream
 ```
 
-With `enforce`, the check runs as soon as the TLS handshake finishes, before any byte of the request is sent. A provider that only offers classical key exchange, or a plain `http://` upstream, gets nothing. The agent receives **502** with `type: "jackline_egress_refused"` and `code: "egress_not_post_quantum"`, and the call is journaled as `refused_not_pq`, with the group that was negotiated. In shadow mode, `enforce` refuses nothing: the call goes through and is recorded as `would_refuse_not_pq`.
+With `enforce`, the check runs as soon as the TLS handshake finishes, before any byte of the request is sent. A provider that only offers classical key exchange, or a plain `http://` upstream, gets nothing. The agent receives **502** with `type: "jackline_egress_refused"` and `code: "egress_not_post_quantum"`, and the call is journaled as `refused_not_pq`, with the group that was negotiated. In shadow mode, `enforce` refuses nothing: the call goes through and is recorded as `would_refuse_not_pq`. That includes a single request sent with `X-Jackline-Mode: shadow` to an enforcing gateway.
 
 `report` shows the share of calls that used post-quantum key exchange, by host:
 
