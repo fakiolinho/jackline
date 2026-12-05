@@ -47,6 +47,148 @@ fn percentile(sorted: &[u64], p: f64) -> Option<u64> {
     Some(sorted[i])
 }
 
+/// What the guardrails stopped, counted from the journal. Refused calls
+/// (enforce mode) and would-refuse verdicts (shadow mode) are kept apart.
+/// Money is an upper bound: a refused call's worst case, not a proven saving.
+#[derive(Default)]
+struct Tally {
+    overspend_calls: u64,
+    overspend_up_to_micros: u64,
+    overspend_unpriced_calls: u64,
+    by_limit: BTreeMap<String, u64>,
+    rate_limited: u64,
+    unknown_price: u64,
+    tool: BTreeMap<String, u64>,
+    flow: BTreeMap<String, u64>,
+    flow_by_tool: BTreeMap<String, u64>,
+    flow_labels: BTreeMap<String, u64>,
+}
+
+impl Tally {
+    fn json(&self) -> Value {
+        json!({
+            "overspend": {
+                "calls": self.overspend_calls,
+                "up_to_usd": self.overspend_up_to_micros as f64 / 1e6,
+                "calls_without_a_cost_bound": self.overspend_unpriced_calls,
+                "by_limit": self.by_limit,
+            },
+            "rate_limited_calls": self.rate_limited,
+            "unpriced_model_calls": self.unknown_price,
+            "tool_calls_outside_permissions": self.tool,
+            "tool_calls_in_untrusted_context": {
+                "by_rule": self.flow,
+                "by_tool": self.flow_by_tool,
+                "labels_in_context": self.flow_labels,
+            },
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.overspend_calls + self.rate_limited + self.unknown_price == 0
+            && self.tool.is_empty()
+            && self.flow.is_empty()
+    }
+}
+
+fn saves(rows: &[&Row]) -> Value {
+    let (mut enforced, mut would) = (Tally::default(), Tally::default());
+    let mut incidents: Vec<Value> = Vec::new();
+    let mut redactions = 0u64;
+    for r in rows {
+        redactions += r.redactions;
+        let detail: Value = r
+            .detail
+            .as_deref()
+            .and_then(|d| serde_json::from_str(d).ok())
+            .unwrap_or(Value::Null);
+        let (tally, verdict) = match (
+            r.verdict.strip_prefix("refused_"),
+            r.verdict.strip_prefix("would_refuse_"),
+        ) {
+            (Some(v), _) => (&mut enforced, Some(v)),
+            (_, Some(v)) => (&mut would, Some(v)),
+            _ => (&mut enforced, None),
+        };
+        let shadow = r.verdict.starts_with("would_");
+        match verdict {
+            Some("budget") => {
+                tally.overspend_calls += 1;
+                match detail.get("call_bound_micros").and_then(Value::as_u64) {
+                    Some(b) => tally.overspend_up_to_micros += b,
+                    None => tally.overspend_unpriced_calls += 1,
+                }
+                if let Some(l) = detail.pointer("/exceeded/limit").and_then(Value::as_str) {
+                    *tally.by_limit.entry(l.to_string()).or_default() += 1;
+                }
+                incidents.push(json!({
+                    "at_ms": r.started_ms, "run_id": r.run_id, "scope": r.scope, "shadow": shadow,
+                    "kind": "overspend",
+                    "what": format!("{} limit of {} ({})",
+                        detail.pointer("/exceeded/limit").and_then(Value::as_str).unwrap_or("budget"),
+                        detail.pointer("/exceeded/scope").and_then(Value::as_str).unwrap_or(&r.scope),
+                        detail.pointer("/exceeded/rule").and_then(Value::as_str).unwrap_or("")),
+                }));
+            }
+            Some("rate") => tally.rate_limited += 1,
+            Some("unknown_price") => tally.unknown_price += 1,
+            _ => {}
+        }
+        // Tool findings: blocked in enforce mode, would-block in shadow.
+        let findings: Vec<Value> = r
+            .tool_detail
+            .as_deref()
+            .and_then(|d| serde_json::from_str(d).ok())
+            .unwrap_or_default();
+        let labels: Vec<String> = detail
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for f in findings {
+            let rule = f.get("rule").and_then(Value::as_str).unwrap_or("ok");
+            if rule == "ok" {
+                continue;
+            }
+            let blocked = f.get("blocked").and_then(Value::as_bool).unwrap_or(false);
+            let t = if blocked { &mut enforced } else { &mut would };
+            let tool = f
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string();
+            let flow = matches!(rule, "requires_trusted" | "no_flow");
+            if flow {
+                *t.flow.entry(rule.to_string()).or_default() += 1;
+                *t.flow_by_tool.entry(tool.clone()).or_default() += 1;
+                for l in &labels {
+                    *t.flow_labels.entry(l.clone()).or_default() += 1;
+                }
+            } else {
+                *t.tool.entry(rule.to_string()).or_default() += 1;
+            }
+            incidents.push(json!({
+                "at_ms": r.started_ms, "run_id": r.run_id, "scope": r.scope, "shadow": !blocked,
+                "kind": if flow { "tool_call_in_untrusted_context" } else { "tool_call_outside_permissions" },
+                "what": f.get("message").and_then(Value::as_str).unwrap_or(""),
+            }));
+        }
+    }
+    incidents.sort_by_key(|i| std::cmp::Reverse(i["at_ms"].as_u64().unwrap_or(0)));
+    incidents.truncate(10);
+    json!({
+        "enforced": enforced.json(),
+        "would_have_in_shadow": if would.is_empty() { Value::Null } else { would.json() },
+        "personal_data_redacted": redactions,
+        "recent": incidents,
+    })
+}
+
 pub fn build(rows: &[Row], scope: Option<&str>, since: &str) -> Value {
     let rows: Vec<&Row> = rows.iter().filter(|r| in_scope(&r.scope, scope)).collect();
     let mut verdicts: BTreeMap<&str, u64> = BTreeMap::new();
@@ -127,10 +269,107 @@ pub fn build(rows: &[Row], scope: Option<&str>, since: &str) -> Value {
             "p95": percentile(&overheads, 0.95).map(|v| v as f64 / 1000.0),
         },
         "provider_response_started_ms": {"p50": percentile(&ttfbs, 0.5), "p95": percentile(&ttfbs, 0.95)},
+        "saves": saves(&rows),
         "by_scope": top.iter().take(20).map(|(s, (n, c, w))| json!({
             "scope": s, "calls": n, "cost_usd": usd(*c), "would_refuse": w
         })).collect::<Vec<_>>(),
     })
+}
+
+fn render_tally(out: &mut String, t: &Value, would: bool) {
+    let verb = |done: &str, maybe: &str| {
+        if would {
+            maybe.to_string()
+        } else {
+            done.to_string()
+        }
+    };
+    let o = &t["overspend"];
+    let n = o["calls"].as_u64().unwrap_or(0);
+    if n > 0 {
+        out.push_str(&format!(
+            "  {n} model calls {} over budget: up to ${:.2} {}{}\n",
+            verb("refused", "would have been refused"),
+            o["up_to_usd"].as_f64().unwrap_or(0.0),
+            verb("not spent", "would not have been spent"),
+            match o["calls_without_a_cost_bound"].as_u64().unwrap_or(0) {
+                0 => String::new(),
+                k => format!(" ({k} more with no recorded cost)"),
+            }
+        ));
+    }
+    if let Some(r) = t["rate_limited_calls"].as_u64().filter(|r| *r > 0) {
+        out.push_str(&format!(
+            "  {r} calls {} by rate limits\n",
+            verb("stopped", "would have been stopped")
+        ));
+    }
+    let flow = &t["tool_calls_in_untrusted_context"]["by_rule"];
+    let flow_n: u64 = flow
+        .as_object()
+        .map(|m| m.values().filter_map(Value::as_u64).sum())
+        .unwrap_or(0);
+    if flow_n > 0 {
+        let tools: Vec<String> = t["tool_calls_in_untrusted_context"]["by_tool"]
+            .as_object()
+            .map(|m| m.iter().map(|(k, v)| format!("{k} ×{v}")).collect())
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "  {flow_n} tool calls {} while untrusted or restricted data was in context: {}\n",
+            verb("blocked", "would have been blocked"),
+            tools.join(", ")
+        ));
+    }
+    let tool_n: u64 = t["tool_calls_outside_permissions"]
+        .as_object()
+        .map(|m| m.values().filter_map(Value::as_u64).sum())
+        .unwrap_or(0);
+    if tool_n > 0 {
+        out.push_str(&format!(
+            "  {tool_n} tool calls {} outside the agent's permissions (ungranted tools or arguments over a limit)\n",
+            verb("blocked", "would have been blocked")
+        ));
+    }
+}
+
+/// The saves section on its own, for `report --saves`.
+pub fn render_saves(v: &Value) -> String {
+    let s = &v["saves"];
+    let mut out = String::new();
+    out.push_str("What the guardrails stopped\n");
+    let before = out.len();
+    render_tally(&mut out, &s["enforced"], false);
+    if out.len() == before {
+        out.push_str("  nothing refused or blocked\n");
+    }
+    if !s["would_have_in_shadow"].is_null() {
+        out.push_str("In shadow mode, enforcing would have:\n");
+        render_tally(&mut out, &s["would_have_in_shadow"], true);
+    }
+    if let Some(n) = s["personal_data_redacted"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!(
+            "  {n} pieces of personal data redacted before storage\n"
+        ));
+    }
+    if let Some(recent) = s["recent"].as_array().filter(|r| !r.is_empty()) {
+        out.push_str("Most recent (see each run with `jackline-gateway export --run`):\n");
+        for i in recent {
+            out.push_str(&format!(
+                "  {}{}  run {}  {}: {}\n",
+                if i["shadow"].as_bool() == Some(true) {
+                    "[shadow] "
+                } else {
+                    ""
+                },
+                i["scope"].as_str().unwrap_or(""),
+                i["run_id"].as_str().unwrap_or(""),
+                i["kind"].as_str().unwrap_or("").replace('_', " "),
+                i["what"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    out.push_str("Money is an upper bound: each refused call's worst case, not a proven saving. A block means the call broke a rule, not that it was an attack.\n");
+    out
 }
 
 pub fn render_text(v: &Value) -> String {
@@ -227,6 +466,8 @@ pub fn render_text(v: &Value) -> String {
             );
         }
     }
+    out.push('\n');
+    out.push_str(&render_saves(v));
     out
 }
 

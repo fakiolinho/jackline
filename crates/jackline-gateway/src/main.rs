@@ -44,6 +44,9 @@ enum Command {
         scope: Option<String>,
         #[arg(long)]
         json: bool,
+        /// Only what the guardrails stopped: refused spend, blocked tool calls, redactions.
+        #[arg(long)]
+        saves: bool,
     },
     /// Check the journal's hash chains and its log of erasures.
     Verify {
@@ -136,16 +139,18 @@ fn main() -> Result<()> {
             since,
             scope,
             json,
+            saves,
         } => {
             let path = journal_path(journal, &config)?;
             let j = Journal::open_read_only(&path)?;
             let from = server::now_ms().saturating_sub(report::parse_since(&since)?);
             let rows = j.rows_since(from)?;
             let r = report::build(&rows, scope.as_deref(), &since);
-            if json {
-                println!("{}", serde_json::to_string_pretty(&r)?);
-            } else {
-                print!("{}", report::render_text(&r));
+            match (json, saves) {
+                (true, true) => println!("{}", serde_json::to_string_pretty(&r["saves"])?),
+                (true, false) => println!("{}", serde_json::to_string_pretty(&r)?),
+                (false, true) => print!("{}", report::render_saves(&r)),
+                (false, false) => print!("{}", report::render_text(&r)),
             }
             Ok(())
         }

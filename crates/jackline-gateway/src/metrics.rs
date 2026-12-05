@@ -50,6 +50,9 @@ struct Inner {
     by_verdict: BTreeMap<String, u64>,
     cost_micros: u64,
     estimated_micros: u64,
+    refused_spend_micros: u64,
+    would_refuse_spend_micros: u64,
+    redactions: u64,
     overhead: Histogram,
     ttfb: Histogram,
 }
@@ -71,6 +74,20 @@ impl Metrics {
         if estimated {
             i.estimated_micros += micros;
         }
+    }
+
+    /// A call refused (or, in shadow, that would be) on budget: its worst case.
+    pub fn add_refused_spend(&self, micros: u64, shadow: bool) {
+        let mut i = self.inner.lock().expect("metrics lock");
+        if shadow {
+            i.would_refuse_spend_micros += micros;
+        } else {
+            i.refused_spend_micros += micros;
+        }
+    }
+
+    pub fn add_redactions(&self, n: u64) {
+        self.inner.lock().expect("metrics lock").redactions += n;
     }
 
     pub fn observe_overhead(&self, d: Duration) {
@@ -103,6 +120,17 @@ impl Metrics {
             out,
             "# HELP jackline_gateway_estimated_cost_usd_total Cost charged at the reservation because no usage was reported.\n# TYPE jackline_gateway_estimated_cost_usd_total counter\njackline_gateway_estimated_cost_usd_total {}",
             i.estimated_micros as f64 / 1e6
+        );
+        let _ = writeln!(
+            out,
+            "# HELP jackline_gateway_refused_spend_usd_total Worst-case cost of calls refused on budget (an upper bound on spend prevented).\n# TYPE jackline_gateway_refused_spend_usd_total counter\njackline_gateway_refused_spend_usd_total{{mode=\"enforce\"}} {}\njackline_gateway_refused_spend_usd_total{{mode=\"shadow\"}} {}",
+            i.refused_spend_micros as f64 / 1e6,
+            i.would_refuse_spend_micros as f64 / 1e6
+        );
+        let _ = writeln!(
+            out,
+            "# HELP jackline_gateway_redactions_total Pieces of personal data redacted before storage.\n# TYPE jackline_gateway_redactions_total counter\njackline_gateway_redactions_total {}",
+            i.redactions
         );
         i.overhead.render(
             &mut out,

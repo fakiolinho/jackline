@@ -6,6 +6,8 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ### Added
 
+- **What the guardrails stopped.** `jackline-gateway report` ends with the saves: calls refused over budget, with their worst-case cost (an upper bound on spend prevented), rate-limited calls, tool calls blocked in an untrusted context or outside the agent's permissions, personal data redacted, and the ten most recent incidents, with enforced and shadow-mode verdicts kept apart. `report --saves` prints only that, and `/metrics` adds `jackline_gateway_refused_spend_usd_total` and `jackline_gateway_redactions_total`. For library journals, `jackline saves` counts refusals by reason, denials at approval, irreversible actions not repeated after a crash, and runs that fail verification.
+
 - **Signed run heads.** Each journal keeps every run's head (its last entry's position and hash), written with the entries. With `JACKLINE_JOURNAL_KEY` set, heads are signed with a keyed BLAKE3 hash, so cutting a run short or rewriting its chain needs the key. The gateway's journal does the same. Journals written before keep loading without heads, unless a key is set.
 - **Competitors: AWS Greenlight,** compared with Jackline, and an assessment of reading Dogwood tool rules in the gateway (`docs/spec/dogwood-interop.md`).
 

@@ -103,6 +103,12 @@ pub struct Row {
     pub overhead_us: u64,
     pub ttfb_ms: Option<u64>,
     pub tool_verdict: Option<String>,
+    /// The limit hit, labels and policy, as JSON (see `Start::detail`).
+    pub detail: Option<String>,
+    /// Every checked tool call, as JSON.
+    pub tool_detail: Option<String>,
+    /// Personal data replaced before this call's payloads were stored.
+    pub redactions: u64,
 }
 
 impl Journal {
@@ -356,7 +362,8 @@ impl Journal {
         let mut stmt = conn.prepare(
             "SELECT id, run_id, seq, started_ms, finished_ms, scope, endpoint, model, mode, verdict,
                 reserved_micros, cost_micros, estimated, input_tokens, cached_tokens, output_tokens,
-                status, overhead_us, ttfb_ms, tool_verdict
+                status, overhead_us, ttfb_ms, tool_verdict, detail, tool_detail,
+                (SELECT COALESCE(SUM(redactions), 0) FROM payloads p WHERE p.call_id = calls.id)
              FROM calls WHERE started_ms >= ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map(params![since_ms as i64], |r| {
@@ -381,6 +388,9 @@ impl Journal {
                 overhead_us: r.get::<_, i64>(17)? as u64,
                 ttfb_ms: r.get::<_, Option<i64>>(18)?.map(|v| v as u64),
                 tool_verdict: r.get(19)?,
+                detail: r.get(20)?,
+                tool_detail: r.get(21)?,
+                redactions: r.get::<_, i64>(22)? as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

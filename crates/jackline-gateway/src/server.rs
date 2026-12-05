@@ -208,6 +208,7 @@ impl App {
     /// Redact and store a payload; a failure is logged, not fatal.
     fn store_payload(&self, call_id: i64, kind: &str, body: &[u8]) {
         let (text, redactions) = self.redactor.redact(&String::from_utf8_lossy(body));
+        self.metrics.add_redactions(redactions);
         if let Err(e) =
             self.journal
                 .store_payload(call_id, kind, text.as_bytes(), redactions, now_ms())
@@ -629,6 +630,13 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             None => ("ok".into(), r, None),
             Some(e) => {
                 detail.insert("exceeded".into(), exceeded_json(&e));
+                // What this call could have cost: how much a refusal kept from
+                // being spent, at most (for `report`'s saves).
+                let bound = amount_for(&app, price_key.as_deref(), input_bound, output_cap);
+                detail.insert("call_bound_micros".into(), json!(bound));
+                if !e.is_rate() {
+                    app.metrics.add_refused_spend(bound, shadow);
+                }
                 let kind = if e.is_rate() { "rate" } else { "budget" };
                 if shadow {
                     (format!("would_refuse_{kind}"), r, None)
