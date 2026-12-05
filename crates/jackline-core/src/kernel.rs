@@ -189,8 +189,21 @@ pub enum KernelError {
     UnknownApproval(String),
     #[error("no in-doubt call `{0}` in this run")]
     UnknownInDoubt(String),
+    /// The journal store found an edit the hash chain can't show: an
+    /// unknown field, a changed kind, or removed last entries.
+    #[error("the journal was edited: {0}")]
+    Tampered(String),
     #[error(transparent)]
-    Store(#[from] StoreError),
+    Store(StoreError),
+}
+
+impl From<StoreError> for KernelError {
+    fn from(e: StoreError) -> Self {
+        match e.tampered_detail() {
+            Some(detail) => KernelError::Tampered(detail.to_string()),
+            None => KernelError::Store(e),
+        }
+    }
 }
 
 /// What an effect may cost, as estimated by the host's adapter. The kernel

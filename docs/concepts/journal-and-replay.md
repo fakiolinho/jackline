@@ -83,8 +83,10 @@ _jackline.JournalTampered: the journal for run `quickstart-1` is damaged or was 
 
 Reading a tampered run raises `jl.JournalTampered`, and so does replaying or resuming it.
 
+Reading a run also catches fields added to an entry and entries removed from the end of a run. Set `JACKLINE_JOURNAL_KEY` to sign each run's head, so that cutting a run short or rewriting it needs the key too (see the [journal format](../reference/journal-format.md#signing-run-heads-with-a-journal-key)).
+
 !!! note "Tamper-evident, not tamper-proof"
-    The hash chain detects edits to a run's entries. It doesn't stop someone with write access from deleting the whole file, and it doesn't encrypt anything. The journal stores the full arguments and results of every call, including any personal or secret data they contain, so protect the file like the data in it.
+    Verification detects edits to a run's entries. It doesn't stop someone with write access from deleting a whole run or the whole file, and it doesn't encrypt anything. The journal stores the full arguments and results of every call, including any personal or secret data they contain, so protect the file like the data in it.
 
 ## Where journals live
 

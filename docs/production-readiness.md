@@ -20,7 +20,7 @@ Jackline is security software: a team trusts it to stop overspending and harmful
 | Gateway | On `main`, not yet released. Tested against fake providers and one real client library; never against the real OpenAI or Anthropic APIs. |
 | Security | No action-based attack got through on AgentDojo with a scripted hijacked model. No outside review or fuzzing yet. |
 | Utility | 35% of AgentDojo tasks complete under strict labels, against 90% undefended (Claude Haiku 5.5). |
-| Journal | Hash-chained and tamper-evident for edits, but it misses truncation and extra fields, isn't signed, and the gateway's journal is separate from the library's. |
+| Journal | Hash-chained; added fields, changed kinds and truncation are detected, and run heads can be signed with a journal key. A whole deleted run still can't be detected, the policy version isn't compared on resume, and the gateway's journal is separate from the library's. |
 | Stability | Pre-1.0: the API and the journal format may change. |
 
 ## What's left
@@ -37,8 +37,9 @@ Each workstream ends with an exit criterion that can be checked.
 
 ### 2. Journal integrity, before any format freeze
 
-- Detect truncation of a run's last entries (a signed or externally anchored run head).
-- Cover the whole entry in the hash, so an added field is detected.
+- ~~Detect truncation of a run's last entries~~ (done: run heads, signed with `JACKLINE_JOURNAL_KEY`).
+- ~~Detect fields added to an entry~~ (done, along with a changed `kind` column).
+- Anchor run heads outside the journal, so deleting a whole run is detected.
 - Compare the policy and the Jackline version on replay, not only `code_version` (guarantee G9).
 - Move the gateway onto the kernel's run journal, so one CLI and one format cover both.
 

@@ -9,6 +9,20 @@ use crate::entry::StoredEntry;
 #[error("journal store error: {0}")]
 pub struct StoreError(pub String);
 
+const TAMPERED: &str = "tampered: ";
+
+impl StoreError {
+    /// The store found evidence the journal was edited (not an I/O error).
+    pub fn tampered(detail: impl Into<String>) -> Self {
+        StoreError(format!("{TAMPERED}{}", detail.into()))
+    }
+
+    /// What was found, if this error reports tampering.
+    pub fn tampered_detail(&self) -> Option<&str> {
+        self.0.strip_prefix(TAMPERED)
+    }
+}
+
 pub trait JournalStore: Send + Sync {
     /// Append entries durably, all or nothing. Must not return until they
     /// would survive a crash (spec G6).
