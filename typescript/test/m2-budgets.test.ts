@@ -200,10 +200,12 @@ describe("sub-runs", () => {
 describe("deadlines, sizes and prices", () => {
   test("a call still running at the deadline is cut off", async () => {
     const db = tmpJournal();
+    let toolStarted = false;
     let aborted = false;
     const slowReport = jl.tool({ name: "slow_report", effect: "read_only" }, async (_, ctx) => {
+      toolStarted = true;
       ctx.signal.addEventListener("abort", () => (aborted = true));
-      await sleep(5_000);
+      await sleep(10_000);
       return "done";
     });
     const agent = async (run: jl.Run) => {
@@ -214,13 +216,37 @@ describe("deadlines, sizes and prices", () => {
         throw err;
       }
     };
+    // A budget long enough that a slow CI runner still reaches the call before
+    // the deadline (otherwise the kernel refuses it up front: the next test).
     const started = Date.now();
-    const live = await jl.start(agent, { budget: { seconds: 0.2 }, journal: db, runId: "r" });
+    const live = await jl.start(agent, { budget: { seconds: 1 }, journal: db, runId: "r" });
     expect(live.value).toBe("stopped");
-    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(toolStarted).toBe(true);
+    expect(Date.now() - started).toBeLessThan(5_000);
     expect(aborted).toBe(true);
     const replayed = await jl.replay(agent, "r", { journal: db });
     expect(replayed.value).toBe("stopped");
+  });
+
+  test("a call proposed after the deadline is refused without running", async () => {
+    const db = tmpJournal();
+    let toolStarted = false;
+    const report = jl.tool({ name: "report", effect: "read_only" }, () => {
+      toolStarted = true;
+      return "done";
+    });
+    const agent = async (run: jl.Run) => {
+      await sleep(50);
+      try {
+        await run.call(report);
+      } catch (err) {
+        if (err instanceof jl.DeadlineExceeded) return "stopped";
+        throw err;
+      }
+    };
+    const live = await jl.start(agent, { budget: { seconds: 0.01 }, journal: db, runId: "r" });
+    expect(live.value).toBe("stopped");
+    expect(toolStarted).toBe(false);
   });
 
   test("a tool's own TimeoutError is not mistaken for the deadline", async () => {
