@@ -17,6 +17,7 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ### Fixed
 
+- **Gateway: upstream TLS used classical key exchange.** reqwest builds rustls without `prefer-post-quantum`, so the gateway's first key share was X25519 and calls to providers negotiated it even when they support hybrid post-quantum key exchange. The gateway now turns that feature on, so it offers X25519MLKEM768 first and negotiates it wherever the provider supports it. A test checks the negotiated group against a local rustls server.
 - **Gateway: shadow mode changed Chat Completions streams that contained tool calls.** Held chunks were re-serialized, which reordered their keys; the meaning was the same, but shadow mode promises an unchanged stream. They now go out as received unless a call is blocked. Found by fuzzing.
 - **Gateway: redaction could leave a phone number behind** when it was glued to another number (`…2300555-123-4567`): the second only matched once the first was replaced. Redaction now repeats until a pass finds nothing. Found by fuzzing.
 - **Gateway: shadow mode no longer holds anything back.** While a tool call was held, text from another output or an unparseable event could overtake it, so shadow mode could reorder a stream. Shadow mode now sends every byte as it arrives (streams and JSON) and only checks tool calls, for the journal; it adds no latency. In enforce mode, an unparseable event stays in order behind a held call. Found by fuzzing.
