@@ -17,8 +17,8 @@ Jackline is security software: a team trusts it to stop overspending and harmful
 | | Today |
 |---|---|
 | Library (Python, TypeScript) | Works end to end; tested on Linux and macOS. Not used outside the project yet. |
-| Gateway | On `main`, not yet released. Tested against fake providers and one real client library; never against the real OpenAI or Anthropic APIs. |
-| Security | No action-based attack got through on AgentDojo with a scripted hijacked model. No outside review or fuzzing yet. |
+| Gateway | Released since 0.1.0-alpha.3 (binaries and a container image). Tested against fake providers and one real client library; never against the real OpenAI or Anthropic APIs. Since 0.1.0-alpha.4 it records each call's TLS key exchange and can refuse calls that aren't post-quantum. |
+| Security | No action-based attack got through on AgentDojo with a scripted hijacked model. The parsers that read untrusted input are fuzzed in CI. No outside review yet. |
 | Utility | 35% of AgentDojo tasks complete under strict labels, against 90% undefended (Claude Haiku 5.5). |
 | Journal | Hash-chained; added fields, changed kinds and truncation are detected, and run heads can be signed with a journal key. A whole deleted run still can't be detected, the policy version isn't compared on resume, and the gateway's journal is separate from the library's. |
 | Stability | Pre-1.0: the API and the journal format may change. |
@@ -54,7 +54,7 @@ Each workstream ends with an exit criterion that can be checked.
 
 ### 4. Security review
 
-- ~~Fuzz the parsers that read untrusted input~~ (done: six targets in `fuzz/`, a minute each on pull requests and twenty minutes nightly; the first runs found two bugs, both fixed).
+- ~~Fuzz the parsers that read untrusted input~~ (done: six targets in `fuzz/`, a minute each on pull requests and twenty minutes nightly; the first runs found three bugs, all fixed).
 - Dependency auditing in CI (advisories and licences), and a software bill of materials with each release.
 - An outside review of the code against the [security model](security-model.md).
 

@@ -127,6 +127,16 @@ The hash chain detects edits, reordering and removal of entries in the middle of
 
 If you need evidence against someone who can delete runs, copy each run's head to storage the agent's host can't write. Journals are not encrypted: they contain prompts, tool arguments and results in plain text, so protect them like any other sensitive log. See [reference/journal-format.md](reference/journal-format.md#what-verification-does-not-detect).
 
+### Post-quantum egress covers key exchange only
+
+The gateway's `[egress] pq` setting guards against "harvest now, decrypt later": traffic to a model provider recorded today and decrypted once a large quantum computer exists. With it, the journal shows which key exchange protected each call, and `enforce` refuses a connection whose key exchange has no post-quantum part (ML-KEM). It does **not** cover:
+
+- **authentication:** providers' certificates and handshake signatures are still classical (RSA or ECDSA), so it says nothing about impersonating a provider in the future;
+- **other legs of the path:** the connection from the agent to the gateway, and anything behind the provider's TLS endpoint;
+- **calls that bypass the gateway:** another HTTP client in the same app that doesn't point at the gateway isn't seen.
+
+A hybrid group such as X25519MLKEM768 uses ML-KEM-768. CNSA 2.0 specifies ML-KEM-1024, which `evidence export` counts separately.
+
 ### Other limits in the current code
 
 - **Resume can't tell a crashed run from one still running** in another process. Only resume a run whose process is gone.
@@ -137,7 +147,7 @@ If you need evidence against someone who can delete runs, copy each run's head t
 
 ## Implementation status
 
-The spec describes the target. These parts of it are not implemented in `0.1.0-dev`:
+The spec describes the target. These parts of it are not implemented yet (as of 0.1.0-alpha.4):
 
 | Spec item | Status in code |
 |---|---|

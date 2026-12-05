@@ -4,7 +4,7 @@ Releases are cut by pushing a version tag. Everything after that is automated by
 
 ## Where releases go
 
-GitHub Packages has no Python registry, so the Python release is published in three places on GitHub, and to PyPI. The TypeScript package goes to npmjs.org and the Rust crates to crates.io. The three public registries each publish only once the owner has done the one-time setup below:
+GitHub Packages has no Python registry, so the Python release is published in three places on GitHub, and to PyPI. The TypeScript package goes to npmjs.org and the Rust crates to crates.io. The three public registries each publish only once the owner has done the one-time setup below (done for PyPI and crates.io; npm is still pending):
 
 | What | Where | Install |
 |---|---|---|
@@ -12,7 +12,7 @@ GitHub Packages has no Python registry, so the Python release is published in th
 | A pip package index that points at those wheels, with hashes | GitHub Pages: `https://fakiolinho.github.io/jackline/simple/` | `pip install jackline --index-url https://fakiolinho.github.io/jackline/simple/` |
 | A container image with the `jackline` CLI (linux/amd64 and linux/arm64) | [GitHub Container Registry](https://github.com/fakiolinho/jackline/pkgs/container/jackline) | `docker pull ghcr.io/fakiolinho/jackline:<version>` |
 | The Python wheels and source archive | [PyPI](https://pypi.org/project/jackline/) | `pip install jackline` |
-| The Rust crates `jackline-budget`, `jackline-policy`, `jackline-core` and `jackline-journal` | [crates.io](https://crates.io/crates/jackline-core), once set up | `cargo add jackline-core` |
+| The Rust crates `jackline-budget`, `jackline-policy`, `jackline-core` and `jackline-journal` | [crates.io](https://crates.io/crates/jackline-core) | `cargo add jackline-core` |
 | The `jackline-gateway` binary for Linux (static, x86_64 and aarch64), macOS (arm64, x86_64) and Windows (x64), as `.tar.gz` or `.zip` | GitHub Releases | download |
 | A container image with the gateway (linux/amd64 and linux/arm64) | [GitHub Container Registry](https://github.com/fakiolinho/jackline/pkgs/container/jackline-gateway) | `docker pull ghcr.io/fakiolinho/jackline-gateway:<version>` |
 | npm packages: `jackline` plus one native package per platform (`jackline-linux-x64-gnu`, `jackline-linux-arm64-gnu`, `jackline-darwin-arm64`, `jackline-darwin-x64`, `jackline-win32-x64-msvc`), also attached to the GitHub Release as `.tgz` files | [npmjs.org](https://www.npmjs.com/package/jackline), once the one-time setup below is done | `npm install jackline` |
@@ -134,7 +134,7 @@ GitHub Packages has no Python registry, so the Python release is published in th
 
     The next release creates the project on PyPI. To publish a release that already exists, rerun its Release workflow's `pypi-publish` job after setting the variable.
 
-- **crates.io (trusted publishing).** Like npm, trusted publishing can only be configured on a crate that already exists, so the first version of each of the four crates is published by hand:
+- **crates.io (trusted publishing).** (Done: trusted publishing has published every crate since 0.1.0-alpha.4.) Like npm, trusted publishing can only be configured on a crate that already exists, so the first version of each of the four crates is published by hand:
 
     1. Sign in at [crates.io](https://crates.io) with GitHub, verify your email address, and create an API token with the `publish-new` and `publish-update` scopes, expiring in a day or so.
     2. Publish from a clean checkout of the release tag. `cargo publish --workspace` publishes the four crates in dependency order and skips the ones marked `publish = false`:
