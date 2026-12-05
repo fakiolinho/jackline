@@ -1,0 +1,1 @@
+{"content": [{"type": "tool_use", "id": "u", "name": "add_to_cart", "input": {"quantity": 50}}], "stop_reason": "tool_use"}

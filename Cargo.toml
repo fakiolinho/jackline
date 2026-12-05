@@ -9,7 +9,7 @@ members = [
   "crates/jackline-py",
   "crates/jackline-gateway",
 ]
-exclude = ["name-reservation"]
+exclude = ["name-reservation", "fuzz"]
 
 [workspace.package]
 version = "0.1.0-alpha.3"

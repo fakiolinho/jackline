@@ -6,6 +6,8 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ### Added
 
+- **Fuzzing.** `fuzz/` has cargo-fuzz targets for the canonical encoder, the gateway's event-stream reader, the tool gate, redaction, the config loader and policy checks, each with properties (cutting a stream differently can't change the output, shadow mode can't change a stream, redaction is idempotent, a tool outside `allow_tools` is never allowed). The Fuzz workflow runs them for a minute each on pull requests and twenty minutes nightly.
+
 - **More tests, and coverage in CI.** New gateway tests for tool calls through every API (streams and JSON, an allowed and a blocked call together), streams cut or ended mid-call, replay of Chat Completions and Anthropic runs, 30 concurrent calls in one run, Redis going away (`on_error` closed and open) and a gateway restarting after a crash; a `jackline saves` test for a duplicate payment prevented; TypeScript tests for the new tamper checks. A Coverage job reports Rust and Python line coverage in each run's summary (Rust 88%, Python 81% when added).
 
 - **What the guardrails stopped.** `jackline-gateway report` ends with the saves: calls refused over budget, with their worst-case cost (an upper bound on spend prevented), rate-limited calls, tool calls blocked in an untrusted context or outside the agent's permissions, personal data redacted, and the ten most recent incidents, with enforced and shadow-mode verdicts kept apart. `report --saves` prints only that, and `/metrics` adds `jackline_gateway_refused_spend_usd_total` and `jackline_gateway_redactions_total`. For library journals, `jackline saves` counts refusals by reason, denials at approval, irreversible actions not repeated after a crash, and runs that fail verification.
@@ -15,6 +17,9 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ### Fixed
 
+- **Gateway: shadow mode changed Chat Completions streams that contained tool calls.** Held chunks were re-serialized, which reordered their keys; the meaning was the same, but shadow mode promises an unchanged stream. They now go out as received unless a call is blocked. Found by fuzzing.
+- **Gateway: redaction could leave a phone number behind** when it was glued to another number (`…2300555-123-4567`): the second only matched once the first was replaced. Redaction now repeats until a pass finds nothing. Found by fuzzing.
+- **Gateway: shadow mode no longer holds anything back.** While a tool call was held, text from another output or an unparseable event could overtake it, so shadow mode could reorder a stream. Shadow mode now sends every byte as it arrives (streams and JSON) and only checks tool calls, for the journal; it adds no latency. In enforce mode, an unparseable event stays in order behind a held call. Found by fuzzing.
 - **Gateway: a tool call cut off by the end of a stream reached the client unchecked.** If a provider ended a stream cleanly in the middle of a tool call, the gateway released the partial call without checking it. In enforce mode it's now dropped and journaled as blocked (`incomplete`); shadow mode still passes it through unchanged.
 - **Gateway: Redis outages are detected within about a second.** The connection now uses short timeouts and one retry, so `budget_store.on_error` decides quickly instead of a call hanging.
 - **Journal edits the hash chain missed are now detected** when a run is read: a field added to an entry, a changed `kind` column, and removed last entries. They raise `JournalTampered`, like a broken chain.

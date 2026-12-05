@@ -1,0 +1,1 @@
+{"output": [{"type": "function_call", "id": "fc1", "call_id": "c1", "name": "add_to_cart", "arguments": "{\"quantity\":2}", "status": "completed"}], "usage": {"input_tokens": 1, "output_tokens": 1}}

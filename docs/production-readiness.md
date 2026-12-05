@@ -54,7 +54,7 @@ Each workstream ends with an exit criterion that can be checked.
 
 ### 4. Security review
 
-- Fuzz the parsers that read untrusted input: the canonical encoder, the gateway's event-stream reader, the tool gate, redaction, and the policy file loader.
+- ~~Fuzz the parsers that read untrusted input~~ (done: six targets in `fuzz/`, a minute each on pull requests and twenty minutes nightly; the first runs found two bugs, both fixed).
 - Dependency auditing in CI (advisories and licences), and a software bill of materials with each release.
 - An outside review of the code against the [security model](security-model.md).
 

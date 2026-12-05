@@ -1,0 +1,61 @@
+# Fuzzes the code that reads untrusted input (see fuzz/). A minute per target
+# on pull requests that touch the crates; twenty minutes per target nightly,
+# keeping the corpus between nightly runs. Not part of "All checks passed":
+# a finding fails this workflow and uploads the input that triggered it.
+name: Fuzz
+
+on:
+  pull_request:
+    paths:
+      - crates/**
+      - fuzz/**
+      - .github/workflows/fuzz.yml
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [canonical, stream_watcher, tool_gate, redaction, config, policy]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Restore the corpus
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v5
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        working-directory: fuzz
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+          SECONDS_TO_RUN: ${{ github.event_name == 'pull_request' && '60' || '1200' }}
+        run: |
+          mkdir -p "corpus/$FUZZ_TARGET"
+          # The prebuilt cargo-fuzz is a musl binary and would default to
+          # building for musl, which the sanitizer doesn't support.
+          cargo fuzz run "$FUZZ_TARGET" -O --target x86_64-unknown-linux-gnu \
+            "corpus/$FUZZ_TARGET" "seeds/$FUZZ_TARGET" -- \
+            -max_total_time="$SECONDS_TO_RUN" -rss_limit_mb=2048 -timeout=10
+      - name: Upload the failing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-finding-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
