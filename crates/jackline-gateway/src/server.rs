@@ -27,17 +27,18 @@ use crate::scope::Scope;
 /// The client builder for upstream (provider) calls. Its TLS offers hybrid
 /// post-quantum key exchange (X25519MLKEM768) first: the crate enables
 /// rustls's `prefer-post-quantum` feature, which reqwest leaves off. Each
-/// connection's key exchange is recorded in `egress`, which refuses
-/// connections that aren't post-quantum if it is set to.
+/// connection's key exchange is recorded in `egress`; with `refuse`, a
+/// connection that isn't post-quantum is refused before anything is sent.
 pub fn upstream_client(
     timeout: Duration,
     egress: Arc<Egress>,
+    refuse: bool,
     ca_file: Option<&std::path::Path>,
 ) -> anyhow::Result<reqwest::ClientBuilder> {
     Ok(reqwest::Client::builder()
         .tls_backend_preconfigured(crate::egress::tls_config(ca_file)?)
         .tls_info(true)
-        .connector_layer(EgressLayer(egress))
+        .connector_layer(EgressLayer { egress, refuse })
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10)))
 }
@@ -49,7 +50,11 @@ pub struct App {
     pub metrics: Metrics,
     /// The key exchange of each upstream connection.
     pub egress: Arc<Egress>,
+    /// Upstream calls in the config's mode. With `[egress] pq = "enforce"` on
+    /// an enforcing gateway, it refuses connections that aren't post-quantum.
     client: reqwest::Client,
+    /// Upstream calls in shadow mode: it records, and never refuses.
+    shadow_client: reqwest::Client,
     upstream_key: String,
     anthropic_key: Option<String>,
     gateway_keys: Vec<blake3::Hash>,
@@ -177,22 +182,27 @@ impl App {
                 BudgetStore::Redis(redis)
             }
         };
-        // Refusing changes traffic, so shadow mode only records would-refuse.
-        let egress = Arc::new(Egress::new(
-            config.egress.pq == PqMode::Enforce && config.mode == Mode::Enforce,
-        ));
-        let client = upstream_client(
-            Duration::from_secs(config.upstream.timeout_seconds),
-            egress.clone(),
-            config.egress.ca_file.as_deref(),
-        )?
-        .build()?;
+        // Refusing changes traffic, so shadow mode (the config's, or a
+        // request's `X-Jackline-Mode: shadow`) only records would-refuse.
+        let egress = Arc::new(Egress::new());
+        let build = |refuse: bool| -> anyhow::Result<reqwest::Client> {
+            Ok(upstream_client(
+                Duration::from_secs(config.upstream.timeout_seconds),
+                egress.clone(),
+                refuse,
+                config.egress.ca_file.as_deref(),
+            )?
+            .build()?)
+        };
+        let client = build(config.egress.pq == PqMode::Enforce && config.mode == Mode::Enforce)?;
+        let shadow_client = build(false)?;
         Ok(Arc::new(App {
             metrics: Metrics::default(),
             egress,
             budgets,
             journal,
             client,
+            shadow_client,
             upstream_key,
             anthropic_key,
             gateway_keys,
@@ -852,8 +862,12 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             None => host,
         })
     });
-    let mut upstream = app
-        .client
+    let client = if mode == Mode::Shadow {
+        &app.shadow_client
+    } else {
+        &app.client
+    };
+    let mut upstream = client
         .request(parts.method.clone(), &url)
         .body(forward_body);
     upstream = match anthropic_key {

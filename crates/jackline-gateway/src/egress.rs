@@ -124,16 +124,13 @@ pub fn refusal<'a>(e: &'a (dyn std::error::Error + 'static)) -> Option<&'a NotPq
 const MAX_CONNECTIONS: usize = 4096;
 
 pub struct Egress {
-    /// Refuse connections that aren't post-quantum.
-    refuse: bool,
     conns: Mutex<HashMap<(SocketAddr, SocketAddr), (Tls, u64)>>,
     next: AtomicU64,
 }
 
 impl Egress {
-    pub fn new(refuse: bool) -> Self {
+    pub fn new() -> Self {
         Egress {
-            refuse,
             conns: Mutex::new(HashMap::new()),
             next: AtomicU64::new(0),
         }
@@ -287,16 +284,29 @@ pub fn tls_config(ca_file: Option<&Path>) -> Result<rustls::ClientConfig> {
     Ok(config)
 }
 
-/// Adds `EgressConnector` to reqwest's connector.
+impl Default for Egress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Adds `EgressConnector` to reqwest's connector. Clients that share an
+/// `Egress` share its record of connections; each decides for itself whether
+/// to refuse, so an enforcing gateway can still send a shadow request.
 #[derive(Clone)]
-pub struct EgressLayer(pub Arc<Egress>);
+pub struct EgressLayer {
+    pub egress: Arc<Egress>,
+    /// Refuse connections that aren't post-quantum.
+    pub refuse: bool,
+}
 
 impl<S> tower_layer::Layer<S> for EgressLayer {
     type Service = EgressConnector<S>;
     fn layer(&self, inner: S) -> Self::Service {
         EgressConnector {
             inner,
-            egress: self.0.clone(),
+            egress: self.egress.clone(),
+            refuse: self.refuse,
         }
     }
 }
@@ -307,6 +317,7 @@ impl<S> tower_layer::Layer<S> for EgressLayer {
 pub struct EgressConnector<S> {
     inner: S,
     egress: Arc<Egress>,
+    refuse: bool,
 }
 
 impl<S, R> tower_service::Service<R> for EgressConnector<S>
@@ -328,6 +339,7 @@ where
         let slot = Arc::new(Mutex::new(None));
         let connecting = NEGOTIATED.scope(slot.clone(), self.inner.call(req));
         let egress = self.egress.clone();
+        let refuse = self.refuse;
         Box::pin(async move {
             let conn = connecting.await.map_err(Into::into)?;
             let mut extras = http::Extensions::new();
@@ -352,7 +364,7 @@ where
                     pq: group.is_some_and(is_pq),
                 },
             };
-            if egress.refuse && !tls.pq {
+            if refuse && !tls.pq {
                 // Dropping the connection sends nothing on it.
                 return Err(Box::new(NotPq { tls }) as BoxError);
             }
@@ -384,7 +396,7 @@ mod tests {
 
     #[test]
     fn a_reused_address_gets_the_new_connections_tls() {
-        let e = Egress::new(false);
+        let e = Egress::new();
         let key: (SocketAddr, SocketAddr) = (
             "127.0.0.1:5000".parse().unwrap(),
             "10.0.0.1:443".parse().unwrap(),
@@ -402,7 +414,7 @@ mod tests {
 
     #[test]
     fn old_connections_are_forgotten_past_the_limit() {
-        let e = Egress::new(false);
+        let e = Egress::new();
         let tls = Tls {
             version: None,
             group: None,

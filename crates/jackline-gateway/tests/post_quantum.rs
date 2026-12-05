@@ -148,8 +148,16 @@ async fn tls_gateway(name: &str, mode: &str, pq: &str, up: &Upstream) -> Gateway
 
 impl Gateway {
     async fn call(&self) -> (u16, Value) {
-        let r = reqwest::Client::new()
-            .post(format!("http://{}/v1/responses", self.addr))
+        self.call_in(None).await
+    }
+
+    /// A call, with `X-Jackline-Mode` set to `mode` if given.
+    async fn call_in(&self, mode: Option<&str>) -> (u16, Value) {
+        let mut req = reqwest::Client::new().post(format!("http://{}/v1/responses", self.addr));
+        if let Some(m) = mode {
+            req = req.header("x-jackline-mode", m);
+        }
+        let r = req
             .bearer_auth(KEY)
             .header("x-jackline-scope", "p/agent:1")
             .header("x-jackline-run", "run-1")
@@ -274,6 +282,20 @@ async fn enforce_in_shadow_mode_only_records_would_refuse() {
         saves["would_have_in_shadow"]["calls_over_non_post_quantum_tls"],
         1
     );
+}
+
+#[tokio::test]
+async fn a_shadow_request_on_an_enforcing_gateway_is_only_recorded() {
+    let up = tls_upstream("shadow-header", classical_only()).await;
+    let gw = tls_gateway("shadow-header", "enforce", "enforce", &up).await;
+    // `X-Jackline-Mode: shadow` turns this request to shadow: it goes through.
+    assert_eq!(gw.call_in(Some("shadow")).await.0, 200);
+    assert_eq!(up.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(gw.rows()[0].egress.as_deref(), Some("would_refuse_not_pq"));
+    // The next request, without the header, is still refused.
+    assert_eq!(gw.call().await.0, 502);
+    assert_eq!(up.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(gw.rows()[1].egress.as_deref(), Some("refused_not_pq"));
 }
 
 #[tokio::test]
