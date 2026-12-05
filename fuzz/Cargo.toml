@@ -1,0 +1,64 @@
+# Fuzz targets for the code that reads untrusted input. Run with
+#   cargo +nightly fuzz run <target>
+# (needs `cargo install cargo-fuzz`). Kept out of the main workspace.
+[package]
+name = "jackline-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+toml = "1.2.3"
+jackline-core = { path = "../crates/jackline-core" }
+jackline-gateway = { path = "../crates/jackline-gateway" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "canonical"
+path = "fuzz_targets/canonical.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_watcher"
+path = "fuzz_targets/stream_watcher.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tool_gate"
+path = "fuzz_targets/tool_gate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redaction"
+path = "fuzz_targets/redaction.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false

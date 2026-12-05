@@ -101,7 +101,24 @@ impl Redactor {
 
     /// Replace every match with `[redacted:<name>]`. Returns the text and
     /// how many matches were replaced.
+    ///
+    /// Passes repeat until one finds nothing: a replacement can expose a
+    /// match next to it that a word boundary hid (`…4567555-123-4567`).
     pub fn redact(&self, text: &str) -> (String, u64) {
+        let mut out = text.to_string();
+        let mut count = 0;
+        for _ in 0..8 {
+            let (next, n) = self.pass(&out);
+            out = next;
+            count += n;
+            if n == 0 {
+                break;
+            }
+        }
+        (out, count)
+    }
+
+    fn pass(&self, text: &str) -> (String, u64) {
         let mut out = text.to_string();
         let mut count = 0;
         for rule in &self.rules {
@@ -192,6 +209,20 @@ mod tests {
         assert!(out.contains("[redacted:email]") && out.contains("[redacted:phone]"));
         assert!(out.contains("[redacted:iban]") && out.contains("[redacted:card]"));
         assert!(!out.contains("maria") && !out.contains("4111"));
+    }
+
+    #[test]
+    fn a_number_glued_to_another_is_still_redacted() {
+        // Found by fuzzing: after the first number is replaced, the one glued
+        // to it gains a word boundary and matches; one pass used to leave it.
+        let input = "or +15 210000 000 0001 2300555-123-4567";
+        let (out, _) = r().redact(input);
+        assert!(!out.contains("555"), "{out}");
+        assert_eq!(
+            r().redact(&out),
+            (out.clone(), 0),
+            "redacting again changes nothing"
+        );
     }
 
     #[test]

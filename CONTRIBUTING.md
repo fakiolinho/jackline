@@ -57,6 +57,18 @@ Rebuild the extension with `maturin develop --uv` after changing anything under 
 
 The Rust tests exclude `jackline-py`, because that crate is a Python extension and can't link on its own. It's covered by the Python tests.
 
+Some gateway tests need Redis; they're skipped unless `JACKLINE_TEST_REDIS_URL` is set (for example `docker run -d -p 6379:6379 redis:7-alpine` and `JACKLINE_TEST_REDIS_URL=redis://127.0.0.1:6379`). CI also reports line coverage in the Coverage job's summary.
+
+### Fuzzing
+
+`fuzz/` has fuzz targets for the code that reads untrusted input: the canonical encoder, the gateway's event-stream reader, the tool gate, redaction, the config loader and policy checks. Each checks properties, not only that nothing panics. For example, the output can't depend on how a stream was cut, shadow mode can't change a stream, and redacting twice can't find more. They need a nightly toolchain and `cargo install cargo-fuzz`:
+
+```bash
+cd fuzz && cargo +nightly fuzz run tool_gate -O corpus/tool_gate seeds/tool_gate -- -max_total_time=60
+```
+
+The Fuzz workflow runs each target for a minute on pull requests that touch the crates, and for twenty minutes nightly. If it finds something, add the input under `fuzz/seeds/<target>/` and a regular unit test for the fix.
+
 To preview the docs while you edit them:
 
 ```bash

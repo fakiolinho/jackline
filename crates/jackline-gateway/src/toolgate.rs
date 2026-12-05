@@ -61,7 +61,8 @@ pub struct ToolGate {
     blocked_ids: HashSet<String>,
     allowed: usize,
     // Chat Completions: held chunks and the calls they build, by choice.
-    chat_held: Vec<Value>,
+    /// Held chunks: their bytes as received, and parsed.
+    chat_held: Vec<(Vec<u8>, Value)>,
     chat_calls: BTreeMap<(u64, u64), ChatCall>,
     pub findings: Vec<Finding>,
 }
@@ -160,10 +161,17 @@ impl ToolGate {
     }
 
     /// The bytes to send now for a chunk from the provider.
+    ///
+    /// In shadow mode nothing is held or changed: every chunk goes out as it
+    /// arrives, and the tool calls in it are only checked, for the journal.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
         if !self.sse {
             self.json.extend_from_slice(chunk);
-            return Vec::new();
+            return if self.enforce {
+                Vec::new()
+            } else {
+                chunk.to_vec()
+            };
         }
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
@@ -171,37 +179,41 @@ impl ToolGate {
             let raw: Vec<u8> = self.buf.drain(..end).collect();
             out.extend(self.event(raw));
         }
-        out
+        if self.enforce {
+            out
+        } else {
+            chunk.to_vec()
+        }
     }
 
     /// The bytes still to send when the provider's response ends.
     pub fn finish(&mut self) -> Vec<u8> {
         if !self.sse {
             let json = std::mem::take(&mut self.json);
-            return match serde_json::from_slice::<Value>(&json) {
+            let rewritten = match serde_json::from_slice::<Value>(&json) {
                 Ok(mut v) => {
                     self.rewrite_json(&mut v);
                     v.to_string().into_bytes()
                 }
                 Err(_) => json,
             };
+            // Shadow mode already sent the body as it came.
+            return if self.enforce { rewritten } else { Vec::new() };
+        }
+        if !self.enforce {
+            // Everything was sent as it came; only checks were made.
+            self.buf.clear();
+            self.held.clear();
+            self.chat_held.clear();
+            self.chat_calls.clear();
+            return Vec::new();
         }
         // The stream ended while a tool call was still incomplete. It was
-        // never checked, so in enforce mode it's dropped, not released;
-        // shadow mode never changes a response, so it passes there.
+        // never checked, so it's dropped, not released.
         let mut out = std::mem::take(&mut self.buf);
         let held = std::mem::take(&mut self.held);
         let chat_held = std::mem::take(&mut self.chat_held);
         let chat_calls = std::mem::take(&mut self.chat_calls);
-        if !self.enforce {
-            for (_, item) in held {
-                out.extend(item.events.concat());
-            }
-            for chunk in chat_held {
-                out.extend(sse_event(None, &chunk));
-            }
-            return out;
-        }
         let incomplete = |tool: &str| Finding {
             call_id: String::new(),
             tool: tool.to_string(),
@@ -231,7 +243,7 @@ impl ToolGate {
         for call in chat_calls.values() {
             self.findings.push(incomplete(&call.name));
         }
-        for mut chunk in chat_held {
+        for (_, mut chunk) in chat_held {
             strip_chat_calls(&mut chunk, &keys);
             if chunk_has_content(&chunk) {
                 out.extend(sse_event(None, &chunk));
@@ -242,7 +254,18 @@ impl ToolGate {
 
     fn event(&mut self, raw: Vec<u8>) -> Vec<u8> {
         let (name, data) = parse_event(&raw);
-        let Some(data) = data else { return raw };
+        let Some(data) = data else {
+            // An event that isn't JSON stays in order behind a held call.
+            if let Some((_, item)) = self.held.iter_mut().next_back() {
+                item.events.push(raw);
+                return Vec::new();
+            }
+            if !self.chat_held.is_empty() {
+                self.chat_held.push((raw, Value::Null));
+                return Vec::new();
+            }
+            return raw;
+        };
         match self.endpoint {
             Endpoint::Responses => self.responses_event(raw, name, data),
             Endpoint::Messages => self.messages_event(raw, data),
@@ -441,7 +464,7 @@ impl ToolGate {
                     }
                 }
             }
-            self.chat_held.push(data.clone());
+            self.chat_held.push((raw.clone(), data.clone()));
             if !finishing {
                 return Vec::new();
             }
@@ -470,11 +493,17 @@ impl ToolGate {
             // The finishing chunk was held too; it goes out last, below.
             held.pop();
         }
-        let template = held.first().cloned().unwrap_or_else(|| data.clone());
-        for mut chunk in held {
-            if !blocked.is_empty() {
-                strip_chat_calls(&mut chunk, &blocked);
+        let template = held
+            .first()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| data.clone());
+        for (raw_chunk, mut chunk) in held {
+            if blocked.is_empty() {
+                // Nothing blocked: the chunk goes out exactly as it came.
+                out.extend(raw_chunk);
+                continue;
             }
+            strip_chat_calls(&mut chunk, &blocked);
             if chunk_has_content(&chunk) {
                 out.extend(sse_event(None, &chunk));
             }
@@ -900,6 +929,21 @@ mod tests {
         assert!(out.contains("BLOCKED delete_store"));
         assert!(out.contains(r#""finish_reason":"stop""#));
         assert!(out.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn shadow_mode_passes_a_chat_stream_byte_for_byte() {
+        // Found by fuzzing: held chunks used to be re-serialized, which
+        // reordered their keys. Key order here isn't serde's.
+        let stream = concat!(
+            "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"id\":\"t1\",\"function\":{\"name\":\"wipe\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut g = gate(Endpoint::ChatCompletions, false, true, &[]);
+        let out = feed_all(&mut g, &[stream.as_bytes().to_vec()]);
+        assert_eq!(out, stream);
+        assert_eq!(g.verdict().as_deref(), Some("would_block_tool"));
     }
 
     #[test]

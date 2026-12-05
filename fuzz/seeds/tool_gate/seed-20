@@ -1,0 +1,1 @@
+{"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "delete_store", "arguments": "{}"}}]}}]}

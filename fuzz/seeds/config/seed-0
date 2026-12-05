@@ -1,0 +1,17 @@
+journal = "j.db"
+mode = "enforce"
+[upstream]
+base_url = "https://api.openai.com/v1"
+[prices."gpt-5.5"]
+input = 1.25
+output = 10.0
+[[budget]]
+scope = "platform/org:*"
+usd_per_day = 2
+[policy.p]
+allow_tools = ["a"]
+[policy.p.tool.a]
+args.n = { at_most = 3 }
+[[payloads]]
+scope = "platform"
+mode = "full"
