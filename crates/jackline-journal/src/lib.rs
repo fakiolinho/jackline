@@ -4,15 +4,27 @@
 //! chain covers its canonical encoding (see `jackline_core::entry`).
 //! WAL mode with `synchronous=FULL`, so an appended intent survives a crash
 //! before the host is allowed to act (spec G6).
+//!
+//! Reading a run also checks two things the hash chain can't:
+//!
+//! - **Unknown fields.** A field in a stored body that its entry type doesn't
+//!   have would be dropped when parsing, so the chain wouldn't notice it. It
+//!   is reported as an edit (or a journal written by a newer Jackline).
+//! - **Truncation.** Each run's head (its last entry's position and hash) is
+//!   kept in `heads`, written with the entries, and signed when a journal key
+//!   is set (see `jackline_core::seal`).
 
 use std::path::Path;
 use std::sync::Mutex;
 
+use jackline_core::seal;
 use jackline_core::{Entry, JournalStore, StoreError, StoredEntry};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
 
 pub struct SqliteStore {
     conn: Mutex<Connection>,
+    key: Option<[u8; 32]>,
 }
 
 fn err(e: impl std::fmt::Display) -> StoreError {
@@ -20,16 +32,28 @@ fn err(e: impl std::fmt::Display) -> StoreError {
 }
 
 impl SqliteStore {
+    /// Open a journal file. Run heads are signed with the journal key in
+    /// `JACKLINE_JOURNAL_KEY`, if it is set.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_with_key(path, seal::key_from_env())
+    }
+
+    pub fn open_with_key(
+        path: impl AsRef<Path>,
+        key: Option<[u8; 32]>,
+    ) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(err)?;
-        Self::init(conn)
+        Self::init(conn, key)
     }
 
     pub fn in_memory() -> Result<Self, StoreError> {
-        Self::init(Connection::open_in_memory().map_err(err)?)
+        Self::init(
+            Connection::open_in_memory().map_err(err)?,
+            seal::key_from_env(),
+        )
     }
 
-    fn init(conn: Connection) -> Result<Self, StoreError> {
+    fn init(conn: Connection, key: Option<[u8; 32]>) -> Result<Self, StoreError> {
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(err)?;
         conn.pragma_update(None, "synchronous", "FULL")
@@ -44,13 +68,45 @@ impl SqliteStore {
                 body      TEXT    NOT NULL,
                 PRIMARY KEY (run_id, seq)
              );
+             CREATE TABLE IF NOT EXISTS heads (
+                run_id    TEXT    PRIMARY KEY,
+                seq       INTEGER NOT NULL,
+                hash      BLOB    NOT NULL,
+                mac       BLOB
+             );
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              INSERT OR IGNORE INTO meta (key, value) VALUES ('format_version', '1');",
         )
         .map_err(err)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            key,
         })
+    }
+}
+
+/// The path of the first field in `stored` that `known` (the same entry
+/// serialized again) doesn't have. Fields missing from `stored` are fine:
+/// older journals don't have newer optional fields.
+fn unknown_field(stored: &Value, known: &Value, path: &str) -> Option<String> {
+    match (stored, known) {
+        (Value::Object(s), Value::Object(k)) => s.iter().find_map(|(key, v)| {
+            let p = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            match k.get(key) {
+                Some(kv) => unknown_field(v, kv, &p),
+                None => Some(p),
+            }
+        }),
+        (Value::Array(s), Value::Array(k)) => s
+            .iter()
+            .zip(k)
+            .enumerate()
+            .find_map(|(i, (a, b))| unknown_field(a, b, &format!("{path}[{i}]"))),
+        _ => None,
     }
 }
 
@@ -101,6 +157,31 @@ impl JournalStore for SqliteStore {
                 ])
                 .map_err(err)?;
             }
+            // Each run's head moves to its last entry, in the same transaction.
+            let mut heads: std::collections::BTreeMap<&str, &StoredEntry> = Default::default();
+            for e in entries {
+                let h = heads.entry(e.run_id.as_str()).or_insert(e);
+                if e.seq >= h.seq {
+                    *h = e;
+                }
+            }
+            let mut head_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO heads (run_id, seq, hash, mac) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (run_id) DO UPDATE SET seq = excluded.seq, hash = excluded.hash, mac = excluded.mac",
+                )
+                .map_err(err)?;
+            for (run_id, e) in heads {
+                let mac = self.key.map(|k| seal::head_mac(&k, run_id, e.seq, &e.hash));
+                head_stmt
+                    .execute(params![
+                        run_id,
+                        e.seq as i64,
+                        &e.hash[..],
+                        mac.as_ref().map(|m| &m[..])
+                    ])
+                    .map_err(err)?;
+            }
         }
         tx.commit().map_err(err)
     }
@@ -109,7 +190,7 @@ impl JournalStore for SqliteStore {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare_cached(
-                "SELECT seq, prev_hash, hash, body FROM entries WHERE run_id = ?1 ORDER BY seq",
+                "SELECT seq, prev_hash, hash, body, kind FROM entries WHERE run_id = ?1 ORDER BY seq",
             )
             .map_err(err)?;
         let rows = stmt
@@ -119,19 +200,53 @@ impl JournalStore for SqliteStore {
                     r.get::<_, Vec<u8>>(1)?,
                     r.get::<_, Vec<u8>>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })
             .map_err(err)?;
         let mut out = Vec::new();
         for row in rows {
-            let (seq, prev, hash, body) = row.map_err(err)?;
+            let (seq, prev, hash, body, kind) = row.map_err(err)?;
+            let entry: Entry = serde_json::from_str(&body).map_err(err)?;
+            if kind != kind_name(&entry) {
+                return Err(StoreError::tampered(format!(
+                    "run {run_id}, entry {seq}: its kind column says `{kind}` but the entry is `{}`; the journal was edited",
+                    kind_name(&entry)
+                )));
+            }
+            let stored: Value = serde_json::from_str(&body).map_err(err)?;
+            let known = serde_json::to_value(&entry).map_err(err)?;
+            if let Some(field) = unknown_field(&stored, &known, "") {
+                return Err(StoreError::tampered(format!(
+                    "run {run_id}, entry {seq}: field `{field}` isn't part of the entry; the journal was edited, or written by a newer Jackline"
+                )));
+            }
             out.push(StoredEntry {
                 run_id: run_id.to_string(),
                 seq: seq as u64,
                 prev_hash: to_digest(prev)?,
                 hash: to_digest(hash)?,
-                entry: serde_json::from_str(&body).map_err(err)?,
+                entry,
             });
+        }
+        drop(stmt);
+        let head: Option<(i64, Vec<u8>, Option<Vec<u8>>)> = conn
+            .query_row(
+                "SELECT seq, hash, mac FROM heads WHERE run_id = ?1",
+                params![run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(err)?;
+        if out.is_empty() && head.is_none() {
+            return Ok(out);
+        }
+        let last = out.last().map(|e| (e.seq, &e.hash[..]));
+        let head = head
+            .as_ref()
+            .map(|(s, h, m)| (*s as u64, &h[..], m.as_deref()));
+        if let Some(problem) = seal::check_head(self.key.as_ref(), run_id, head, last) {
+            return Err(StoreError::tampered(problem));
         }
         Ok(out)
     }
@@ -212,5 +327,114 @@ mod tests {
             .unwrap();
         assert_eq!(verify_chain(&store.read("r").unwrap()), Err(2));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A journal with one short run, written with `key`.
+    fn recorded(name: &str, key: Option<[u8; 32]>) -> (std::path::PathBuf, SqliteStore) {
+        let dir = std::env::temp_dir().join(format!("jackline-test-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("runs.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut k = Kernel::new(Arc::new(SqliteStore::open_with_key(&path, key).unwrap()));
+            k.start_run(
+                "r",
+                json!({}),
+                None,
+                0,
+                BudgetConfig::default(),
+                PriceBook::default(),
+                Default::default(),
+                None,
+                false,
+            )
+            .unwrap();
+            let req = EffectRequest::basic("root", "host", "search", json!({"q": "x"}));
+            let Proposal::Allowed { effect_id, .. } = k.propose("r", req).unwrap() else {
+                panic!()
+            };
+            k.complete("r", effect_id, Outcome::Ok { value: json!(1) }, None)
+                .unwrap();
+            k.end_run("r", "completed", None, None).unwrap();
+        }
+        let store = SqliteStore::open_with_key(&path, key).unwrap();
+        (path, store)
+    }
+
+    fn exec(store: &SqliteStore, sql: &str) {
+        store.conn.lock().unwrap().execute(sql, []).unwrap();
+    }
+
+    #[test]
+    fn an_added_field_is_detected() {
+        let (_, store) = recorded("extra", None);
+        assert!(store.read("r").is_ok());
+        exec(
+            &store,
+            "UPDATE entries SET body = json_set(body, '$.approved_by', 'mallory') WHERE seq = 1",
+        );
+        let body: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT body FROM entries WHERE seq = 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(body.contains("mallory"), "{body}");
+        let e = store.read("r").unwrap_err().to_string();
+        assert!(e.contains("approved_by") && e.contains("edited"), "{e}");
+    }
+
+    #[test]
+    fn a_changed_kind_column_is_detected() {
+        let (_, store) = recorded("kind", None);
+        exec(&store, "UPDATE entries SET kind = 'refused' WHERE seq = 1");
+        assert!(store
+            .read("r")
+            .unwrap_err()
+            .to_string()
+            .contains("kind column"));
+    }
+
+    #[test]
+    fn removing_the_last_entries_is_detected() {
+        let (_, store) = recorded("truncate", None);
+        exec(&store, "DELETE FROM entries WHERE seq >= 2");
+        let e = store.read("r").unwrap_err().to_string();
+        assert!(e.contains("entries were removed"), "{e}");
+        // Deleting every entry but leaving the head is caught too.
+        exec(&store, "DELETE FROM entries");
+        assert!(store.read("r").is_err());
+    }
+
+    #[test]
+    fn journals_from_before_heads_still_load() {
+        let (_, store) = recorded("old", None);
+        exec(&store, "DELETE FROM heads");
+        assert_eq!(store.read("r").unwrap().len(), 4);
+    }
+
+    #[test]
+    fn with_a_key_a_rewritten_head_is_detected() {
+        let key = Some(jackline_core::seal::derive_key("test secret"));
+        let (path, store) = recorded("keyed", key);
+        assert_eq!(store.read("r").unwrap().len(), 4);
+        // Truncate and move the head to match, without the key.
+        exec(&store, "DELETE FROM entries WHERE seq = 3");
+        exec(
+            &store,
+            "UPDATE heads SET seq = 2, hash = (SELECT hash FROM entries WHERE seq = 2)",
+        );
+        let e = store.read("r").unwrap_err().to_string();
+        assert!(e.contains("signature"), "{e}");
+        // Without the key the same journal reads, since the head now matches.
+        let unkeyed = SqliteStore::open_with_key(&path, None).unwrap();
+        assert_eq!(unkeyed.read("r").unwrap().len(), 3);
+        // With a key, a run without a head can't be vouched for.
+        exec(&store, "DELETE FROM heads");
+        assert!(store
+            .read("r")
+            .unwrap_err()
+            .to_string()
+            .contains("no recorded head"));
     }
 }

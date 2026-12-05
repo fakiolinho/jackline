@@ -2,7 +2,7 @@
 
 How a Jackline journal is stored: the SQLite schema, every entry kind, the canonical encoding, the BLAKE3 hash chain, and what verification does and doesn't catch.
 
-This describes journal format version `1`, as written by Jackline `0.1.0-dev`. The source of truth is `crates/jackline-core/src/entry.rs` (entries and the chain), `crates/jackline-core/src/canonical.rs` (encoding) and `crates/jackline-journal/src/lib.rs` (SQLite). For how the journal is used, see [concepts/journal-and-replay.md](../concepts/journal-and-replay.md).
+This describes journal format version `1`, as written by Jackline 0.1.0-alpha.4 and later (heads were added then; older journals load without them). The source of truth is `crates/jackline-core/src/entry.rs` (entries and the chain), `crates/jackline-core/src/canonical.rs` (encoding) and `crates/jackline-journal/src/lib.rs` (SQLite). For how the journal is used, see [concepts/journal-and-replay.md](../concepts/journal-and-replay.md).
 
 ## Overview
 
@@ -24,6 +24,12 @@ CREATE TABLE entries (
     body      TEXT    NOT NULL,
     PRIMARY KEY (run_id, seq)
 );
+CREATE TABLE heads (
+    run_id    TEXT    PRIMARY KEY,
+    seq       INTEGER NOT NULL,   -- the run's last entry
+    hash      BLOB    NOT NULL,   -- that entry's hash
+    mac       BLOB                -- its signature, when a journal key is set
+);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- meta holds one row: ('format_version', '1')
 ```
@@ -36,6 +42,8 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 | `prev_hash` | The previous entry's `hash` (32 bytes); 32 zero bytes for `seq = 0`. |
 | `hash` | This entry's BLAKE3 hash (32 bytes). |
 | `body` | The entry as JSON, with a `kind` field. Human-readable. |
+
+`heads` holds each run's head: the position and hash of its last entry, updated in the same transaction as every append. Journals written before heads existed have no rows there and still load.
 
 The database is opened with `journal_mode=WAL` and `synchronous=FULL`. Each append is one SQLite transaction, and the call returns only after it is committed, so an intent survives a crash before the effect is allowed to run.
 
@@ -286,13 +294,17 @@ Other digests use the same encoding:
 
 ## Verification
 
-A run's entries are verified when they are read: by `jl.replay`, `jl.resume`, `jl.resolve`, `jl.journal.entries` and every CLI command that reads a run. Verification walks the run from entry 0 and fails at the first entry where:
+A run's entries are verified when they are read: by `jl.replay`, `jl.resume`, `jl.resolve`, `jl.journal.entries` and every CLI command that reads a run. Verification fails at the first entry where:
 
 1. `seq` isn't the next number (an entry was removed or reordered), or
 2. `prev_hash` isn't the previous entry's `hash`, or
-3. recomputing the hash from the stored body doesn't give `hash` (the entry was edited).
+3. recomputing the hash from the stored body doesn't give `hash` (the entry was edited), or
+4. the body has a field its entry kind doesn't define (a field added by hand, or a journal written by a newer Jackline), or
+5. the `kind` column doesn't match the body.
 
-Failure raises `JournalTampered` naming that entry:
+Then it compares the run's last entry with its head in `heads`. If they differ, the run's last entries were removed or changed. With a journal key, it also checks the head's signature.
+
+Failure raises `JournalTampered` naming what was found:
 
 ```text
 $ sqlite3 runs.db "UPDATE entries SET body=replace(body,'42.0','4200.0') WHERE run_id='demo-1' AND seq=3"
@@ -300,16 +312,17 @@ $ jackline --journal runs.db show demo-1
 error: the journal for run `demo-1` is damaged or was edited, starting at entry 3
 ```
 
-### What the chain does not detect
+### Signing run heads with a journal key
 
-The chain is tamper-*evident* against accidental damage and naive edits. It is not a signature. It does not detect:
+Set `JACKLINE_JOURNAL_KEY` to a secret (32 random characters or more) in every process that writes or reads the journal: the agent's host, the CLI, the gateway. Each run's head is then signed with a keyed BLAKE3 hash (`mac`), so cutting a run short, or rewriting its entries and recomputing the chain, also needs the key. Keep the key somewhere the agent's host can read but its journal's other users can't, such as a secrets manager.
 
-- **Truncation.** Deleting the last entries of a run leaves a valid, shorter chain. The run then looks crashed (`jackline runs` shows `crashed or running`).
-- **A rewritten chain.** BLAKE3 is unkeyed, so anyone who can write the file can recompute every hash after an edit.
-- **A deleted run.** Removing all of a run's rows removes it without trace.
-- **Fields the kernel doesn't know.** The hash is recomputed from the body *as parsed*, so an extra JSON key added to a body, or a changed `kind` column, is ignored rather than detected.
+Set the key when you create the journal. With a key set, a run without a signed head (written before the key, or with its head deleted) fails verification, because removed entries can't be ruled out.
 
-To detect truncation and rewriting, copy each run's last hash (`jl.journal.entries(run_id)[-1]["hash"]`) to storage the agent's host can't write, such as an audit log or a signed record, and compare later. Encrypting or signing journals is not built in.
+### What verification does not detect
+
+- **A deleted run.** Removing all of a run's rows, its head included, removes it without trace. Copy run heads to storage the agent's host can't write (an audit log, a signed record) to detect that; anchoring heads outside the journal isn't built in.
+- **Without a key, a rewritten head.** Someone who can write the file can cut a run short and update its head to match, or rewrite the whole chain. The run then looks crashed (`jackline runs` shows `crashed or running`). The head alone stops accidental damage and naive edits; the key stops deliberate ones.
+- **Encryption.** Journals aren't encrypted: they hold prompts, tool arguments and results in plain text.
 
 ## Compatibility
 

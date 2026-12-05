@@ -120,14 +120,12 @@ The MCP adapter (`jl.mcp`) has been tested against fake sessions with the same i
 
 ### Journal integrity
 
-The hash chain detects edits, reordering and removal of entries in the middle of a run. It does **not** detect:
+The hash chain detects edits, reordering and removal of entries in the middle of a run. Reading a run also detects fields added to an entry, a changed `kind` column, and the removal of a run's last entries, which each run's recorded head shows. It does **not** detect:
 
-- truncation of the last entries of a run (the run then looks crashed);
-- a chain rewritten by someone who can write the file (BLAKE3 is unkeyed; there is no signature);
-- deletion of a whole run;
-- extra JSON keys added to an entry body, or a changed `kind` column, which verification ignores.
+- deletion of a whole run, head included;
+- without a journal key, a run cut short (or its chain rewritten) by someone who also updates its head; set `JACKLINE_JOURNAL_KEY` so heads are signed and this needs the key.
 
-If you need stronger evidence, copy each run's final hash to storage the agent's host can't write. Journals are not encrypted: they contain prompts, tool arguments and results in plain text, so protect them like any other sensitive log. See [reference/journal-format.md](reference/journal-format.md#what-the-chain-does-not-detect).
+If you need evidence against someone who can delete runs, copy each run's head to storage the agent's host can't write. Journals are not encrypted: they contain prompts, tool arguments and results in plain text, so protect them like any other sensitive log. See [reference/journal-format.md](reference/journal-format.md#what-verification-does-not-detect).
 
 ### Other limits in the current code
 

@@ -289,7 +289,9 @@ jackline-gateway erase --scope platform/org:12
 jackline-gateway erase --run conv-77:3 --entries
 ```
 
-`--entries` also deletes the calls themselves, as whole runs. Every erasure, and every retention pass, is recorded in a hash-chained log, and `verify` reports them as erasures, not tampering. The gateway applies retention every hour; `jackline-gateway prune` applies it now.
+`--entries` also deletes the calls themselves, as whole runs. Every erasure, and every retention pass, is recorded in a hash-chained log, and `verify` reports them as erasures, not tampering.
+
+Set `JACKLINE_JOURNAL_KEY` (in the gateway's environment, and wherever you run `verify`) to sign each run's head, so removing a run's last calls, or rewriting them, needs the key. See the [journal format](../reference/journal-format.md#signing-run-heads-with-a-journal-key). The gateway applies retention every hour; `jackline-gateway prune` applies it now.
 
 ## Replay recorded runs in CI
 

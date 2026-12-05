@@ -87,7 +87,7 @@ fn to_py_err(e: KernelError) -> PyErr {
         KernelError::Divergence(_) => Divergence::new_err(msg),
         KernelError::RunExists(_) => RunExists::new_err(msg),
         KernelError::RunNotFound(_) => RunNotFound::new_err(msg),
-        KernelError::ChainBroken { .. } => JournalTampered::new_err(msg),
+        KernelError::ChainBroken { .. } | KernelError::Tampered(_) => JournalTampered::new_err(msg),
         KernelError::CodeChanged { .. } => CodeChanged::new_err(msg),
         KernelError::RunFinished(..) => RunFinished::new_err(msg),
         KernelError::Refused(r) => Python::attach(|py| match to_py(py, &refusal_json(&r)) {

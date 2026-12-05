@@ -6,7 +6,12 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ### Added
 
+- **Signed run heads.** Each journal keeps every run's head (its last entry's position and hash), written with the entries. With `JACKLINE_JOURNAL_KEY` set, heads are signed with a keyed BLAKE3 hash, so cutting a run short or rewriting its chain needs the key. The gateway's journal does the same. Journals written before keep loading without heads, unless a key is set.
 - **Competitors: AWS Greenlight,** compared with Jackline, and an assessment of reading Dogwood tool rules in the gateway (`docs/spec/dogwood-interop.md`).
+
+### Fixed
+
+- **Journal edits the hash chain missed are now detected** when a run is read: a field added to an entry, a changed `kind` column, and removed last entries. They raise `JournalTampered`, like a broken chain.
 
 ## [0.1.0-alpha.3] - 2026-12-03
 

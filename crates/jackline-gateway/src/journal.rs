@@ -77,6 +77,8 @@ pub struct Interrupted {
 
 pub struct Journal {
     conn: Mutex<Connection>,
+    /// Signs run heads (`JACKLINE_JOURNAL_KEY`), so truncation is detected.
+    key: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,10 +106,15 @@ pub struct Row {
 }
 
 impl Journal {
+    /// Open the journal; run heads are signed with `JACKLINE_JOURNAL_KEY` if set.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_key(path, jackline_core::seal::key_from_env())
+    }
+
+    pub fn open_with_key(path: &Path, key: Option<[u8; 32]>) -> Result<Self> {
         let conn =
             Connection::open(path).with_context(|| format!("can't open {}", path.display()))?;
-        Self::init(conn)
+        Self::init(conn, key)
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self> {
@@ -117,10 +124,11 @@ impl Journal {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         Ok(Journal {
             conn: Mutex::new(conn),
+            key: jackline_core::seal::key_from_env(),
         })
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(conn: Connection, key: Option<[u8; 32]>) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // A row survives the gateway crashing; NORMAL may lose the last rows on
         // power loss, which only makes the next start count less spend.
@@ -182,6 +190,12 @@ impl Journal {
                 prev_hash   TEXT    NOT NULL,
                 hash        TEXT    NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS run_heads (
+                run_id      TEXT    PRIMARY KEY,
+                fseq        INTEGER NOT NULL,
+                hash        TEXT    NOT NULL,
+                mac         BLOB
+             );
              CREATE TABLE IF NOT EXISTS endorsements (
                 run_id      TEXT    NOT NULL,
                 call_id     TEXT    NOT NULL,
@@ -203,6 +217,7 @@ impl Journal {
         }
         Ok(Journal {
             conn: Mutex::new(conn),
+            key,
         })
     }
 
@@ -290,6 +305,15 @@ impl Journal {
         tx.execute(
             "UPDATE calls SET hash = ?2 WHERE id = ?1",
             params![id, hash],
+        )?;
+        // The run's head moves to this call, signed when a key is set.
+        let mac = self
+            .key
+            .map(|k| jackline_core::seal::head_mac(&k, &run_id, fseq as u64, hash.as_bytes()));
+        tx.execute(
+            "INSERT INTO run_heads (run_id, fseq, hash, mac) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (run_id) DO UPDATE SET fseq = excluded.fseq, hash = excluded.hash, mac = excluded.mac",
+            params![run_id, fseq, hash, mac.as_ref().map(|m| &m[..])],
         )?;
         tx.commit()?;
         Ok(())
@@ -422,6 +446,10 @@ impl Journal {
                 params![arg],
             )? as u64;
         }
+        tx.execute(
+            "DELETE FROM run_heads WHERE run_id NOT IN (SELECT DISTINCT run_id FROM calls)",
+            [],
+        )?;
         let description = match filter {
             Erase::Scope(s) => format!("scope {s}"),
             Erase::Run(r) => format!("run {r}"),
@@ -481,6 +509,10 @@ impl Journal {
                 }
             }
         }
+        tx.execute(
+            "DELETE FROM run_heads WHERE run_id NOT IN (SELECT DISTINCT run_id FROM calls)",
+            [],
+        )?;
         if payloads + calls > 0 {
             record_erasure(
                 &tx,
@@ -574,6 +606,13 @@ impl Journal {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        let mut last: std::collections::BTreeMap<String, (u64, String)> = Default::default();
+        for (_, run, fseq, _, hash) in &rows {
+            last.insert(
+                run.clone(),
+                (*fseq as u64, hash.clone().unwrap_or_default()),
+            );
+        }
         let mut prev: Option<(String, i64, String)> = None;
         for (id, run, fseq, prev_hash, hash) in rows {
             let expected_prev = match &prev {
@@ -604,6 +643,23 @@ impl Journal {
             // Link on the stored hash: an edited row is reported once, and a
             // row whose stored hash was rewritten breaks the next link.
             prev = Some((run, fseq, hash.unwrap_or_default()));
+        }
+        // Each run's last call must be its recorded head (truncation).
+        let mut stmt = conn.prepare("SELECT run_id, fseq, hash, mac FROM run_heads")?;
+        let heads: Vec<(String, i64, String, Option<Vec<u8>>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut runs: std::collections::BTreeSet<String> = last.keys().cloned().collect();
+        runs.extend(heads.iter().map(|h| h.0.clone()));
+        for run in runs {
+            let head = heads
+                .iter()
+                .find(|h| h.0 == run)
+                .map(|(_, s, h, m)| (*s as u64, h.as_bytes(), m.as_deref()));
+            let l = last.get(&run).map(|(s, h)| (*s, h.as_bytes()));
+            if let Some(p) = jackline_core::seal::check_head(self.key.as_ref(), &run, head, l) {
+                problems.push(p);
+            }
         }
         let mut stmt = conn.prepare(
             "SELECT id, at_ms, reason, filter, payloads, calls, prev_hash, hash FROM erasures ORDER BY id",
@@ -829,6 +885,53 @@ mod tests {
         let problems = j.verify().unwrap();
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("changed"));
+    }
+
+    #[test]
+    fn removing_a_runs_last_calls_is_detected() {
+        let dir = std::env::temp_dir().join(format!("jlgw-test-trunc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.db");
+        let _ = std::fs::remove_file(&path);
+        let key = Some(jackline_core::seal::derive_key("k"));
+        let j = Journal::open_with_key(&path, key).unwrap();
+        for _ in 0..3 {
+            let id = j.start(&start("r1")).unwrap();
+            j.finish(
+                id,
+                &Finish {
+                    finished_ms: 2,
+                    status: 200,
+                    ..Finish::default()
+                },
+            )
+            .unwrap();
+        }
+        assert!(j.verify().unwrap().is_empty());
+        {
+            let conn = j.conn.lock().unwrap();
+            conn.execute("DELETE FROM calls WHERE fseq = 2", [])
+                .unwrap();
+        }
+        let problems = j.verify().unwrap();
+        assert!(
+            problems.iter().any(|p| p.contains("entries were removed")),
+            "{problems:?}"
+        );
+        // Moving the head to match needs the key.
+        {
+            let conn = j.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE run_heads SET fseq = 1, hash = (SELECT hash FROM calls WHERE fseq = 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let problems = j.verify().unwrap();
+        assert!(
+            problems.iter().any(|p| p.contains("signature")),
+            "{problems:?}"
+        );
     }
 
     #[test]

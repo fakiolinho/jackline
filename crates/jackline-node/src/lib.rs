@@ -52,7 +52,7 @@ fn to_js_err(e: KernelError) -> Error<String> {
         KernelError::Divergence(_) => "JACKLINE_DIVERGENCE",
         KernelError::RunExists(_) => "JACKLINE_RUN_EXISTS",
         KernelError::RunNotFound(_) => "JACKLINE_RUN_NOT_FOUND",
-        KernelError::ChainBroken { .. } => "JACKLINE_JOURNAL_TAMPERED",
+        KernelError::ChainBroken { .. } | KernelError::Tampered(_) => "JACKLINE_JOURNAL_TAMPERED",
         KernelError::CodeChanged { .. } => "JACKLINE_CODE_CHANGED",
         KernelError::RunFinished(..) => "JACKLINE_RUN_FINISHED",
         // The reason is the refusal as JSON, so the host can rebuild it exactly.
