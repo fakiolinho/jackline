@@ -7,6 +7,7 @@ pub mod budget_redis;
 pub mod config;
 pub mod egress;
 pub mod estimate;
+pub mod evidence;
 pub mod journal;
 pub mod metrics;
 pub mod policy;
