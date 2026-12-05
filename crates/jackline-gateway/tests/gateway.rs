@@ -1086,3 +1086,73 @@ async fn an_endorsed_result_no_longer_taints_the_run() {
         .unwrap();
     assert_eq!(r.status(), 400);
 }
+
+#[tokio::test]
+async fn the_report_counts_what_the_guardrails_stopped() {
+    let top = format!(
+        "{SHOP_POLICY}\n{STORE_BUDGET}\n[[payloads]]\nscope = \"platform\"\nmode = \"full\"\n"
+    );
+    let env = setup_with("saves", "enforce", &top).await;
+    // A blocked tool call in an untrusted context.
+    let r = env
+        .post(tainted_request(false), "platform/store:1", "t:1")
+        .send()
+        .await
+        .unwrap();
+    let _ = r.bytes().await;
+    // An allowed call, with personal data, then one refused on budget.
+    let body =
+        json!({"model": "gpt-test", "input": "email maria@example.com", "max_output_tokens": 100});
+    let r = env
+        .post(body.clone(), "platform/store:2", "b:1")
+        .send()
+        .await
+        .unwrap();
+    let _ = r.bytes().await;
+    wait_for_finished(&env, 2).await;
+    let r = env
+        .post(body, "platform/store:2", "b:2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 402);
+    let rows = wait_for_finished(&env, 3).await;
+
+    let report = jackline_gateway::report::build(&rows, None, "1h");
+    let saves = &report["saves"]["enforced"];
+    assert_eq!(saves["overspend"]["calls"], 1);
+    assert!(saves["overspend"]["up_to_usd"].as_f64().unwrap() > 0.0);
+    assert_eq!(saves["overspend"]["by_limit"]["usd"], 1);
+    assert_eq!(
+        saves["tool_calls_in_untrusted_context"]["by_rule"]["requires_trusted"],
+        1
+    );
+    assert_eq!(
+        saves["tool_calls_in_untrusted_context"]["by_tool"]["add_to_cart"],
+        1
+    );
+    assert_eq!(
+        saves["tool_calls_in_untrusted_context"]["labels_in_context"]["untrusted"],
+        1
+    );
+    assert!(report["saves"]["personal_data_redacted"].as_u64().unwrap() >= 1);
+    assert_eq!(report["saves"]["recent"].as_array().unwrap().len(), 2);
+    let text = jackline_gateway::report::render_saves(&report);
+    assert!(text.contains("1 model calls refused over budget"), "{text}");
+    assert!(
+        text.contains("1 tool calls blocked while untrusted"),
+        "{text}"
+    );
+    assert!(text.contains("upper bound"), "{text}");
+    // And the metrics say the same.
+    let metrics = env.app.metrics.render();
+    assert!(
+        metrics.contains("jackline_gateway_refused_spend_usd_total{mode=\"enforce\"} 0.00"),
+        "{metrics}"
+    );
+    // Both requests carried the address; the refused one is stored too.
+    assert!(
+        metrics.contains("jackline_gateway_redactions_total 2"),
+        "{metrics}"
+    );
+}

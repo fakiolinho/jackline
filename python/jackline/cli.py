@@ -208,6 +208,142 @@ def cmd_explain(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- saves
+
+_SAVE_KINDS = {
+    "budget": "over budget",
+    "deadline": "past the run's deadline",
+    "no_price": "on a model with no price (its cost couldn't be bounded)",
+    "capability": "outside the agent's permissions",
+    "policy": "against a data-flow or tool policy rule",
+    "approval_required": "that needed a person's approval none was there to give",
+}
+
+
+def _parse_since(text: str | None) -> int | None:
+    if not text:
+        return None
+    units = {"d": 86_400_000, "h": 3_600_000, "m": 60_000}
+    if len(text) < 2 or text[-1] not in units or not text[:-1].isdigit():
+        raise _UsageError(f"--since takes a number and d, h or m, like 7d (got `{text}`)")
+    return int(text[:-1]) * units[text[-1]]
+
+
+def _saves(journal: str, since_ms: int | None) -> dict[str, Any]:
+    import time
+
+    cutoff = None if since_ms is None else int(time.time() * 1000) - since_ms
+    refused: dict[str, int] = {}
+    refused_up_to_micros = 0
+    by_target: dict[str, int] = {}
+    denied = 0
+    duplicates_prevented = 0
+    held_in_doubt = 0
+    tampered: list[str] = []
+    recent: list[dict[str, Any]] = []
+    runs = 0
+    for run_id in _journal.runs(journal=journal):
+        try:
+            entries = _journal.entries(run_id, journal=journal)
+        except JacklineError as exc:
+            tampered.append(f"{run_id}: {exc}")
+            continue
+        started = entries[0].get("started_at_ms") if entries else None
+        if cutoff is not None and (started is None or started < cutoff):
+            continue
+        runs += 1
+        for e in entries:
+            kind = e["kind"]
+            if kind == "refused":
+                ref = e.get("refusal", {})
+                code = ref.get("code", "other")
+                if code == "approval_denied":
+                    continue  # counted once, as the person's denial below
+                refused[code] = refused.get(code, 0) + 1
+                by_target[e.get("target", "?")] = by_target.get(e.get("target", "?"), 0) + 1
+                if code == "budget" and ref.get("dimension") == "usd_micros" and ref.get("needed"):
+                    refused_up_to_micros += int(ref["needed"])
+                recent.append(
+                    {
+                        "at_ms": started,
+                        "run_id": run_id,
+                        "call": _identity(e),
+                        "kind": code,
+                        "what": f"{e.get('target', '?')}: " + _short(" ".join(ref.get("message", "").split()), 160),
+                    }
+                )
+            elif kind == "approval_decided" and not e.get("approved"):
+                denied += 1
+                recent.append(
+                    {
+                        "at_ms": started,
+                        "run_id": run_id,
+                        "call": _identity(e),
+                        "kind": "denied",
+                        "what": f"denied by {e.get('by') or 'a person'}: {_short(e.get('reason', ''), 120)}",
+                    }
+                )
+            elif kind == "in_doubt_resolved" and e.get("committed"):
+                duplicates_prevented += 1
+        if _summary(run_id, entries)["status"] == "in_doubt":
+            held_in_doubt += 1
+    recent.sort(key=lambda i: i["at_ms"] or 0, reverse=True)
+    return {
+        "runs": runs,
+        "calls_refused": refused,
+        "refused_spend_up_to_usd": refused_up_to_micros / 1e6,
+        "refused_calls_by_tool": dict(sorted(by_target.items(), key=lambda kv: -kv[1])),
+        "actions_denied_by_a_person": denied,
+        "duplicate_actions_prevented": duplicates_prevented,
+        "runs_held_in_doubt": held_in_doubt,
+        "runs_failing_verification": tampered,
+        "recent": recent[:10],
+    }
+
+
+def cmd_saves(args: argparse.Namespace) -> int:
+    out = _saves(args.journal, _parse_since(args.since))
+
+    def render(o):
+        print(f"What the guardrails stopped ({o['runs']} runs)")
+        lines = []
+        for code, n in sorted(o["calls_refused"].items(), key=lambda kv: -kv[1]):
+            line = f"  {n} calls refused {_SAVE_KINDS.get(code, f'({code})')}"
+            if code == "budget" and o["refused_spend_up_to_usd"]:
+                line += f": up to ${o['refused_spend_up_to_usd']:.2f} not spent"
+            lines.append(line)
+        if o["actions_denied_by_a_person"]:
+            lines.append(f"  {o['actions_denied_by_a_person']} actions denied by a person at approval")
+        if o["duplicate_actions_prevented"]:
+            lines.append(
+                f"  {o['duplicate_actions_prevented']} irreversible actions not repeated after a crash "
+                "(they had already gone through)"
+            )
+        if o["runs_held_in_doubt"]:
+            lines.append(
+                f"  {o['runs_held_in_doubt']} runs stopped for a person instead of retrying an irreversible call"
+            )
+        print("\n".join(lines) if lines else "  nothing refused, denied or held")
+        if o["refused_calls_by_tool"]:
+            tools = ", ".join(f"{t} ×{n}" for t, n in list(o["refused_calls_by_tool"].items())[:8])
+            print(f"Refused, by tool: {tools}")
+        if o["recent"]:
+            print("Most recent (see each with `jackline explain RUN CALL`):")
+            for i in o["recent"]:
+                print(f"  {i['run_id']} {i['call']}  {i['what']}")
+        if o["runs_failing_verification"]:
+            print("Runs that failed verification (possible tampering):")
+            for t in o["runs_failing_verification"]:
+                print(f"  {t}")
+        print(
+            "Money is an upper bound: each refused call's worst case, not a proven saving. "
+            "A refusal means a call broke a rule, not that it was an attack."
+        )
+
+    _emit(out, args.json, render)
+    return 1 if out["runs_failing_verification"] else 0
+
+
 def _replay_one(agent, run_id: str, journal: str) -> dict[str, Any]:
     try:
         result = asyncio.run(_replay(agent, run_id, journal=journal))
@@ -358,6 +494,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("verify", help="replay every finished run (for CI)")
     p.add_argument("agent", help="module:function")
     p.set_defaults(fn=cmd_verify)
+    p = sub.add_parser("saves", help="what the guardrails stopped: refused calls, denials, duplicates prevented")
+    p.add_argument("--since", help="only runs started in the last 7d, 24h, 30m, ...")
+    p.set_defaults(fn=cmd_saves)
     p = sub.add_parser("check", help="lint agent code for non-determinism and unmediated calls")
     p.add_argument("paths", nargs="+")
     p.set_defaults(fn=cmd_check)

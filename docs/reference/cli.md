@@ -17,6 +17,7 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`explain RUN CALL`](#jackline-explain) | Why one call was allowed, refused or sent to a human. |
 | [`replay MODULE:FUNCTION RUN`](#jackline-replay) | Replay a run offline. |
 | [`verify MODULE:FUNCTION`](#jackline-verify) | Replay every finished run, for CI. |
+| [`saves [--since 7d]`](#jackline-saves) | What the guardrails stopped: refused calls, denials, duplicate actions prevented. |
 | [`check PATH...`](#jackline-check) | Lint agent code for non-determinism and unmediated calls. |
 
 ## Global options
@@ -282,6 +283,35 @@ With `--json`, the output is a list of the per-run objects that `replay --json` 
 
 !!! note
     Every run in the journal is replayed with the same agent function. Keep one journal per agent, or the other agents' runs will diverge.
+
+## `jackline saves`
+
+```text
+jackline [--journal J] [--json] saves [--since 7d|24h|30m]
+```
+
+Counts what the guardrails stopped in the journal's runs (those started within `--since`, if given):
+
+- calls refused, by reason: over budget (with the refused calls' worst-case cost, an upper bound on spend prevented), past the deadline, outside the agent's permissions, against a policy rule, or needing an approval no one could give;
+- actions a person denied at approval;
+- irreversible actions not repeated after a crash, because the resume found they had already gone through, and runs stopped for a person instead of retrying an irreversible call;
+- the ten most recent, with the run and call to pass to [`explain`](#jackline-explain).
+
+```text
+$ jackline --journal runs.db saves
+What the guardrails stopped (3 runs)
+  1 calls refused over budget: up to $0.08 not spent
+  1 calls refused against a data-flow or tool policy rule
+  1 actions denied by a person at approval
+Refused, by tool: mock:opus ×1, pay ×1
+Most recent (see each with `jackline explain RUN CALL`):
+  denied root#1  denied by alice: not today
+  injected root#1  pay: refused by policy: `pay` - requires_trusted(pay): the decision to call `pay` was made in an untrusted context (untrusted, private, from read_email@root#0)
+  budget root#6  mock:opus: budget exceeded (money): `mock:opus` needs up to $0.081580 in the worst case, only $0.019040 left
+Money is an upper bound: each refused call's worst case, not a proven saving. A refusal means a call broke a rule, not that it was an attack.
+```
+
+A run that fails verification is listed as possible tampering, and the command exits with 1. With `--json`, the counts come as one object, for dashboards. For the gateway, use [`jackline-gateway report --saves`](../guides/gateway.md#what-the-guardrails-stopped).
 
 ## `jackline check`
 

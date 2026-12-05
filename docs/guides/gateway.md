@@ -293,6 +293,30 @@ jackline-gateway erase --run conv-77:3 --entries
 
 Set `JACKLINE_JOURNAL_KEY` (in the gateway's environment, and wherever you run `verify`) to sign each run's head, so removing a run's last calls, or rewriting them, needs the key. See the [journal format](../reference/journal-format.md#signing-run-heads-with-a-journal-key). The gateway applies retention every hour; `jackline-gateway prune` applies it now.
 
+## What the guardrails stopped
+
+`report` ends with what the gateway stopped, and `report --saves` prints only that (add `--json` for dashboards). For example, with illustrative numbers:
+
+```text
+$ jackline-gateway report --config jackline.toml --since 30d --saves
+What the guardrails stopped
+  12 model calls refused over budget: up to $3.41 not spent
+  3 calls stopped by rate limits
+  2 tool calls blocked while untrusted or restricted data was in context: add_to_cart ×2
+  1 tool calls blocked outside the agent's permissions (ungranted tools or arguments over a limit)
+In shadow mode, enforcing would have:
+  4 model calls would have been refused over budget: up to $1.20 would not have been spent
+  58 pieces of personal data redacted before storage
+Most recent (see each run with `jackline-gateway export --run`):
+  platform/org:12/store:3  run conv-81:2  tool call in untrusted context: add_to_cart needs a trusted context, and untrusted tool output is in it
+  ...
+Money is an upper bound: each refused call's worst case, not a proven saving. A block means the call broke a rule, not that it was an attack.
+```
+
+Enforced refusals and shadow-mode verdicts are counted apart, so a team in shadow mode sees what enforcing would have caught before turning it on. The same numbers are on `/metrics`: refusals and tool blocks by verdict in `jackline_gateway_calls_total`, and `jackline_gateway_refused_spend_usd_total` and `jackline_gateway_redactions_total`.
+
+Two rules keep the numbers honest. Money is the refused calls' worst case, so it's "up to", not a measured saving. And a blocked call broke a rule; whether it was an attack is for a person to judge from the run.
+
 ## Replay recorded runs in CI
 
 A run recorded in `full` payload mode can be served back with no provider and no key, so an agent's tests run offline in any language:
