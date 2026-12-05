@@ -6,6 +6,8 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ### Added
 
+- **More tests, and coverage in CI.** New gateway tests for tool calls through every API (streams and JSON, an allowed and a blocked call together), streams cut or ended mid-call, replay of Chat Completions and Anthropic runs, 30 concurrent calls in one run, Redis going away (`on_error` closed and open) and a gateway restarting after a crash; a `jackline saves` test for a duplicate payment prevented; TypeScript tests for the new tamper checks. A Coverage job reports Rust and Python line coverage in each run's summary (Rust 88%, Python 81% when added).
+
 - **What the guardrails stopped.** `jackline-gateway report` ends with the saves: calls refused over budget, with their worst-case cost (an upper bound on spend prevented), rate-limited calls, tool calls blocked in an untrusted context or outside the agent's permissions, personal data redacted, and the ten most recent incidents, with enforced and shadow-mode verdicts kept apart. `report --saves` prints only that, and `/metrics` adds `jackline_gateway_refused_spend_usd_total` and `jackline_gateway_redactions_total`. For library journals, `jackline saves` counts refusals by reason, denials at approval, irreversible actions not repeated after a crash, and runs that fail verification.
 
 - **Signed run heads.** Each journal keeps every run's head (its last entry's position and hash), written with the entries. With `JACKLINE_JOURNAL_KEY` set, heads are signed with a keyed BLAKE3 hash, so cutting a run short or rewriting its chain needs the key. The gateway's journal does the same. Journals written before keep loading without heads, unless a key is set.
@@ -13,6 +15,8 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ### Fixed
 
+- **Gateway: a tool call cut off by the end of a stream reached the client unchecked.** If a provider ended a stream cleanly in the middle of a tool call, the gateway released the partial call without checking it. In enforce mode it's now dropped and journaled as blocked (`incomplete`); shadow mode still passes it through unchanged.
+- **Gateway: Redis outages are detected within about a second.** The connection now uses short timeouts and one retry, so `budget_store.on_error` decides quickly instead of a call hanging.
 - **Journal edits the hash chain missed are now detected** when a run is read: a field added to an entry, a changed `kind` column, and removed last entries. They raise `JournalTampered`, like a broken chain.
 
 ## [0.1.0-alpha.3] - 2026-12-03

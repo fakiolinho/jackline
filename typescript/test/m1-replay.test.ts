@@ -95,6 +95,22 @@ describe("recording and replay", () => {
     expect(() => jl.journal.entries("r1", { journal: db })).toThrow(jl.JournalTampered);
     await expect(jl.replay(supportAgent, "r1", { journal: db })).rejects.toThrow(jl.JournalTampered);
   });
+
+  test("an added field is detected", async () => {
+    const db = tmpJournal();
+    await jl.start(supportAgent, ["q"], { runId: "r1", journal: db });
+    await sqlExec(db, "UPDATE entries SET body = json_set(body, '$.approved_by', 'mallory') WHERE kind = 'intent'");
+    expect(() => jl.journal.entries("r1", { journal: db })).toThrow(/approved_by/);
+    expect(() => jl.journal.entries("r1", { journal: db })).toThrow(jl.JournalTampered);
+  });
+
+  test("removed last entries are detected", async () => {
+    const db = tmpJournal();
+    await jl.start(supportAgent, ["q"], { runId: "r1", journal: db });
+    await sqlExec(db, "DELETE FROM entries WHERE kind = 'run_ended'");
+    expect(() => jl.journal.entries("r1", { journal: db })).toThrow(/entries were removed/);
+    await expect(jl.replay(supportAgent, "r1", { journal: db })).rejects.toThrow(jl.JournalTampered);
+  });
 });
 
 // ---------------------------------------------------------------- divergence
