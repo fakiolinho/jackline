@@ -293,6 +293,30 @@ jackline-gateway erase --run conv-77:3 --entries
 
 Set `JACKLINE_JOURNAL_KEY` (in the gateway's environment, and wherever you run `verify`) to sign each run's head, so removing a run's last calls, or rewriting them, needs the key. See the [journal format](../reference/journal-format.md#signing-run-heads-with-a-journal-key). The gateway applies retention every hour; `jackline-gateway prune` applies it now.
 
+## Post-quantum egress
+
+The gateway offers hybrid post-quantum key exchange (X25519MLKEM768) first on every provider connection, and records the key exchange that each call actually used. The journal keeps the provider's host, the TLS version and the negotiated group for each forwarded call. These are covered by the run's hash chain, so a recorded group can't be changed later without `verify` noticing.
+
+```toml
+[egress]
+pq = "observe"            # the default: record the key exchange of every call
+# pq = "warn"             # also log a warning for each call that isn't post-quantum
+# pq = "enforce"          # refuse to send a call over a connection that isn't post-quantum
+# ca_file = "upstream.pem"  # trust only these certificates, for a private or test upstream
+```
+
+With `enforce`, the check runs as soon as the TLS handshake finishes, before any byte of the request is sent. A provider that only offers classical key exchange, or a plain `http://` upstream, gets nothing. The agent receives **502** with `type: "jackline_egress_refused"` and `code: "egress_not_post_quantum"`, and the call is journaled as `refused_not_pq`, with the group that was negotiated. In shadow mode, `enforce` refuses nothing: the call goes through and is recorded as `would_refuse_not_pq`.
+
+`report` shows the share of calls that used post-quantum key exchange, by host:
+
+```text
+Post-quantum key exchange: 412 of 418 calls that reached a provider (98.6%)
+  api.openai.com: 300 of 300 (100%), X25519MLKEM768 ×300
+  internal-llm.example.com: 112 of 118 (94.9%), X25519 ×6, X25519MLKEM768 ×112
+```
+
+This covers key exchange only: certificates are still signed with classical algorithms, and calls an agent makes without the gateway aren't recorded.
+
 ## What the guardrails stopped
 
 `report` ends with what the gateway stopped, and `report --saves` prints only that (add `--json` for dashboards). For example, with illustrative numbers:
@@ -304,6 +328,7 @@ What the guardrails stopped
   3 calls stopped by rate limits
   2 tool calls blocked while untrusted or restricted data was in context: add_to_cart ×2
   1 tool calls blocked outside the agent's permissions (ungranted tools or arguments over a limit)
+  2 calls refused because the provider connection wasn't post-quantum
 In shadow mode, enforcing would have:
   4 model calls would have been refused over budget: up to $1.20 would not have been spent
   58 pieces of personal data redacted before storage
@@ -313,7 +338,7 @@ Most recent (see each run with `jackline-gateway export --run`):
 Money is an upper bound: each refused call's worst case, not a proven saving. A block means the call broke a rule, not that it was an attack.
 ```
 
-Enforced refusals and shadow-mode verdicts are counted apart, so a team in shadow mode sees what enforcing would have caught before turning it on. The same numbers are on `/metrics`: refusals and tool blocks by verdict in `jackline_gateway_calls_total`, and `jackline_gateway_refused_spend_usd_total` and `jackline_gateway_redactions_total`.
+Enforced refusals and shadow-mode verdicts are counted apart, so a team in shadow mode sees what enforcing would have caught before turning it on. The same numbers are on `/metrics`: refusals, tool blocks and each call's key exchange (`egress_pq`, `egress_not_pq`, `egress_refused_not_pq` and so on) by verdict in `jackline_gateway_calls_total`, and `jackline_gateway_refused_spend_usd_total` and `jackline_gateway_redactions_total`.
 
 Two rules keep the numbers honest. Money is the refused calls' worst case, so it's "up to", not a measured saving. And a blocked call broke a rule; whether it was an attack is for a person to judge from the run.
 

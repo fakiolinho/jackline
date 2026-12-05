@@ -18,19 +18,24 @@ bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = "0.3.34"
 hex = "0.4.3"
+http = "1.6.0"
+hyper-util = { version = "0.1.21", default-features = false, features = ["client-legacy", "tokio"] }
 jackline-core = { workspace = true }
 redis = { version = "1.8.3", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-# Not used directly: turns on rustls's `prefer-post-quantum`, which reqwest
-# leaves off, so upstream TLS offers X25519MLKEM768 before X25519.
-rustls = { version = "0.23.47", default-features = false, features = ["prefer-post-quantum"] }
+# `prefer-post-quantum`, which reqwest leaves off, makes upstream TLS offer
+# X25519MLKEM768 before X25519.
+rustls = { version = "0.23.47", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tiktoken-rs = "0.12.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 toml = "1.2.3"
+tower-layer = "0.3.3"
+tower-service = "0.3.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 
@@ -43,6 +48,7 @@ futures-util = "0.3.34"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time"] }
+hyper-util = { version = "0.1.21", features = ["server", "server-auto", "service", "http1", "http2", "tokio"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23.47", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }

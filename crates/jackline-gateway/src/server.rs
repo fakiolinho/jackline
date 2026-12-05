@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use crate::budget::{BudgetStore, Budgets, Exceeded, Reservation};
 use crate::budget_redis::RedisBudgets;
 use crate::config::{Config, Mode, OnJournalError, PayloadMode, StoreKind};
+use crate::egress::{Egress, EgressLayer, PqMode, Tls};
 use crate::estimate::{self, Endpoint, StreamWatcher};
 use crate::journal::{Finish, Journal, Start};
 use crate::metrics::Metrics;
@@ -25,11 +26,20 @@ use crate::scope::Scope;
 
 /// The client builder for upstream (provider) calls. Its TLS offers hybrid
 /// post-quantum key exchange (X25519MLKEM768) first: the crate enables
-/// rustls's `prefer-post-quantum` feature, which reqwest leaves off.
-pub fn upstream_client(timeout: Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+/// rustls's `prefer-post-quantum` feature, which reqwest leaves off. Each
+/// connection's key exchange is recorded in `egress`, which refuses
+/// connections that aren't post-quantum if it is set to.
+pub fn upstream_client(
+    timeout: Duration,
+    egress: Arc<Egress>,
+    ca_file: Option<&std::path::Path>,
+) -> anyhow::Result<reqwest::ClientBuilder> {
+    Ok(reqwest::Client::builder()
+        .tls_backend_preconfigured(crate::egress::tls_config(ca_file)?)
+        .tls_info(true)
+        .connector_layer(EgressLayer(egress))
         .timeout(timeout)
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(10)))
 }
 
 pub struct App {
@@ -37,6 +47,8 @@ pub struct App {
     pub journal: Journal,
     pub budgets: BudgetStore,
     pub metrics: Metrics,
+    /// The key exchange of each upstream connection.
+    pub egress: Arc<Egress>,
     client: reqwest::Client,
     upstream_key: String,
     anthropic_key: Option<String>,
@@ -165,10 +177,19 @@ impl App {
                 BudgetStore::Redis(redis)
             }
         };
-        let client =
-            upstream_client(Duration::from_secs(config.upstream.timeout_seconds)).build()?;
+        // Refusing changes traffic, so shadow mode only records would-refuse.
+        let egress = Arc::new(Egress::new(
+            config.egress.pq == PqMode::Enforce && config.mode == Mode::Enforce,
+        ));
+        let client = upstream_client(
+            Duration::from_secs(config.upstream.timeout_seconds),
+            egress.clone(),
+            config.egress.ca_file.as_deref(),
+        )?
+        .build()?;
         Ok(Arc::new(App {
             metrics: Metrics::default(),
+            egress,
             budgets,
             journal,
             client,
@@ -796,6 +817,9 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         status: 0,
         sent: false,
         done: false,
+        upstream_host: None,
+        tls: None,
+        egress: None,
     };
 
     if let Some(refusal) = refusal {
@@ -821,6 +845,13 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             .map(|q| format!("?{q}"))
             .unwrap_or_default()
     );
+    call.upstream_host = reqwest::Url::parse(&url).ok().and_then(|u| {
+        let host = u.host_str()?.to_string();
+        Some(match u.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host,
+        })
+    });
     let mut upstream = app
         .client
         .request(parts.method.clone(), &url)
@@ -839,6 +870,24 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let response = match upstream.send().await {
         Ok(r) => r,
         Err(e) => {
+            if let Some(refused) = crate::egress::refusal(&e) {
+                app.metrics.count("egress_refused_not_pq");
+                tracing::warn!(host = ?call.upstream_host, "{refused}; call refused");
+                call.tls = Some(refused.tls.clone());
+                call.egress = Some("refused_not_pq");
+                call.status = 502;
+                call.finish(None, &format!("refused: {refused}"));
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_GATEWAY,
+                    "jackline_egress_refused",
+                    "egress_not_post_quantum",
+                    &format!(
+                        "Jackline gateway: {refused}, and [egress] pq = \"enforce\" requires it. Nothing was sent to the provider."
+                    ),
+                    json!({"run_id": run_id}),
+                );
+            }
             // Not connected: nothing reached the provider. Otherwise it may have.
             call.sent = !e.is_connect();
             call.status = 502;
@@ -854,6 +903,22 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         }
     };
     call.sent = true;
+    call.tls = app.egress.lookup(response.extensions());
+    let egress_verdict = match &call.tls {
+        Some(t) if t.pq => "pq",
+        Some(_) if app.config.egress.pq == PqMode::Enforce => "would_refuse_not_pq",
+        Some(_) => "not_pq",
+        None => "unknown",
+    };
+    call.egress = Some(egress_verdict);
+    app.metrics.count(&format!("egress_{egress_verdict}"));
+    if egress_verdict != "pq" && app.config.egress.pq != PqMode::Observe {
+        tracing::warn!(
+            host = ?call.upstream_host,
+            tls = ?call.tls,
+            "upstream call without post-quantum key exchange"
+        );
+    }
     call.status = response.status().as_u16();
     call.ttfb = Some(t0.elapsed());
     call.sse = response
@@ -1009,6 +1074,11 @@ struct Call {
     /// The request may have reached the provider.
     sent: bool,
     done: bool,
+    /// Where the call went, and over what TLS.
+    upstream_host: Option<String>,
+    tls: Option<Tls>,
+    /// `pq`, `not_pq`, `would_refuse_not_pq`, `refused_not_pq` or `unknown`.
+    egress: Option<&'static str>,
 }
 
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -1123,6 +1193,10 @@ impl Call {
                 .as_ref()
                 .filter(|g| !g.findings.is_empty())
                 .and_then(|g| serde_json::to_string(&g.findings).ok()),
+            upstream_host: self.upstream_host.clone(),
+            tls_version: self.tls.as_ref().and_then(|t| t.version.clone()),
+            tls_group: self.tls.as_ref().and_then(|t| t.group.clone()),
+            egress: self.egress.map(str::to_string),
         };
         if let Some(v) = &f.tool_verdict {
             self.app.metrics.count(&format!("tool_{v}"));
