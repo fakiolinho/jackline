@@ -317,6 +317,28 @@ Post-quantum key exchange: 412 of 418 calls that reached a provider (98.6%)
 
 This covers key exchange only: certificates are still signed with classical algorithms, and calls an agent makes without the gateway aren't recorded.
 
+### Evidence for an auditor
+
+`evidence export` turns a window of the journal into evidence of post-quantum key exchange that you can hand to an auditor. It opens the journal read-only.
+
+```bash
+jackline-gateway evidence export --from 2026-11-01 --to 2026-12-01 > pq-evidence-2026-11.md
+```
+
+```bash
+jackline-gateway evidence export --from 2026-11-01 --to 2026-12-01 --scope platform/org:12 --json > pq-evidence.json
+```
+
+`--from` and `--to` take a date (midnight UTC), a time with `Z` or an offset (`2026-11-01T09:30:00+02:00`), or milliseconds since 1970. The window includes `--from` and excludes `--to`. `--scope` keeps that scope and the scopes under it. The export is Markdown by default, or JSON with `--json`, and has:
+
+- **What it covers.** Key exchange only, not certificate signatures; only calls that went through the gateway; only the gateway-to-provider connection.
+- **A summary.** The post-quantum share of calls that reached a provider, overall and by host with the negotiated groups. Classical-only calls, would-refuse calls (shadow mode), calls refused for not being post-quantum, calls with an unknown key exchange, and calls without a TLS record (not forwarded, or journaled before the gateway recorded TLS) are counted apart.
+- **The numbers against published timelines.** NIST IR 8547 (quantum-vulnerable key establishment deprecated after 2030 and disallowed after 2035), the EU's coordinated PQC roadmap (high-risk use cases by the end of 2030) and CNSA 2.0 (new National Security System acquisitions from 1 January 2027, with ML-KEM-1024). X25519MLKEM768 is quantum-resistant, but CNSA 2.0 specifies ML-KEM-1024, so the export counts those calls separately. These place the numbers; they aren't a compliance determination.
+- **Verification.** Every run with a call in the window is checked over its whole hash chain, as `verify` does, and listed with its recorded head (entry and hash) and whether the head is signed. With `JACKLINE_JOURNAL_KEY` set, the signature is checked; without it, it's reported as `not_checked`. Problems in those runs are listed with the run, and an edited call is marked `problem` in the slice.
+- **The slice.** Each call's run, position, start and finish time, scope, host, TLS version, negotiated group, egress verdict and row hash, so an auditor can match it against the chain.
+
+If verification finds a problem in a run in the window, the export is still written and the command exits 1. Set `JACKLINE_JOURNAL_KEY` when you export: without it, heads aren't signed, so someone who can write the journal file could rewrite a whole run consistently.
+
 ## What the guardrails stopped
 
 `report` ends with what the gateway stopped, and `report --saves` prints only that (add `--json` for dashboards). For example, with illustrative numbers:

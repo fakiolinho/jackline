@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use jackline_gateway::journal::Erase;
 use jackline_gateway::redact::Redactor;
 use jackline_gateway::replay::{Replay, Source};
-use jackline_gateway::{config::Config, journal::Journal, report, server};
+use jackline_gateway::{config::Config, evidence, journal::Journal, report, server};
 
 #[derive(Parser)]
 #[command(
@@ -47,6 +47,11 @@ enum Command {
         /// Only what the guardrails stopped: refused spend, blocked tool calls, redactions.
         #[arg(long)]
         saves: bool,
+    },
+    /// Evidence for an auditor: post-quantum key exchange on agent egress.
+    Evidence {
+        #[command(subcommand)]
+        command: EvidenceCommand,
     },
     /// Check the journal's hash chains and its log of erasures.
     Verify {
@@ -95,6 +100,31 @@ enum Command {
     Prune {
         #[arg(long, default_value = "jackline.toml")]
         config: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvidenceCommand {
+    /// The calls in a window with their key exchange, row hashes and run heads,
+    /// the chains' verification, and a summary against NIST IR 8547, the EU
+    /// PQC roadmap and CNSA 2.0. Exits 1 if verification finds a problem.
+    Export {
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        /// Start of the window: 2026-11-01, 2026-11-01T09:30:00Z or epoch milliseconds.
+        #[arg(long)]
+        from: String,
+        /// End of the window, not included.
+        #[arg(long)]
+        to: String,
+        /// Only this scope and the scopes under it.
+        #[arg(long)]
+        scope: Option<String>,
+        /// JSON instead of Markdown.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -151,6 +181,36 @@ fn main() -> Result<()> {
                 (true, false) => println!("{}", serde_json::to_string_pretty(&r)?),
                 (false, true) => print!("{}", report::render_saves(&r)),
                 (false, false) => print!("{}", report::render_text(&r)),
+            }
+            Ok(())
+        }
+        Command::Evidence {
+            command:
+                EvidenceCommand::Export {
+                    journal,
+                    config,
+                    from,
+                    to,
+                    scope,
+                    json,
+                },
+        } => {
+            let window = evidence::Window {
+                from_ms: evidence::parse_time(&from)?,
+                to_ms: evidence::parse_time(&to)?,
+                scope,
+            };
+            let path = journal_path(journal, &config)?;
+            let j = Journal::open_read_only(&path)?;
+            let e = evidence::build(&j, &window, server::now_ms())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&e)?);
+            } else {
+                print!("{}", evidence::render_markdown(&e));
+            }
+            if e["verification"]["intact"].as_bool() != Some(true) {
+                eprintln!("the journal failed verification for runs in this slice; see the Verification section");
+                std::process::exit(1);
             }
             Ok(())
         }

@@ -130,6 +130,38 @@ pub struct Row {
     pub tls_group: Option<String>,
     /// See `Finish::egress`.
     pub egress: Option<String>,
+    /// The row's stored hash in its run's chain; `None` until it finishes.
+    pub hash: Option<String>,
+}
+
+/// A run's recorded head: its last entry's position and hash.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RunHead {
+    pub run_id: String,
+    pub seq: u64,
+    pub hash: String,
+    /// A signature was stored with the head.
+    pub signed: bool,
+    /// Whether the signature matches this journal's key; `None` without a key.
+    pub signature_valid: Option<bool>,
+}
+
+/// One problem `verify` found, with the run and call it is about when there is one.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Problem {
+    pub run_id: Option<String>,
+    pub call_id: Option<i64>,
+    pub message: String,
+}
+
+impl Problem {
+    fn run(run: &str, call_id: Option<i64>, message: String) -> Self {
+        Problem {
+            run_id: Some(run.to_string()),
+            call_id,
+            message,
+        }
+    }
 }
 
 impl Journal {
@@ -391,6 +423,12 @@ impl Journal {
     }
 
     pub fn rows_since(&self, since_ms: u64) -> Result<Vec<Row>> {
+        self.rows_between(since_ms, u64::MAX)
+    }
+
+    /// Calls that started at or after `from_ms` and before `to_ms`.
+    pub fn rows_between(&self, from_ms: u64, to_ms: u64) -> Result<Vec<Row>> {
+        let to_ms = to_ms.min(i64::MAX as u64);
         let conn = self.conn.lock().expect("journal lock");
         let egress = if self.egress_columns {
             LATER_COLUMNS.join(", ")
@@ -402,10 +440,10 @@ impl Journal {
                 reserved_micros, cost_micros, estimated, input_tokens, cached_tokens, output_tokens,
                 status, overhead_us, ttfb_ms, tool_verdict, detail, tool_detail,
                 (SELECT COALESCE(SUM(redactions), 0) FROM payloads p WHERE p.call_id = calls.id),
-                {egress}
-             FROM calls WHERE started_ms >= ?1 ORDER BY id"
+                {egress}, hash
+             FROM calls WHERE started_ms >= ?1 AND started_ms < ?2 ORDER BY id"
         ))?;
-        let rows = stmt.query_map(params![since_ms as i64], |r| {
+        let rows = stmt.query_map(params![from_ms as i64, to_ms as i64], |r| {
             Ok(Row {
                 id: r.get(0)?,
                 run_id: r.get(1)?,
@@ -434,6 +472,7 @@ impl Journal {
                 tls_version: r.get(24)?,
                 tls_group: r.get(25)?,
                 egress: r.get(26)?,
+                hash: r.get(27)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -646,8 +685,45 @@ impl Journal {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Whether run heads are signed and checked with a key (`JACKLINE_JOURNAL_KEY`).
+    pub fn has_key(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// Every run's recorded head, with its signature checked against this
+    /// journal's key when there is one.
+    pub fn run_heads(&self) -> Result<Vec<RunHead>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt =
+            conn.prepare("SELECT run_id, fseq, hash, mac FROM run_heads ORDER BY run_id")?;
+        let heads = stmt
+            .query_map([], |r| {
+                let (run_id, seq, hash, mac): (String, i64, String, Option<Vec<u8>>) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                let signature_valid = self.key.map(|k| {
+                    mac.as_deref().is_some_and(|m| {
+                        m == jackline_core::seal::head_mac(&k, &run_id, seq as u64, hash.as_bytes())
+                    })
+                });
+                Ok(RunHead {
+                    signed: mac.is_some(),
+                    signature_valid,
+                    run_id,
+                    seq: seq as u64,
+                    hash,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(heads)
+    }
+
     /// Check every run's hash chain. Returns the problems found.
     pub fn verify(&self) -> Result<Vec<String>> {
+        Ok(self.problems()?.into_iter().map(|p| p.message).collect())
+    }
+
+    /// `verify`, with the run and call each problem is about.
+    pub fn problems(&self) -> Result<Vec<Problem>> {
         let conn = self.conn.lock().expect("journal lock");
         let mut problems = Vec::new();
         let mut stmt = conn.prepare(
@@ -671,26 +747,38 @@ impl Journal {
             let expected_prev = match &prev {
                 Some((r, n, h)) if *r == run => {
                     if fseq != n + 1 {
-                        problems.push(format!("run {run}: call {id} skips position {}", n + 1));
+                        problems.push(Problem::run(
+                            &run,
+                            Some(id),
+                            format!("run {run}: call {id} skips position {}", n + 1),
+                        ));
                     }
                     h.clone()
                 }
                 _ => {
                     if fseq != 0 {
-                        problems.push(format!("run {run}: the chain doesn't start at 0"));
+                        problems.push(Problem::run(
+                            &run,
+                            Some(id),
+                            format!("run {run}: the chain doesn't start at 0"),
+                        ));
                     }
                     String::new()
                 }
             };
             if prev_hash != expected_prev {
-                problems.push(format!(
-                    "run {run}: call {id} doesn't link to the call before it"
+                problems.push(Problem::run(
+                    &run,
+                    Some(id),
+                    format!("run {run}: call {id} doesn't link to the call before it"),
                 ));
             }
             let actual = row_hash(&conn, id)?;
             if hash.as_deref() != Some(actual.as_str()) {
-                problems.push(format!(
-                    "run {run}: call {id} was changed after it was written"
+                problems.push(Problem::run(
+                    &run,
+                    Some(id),
+                    format!("run {run}: call {id} was changed after it was written"),
                 ));
             }
             // Link on the stored hash: an edited row is reported once, and a
@@ -711,7 +799,7 @@ impl Journal {
                 .map(|(_, s, h, m)| (*s as u64, h.as_bytes(), m.as_deref()));
             let l = last.get(&run).map(|(s, h)| (*s, h.as_bytes()));
             if let Some(p) = jackline_core::seal::check_head(self.key.as_ref(), &run, head, l) {
-                problems.push(p);
+                problems.push(Problem::run(&run, None, p));
             }
         }
         let mut stmt = conn.prepare(
@@ -734,12 +822,18 @@ impl Journal {
         let mut prev = String::new();
         for (id, at, reason, filter, payloads, calls, prev_hash, hash) in erasures {
             if prev_hash != prev {
-                problems.push(format!(
-                    "erasure {id} doesn't link to the erasure before it"
-                ));
+                problems.push(Problem {
+                    run_id: None,
+                    call_id: None,
+                    message: format!("erasure {id} doesn't link to the erasure before it"),
+                });
             }
             if erasure_hash(&prev_hash, at, &reason, &filter, payloads, calls) != hash {
-                problems.push(format!("erasure {id} was changed after it was written"));
+                problems.push(Problem {
+                    run_id: None,
+                    call_id: None,
+                    message: format!("erasure {id} was changed after it was written"),
+                });
             }
             prev = hash;
         }

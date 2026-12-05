@@ -22,7 +22,7 @@ pub fn parse_since(s: &str) -> Result<u64> {
     })
 }
 
-fn in_scope(row_scope: &str, filter: Option<&str>) -> bool {
+pub(crate) fn in_scope(row_scope: &str, filter: Option<&str>) -> bool {
     match filter {
         None => true,
         Some(f) => row_scope == f || row_scope.starts_with(&format!("{f}/")),
@@ -209,7 +209,7 @@ fn saves(rows: &[&Row]) -> Value {
 }
 
 /// Post-quantum key exchange on calls that reached a provider, by host.
-fn egress(rows: &[&Row]) -> Value {
+pub(crate) fn egress(rows: &[&Row]) -> Value {
     #[derive(Default)]
     struct Host {
         calls: u64,
