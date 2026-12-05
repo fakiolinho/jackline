@@ -44,11 +44,12 @@ jobs:
       - name: Fuzz
         working-directory: fuzz
         env:
-          TARGET: ${{ matrix.target }}
+          # Not TARGET: build scripts read that as the platform to build for.
+          FUZZ_TARGET: ${{ matrix.target }}
           SECONDS_TO_RUN: ${{ github.event_name == 'pull_request' && '60' || '1200' }}
         run: |
-          mkdir -p "corpus/$TARGET"
-          cargo fuzz run "$TARGET" -O "corpus/$TARGET" "seeds/$TARGET" -- \
+          mkdir -p "corpus/$FUZZ_TARGET"
+          cargo fuzz run "$FUZZ_TARGET" -O "corpus/$FUZZ_TARGET" "seeds/$FUZZ_TARGET" -- \
             -max_total_time="$SECONDS_TO_RUN" -rss_limit_mb=2048 -timeout=10
       - name: Upload the failing input
         if: failure()
