@@ -55,7 +55,7 @@ Each workstream ends with an exit criterion that can be checked.
 ### 4. Security review
 
 - ~~Fuzz the parsers that read untrusted input~~ (done: six targets in `fuzz/`, a minute each on pull requests and twenty minutes nightly; the first runs found three bugs, all fixed).
-- Dependency auditing in CI (advisories and licences), and a software bill of materials with each release.
+- ~~Dependency auditing in CI (advisories and licences), and a software bill of materials with each release~~ (done: cargo-deny, `npm audit` and `pip-audit` on every pull request and weekly; SPDX and CycloneDX SBOMs with each release).
 - An outside review of the code against the [security model](security-model.md).
 
 **Exit:** fuzzing runs in CI without findings for a month, and the review's findings are fixed or documented.
