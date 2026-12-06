@@ -6,6 +6,7 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ### Added
 
+- **Gateway: the budget left, in response headers.** With `[meter] headers = true`, forwarded responses carry `X-Jackline-Budget-Remaining-Usd`, `X-Jackline-Budget-Remaining-Steps` and `X-Jackline-Budget-Scope`: what the tightest limits on the call's scope path have left, counting the call at its worst case. Harnesses that show the model a cost meter can show the enforced numbers. Works with the memory and Redis budget stores; off by default.
 - **Dependency audit in CI.** A Dependencies job, part of "All checks passed" and also run weekly, checks Rust crates with cargo-deny (RustSec advisories, permissive licences only, crates.io as the only source; `deny.toml`), and the TypeScript and Python development dependencies with `npm audit` and `pip-audit`. The published npm and Python packages have no runtime dependencies.
 - **SBOMs with each release.** The GitHub Release has an SBOM in SPDX and in CycloneDX (`jackline-<version>.spdx.json`, `.cdx.json`), covered by `SHA256SUMS` and the build provenance, and both container images carry an SBOM attestation in the registry.
 
