@@ -30,7 +30,7 @@ Each workstream ends with an exit criterion that can be checked.
 ### 1. Real-world proof
 
 - A nightly CI job that calls the real OpenAI and Anthropic APIs through the gateway, streaming and tool calls included, within a small fixed budget.
-- A load test of the gateway: added latency before forwarding stays under 5 ms at p95 at the expected request rate, with the journal on local disk and budgets in Redis.
+- ~~A load test of the gateway~~ (done: `examples/load.rs`, run weekly in CI; at 200 calls a second the gateway adds 3–5 ms at p95 end to end with budgets in Redis, see [Latency](guides/gateway.md#latency)). Still to do: the same at the pilot's real request rate, on its hardware.
 - A design-partner pilot, in the phases of the [gateway spec](spec/gateway.md#13-pilot-plan): shadow mode on staging, shadow mode on one production tenant, budgets enforced for that tenant, then all tenants.
 
 **Exit:** one production deployment where the gateway's daily cost matches the provider's usage within 1%, the added latency meets the target, and shadow mode raised no false refusal for a week. The numbers are published.
