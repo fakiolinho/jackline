@@ -156,6 +156,7 @@ impl App {
                     if let Ok(scope) = Scope::parse(&row.scope) {
                         let cost = row.cost_micros.unwrap_or(row.reserved_micros);
                         budgets.replay(&scope, row.started_ms, cost, now);
+                        budgets.note_run(&row.run_id, row.started_ms);
                     }
                 }
                 BudgetStore::Memory(budgets)
@@ -311,6 +312,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .route("/jackline/v1/endorse", axum::routing::post(endorse))
+        .route("/jackline/v1/budget", get(budget_left))
         .fallback(proxy)
         .with_state(app)
 }
@@ -357,6 +359,77 @@ async fn endorse(State(app): State<Arc<App>>, req: Request) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             "jackline_journal_unavailable",
             "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+/// `GET /jackline/v1/budget?scope=...&run=...`: what the scope path (and the
+/// run, for `seconds` limits) has left, for harnesses that can't read
+/// response headers. Asking doesn't start a run's clock.
+async fn budget_left(
+    State(app): State<Arc<App>>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let endpoint = Endpoint::Other;
+    if !app.authorized(&headers) {
+        return api_error(
+            endpoint,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "invalid_api_key",
+            "Jackline gateway: missing or unknown gateway key.",
+            Value::Null,
+        );
+    }
+    let scope = match q.get("scope").map(|s| Scope::parse(s)) {
+        Some(Ok(s)) => s,
+        None => Scope::default_scope(),
+        Some(Err(e)) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_scope",
+                &format!("Jackline gateway: bad scope: {e}"),
+                Value::Null,
+            )
+        }
+    };
+    let now = now_ms();
+    let run = q.get("run");
+    let read = async {
+        let start = match run {
+            Some(r) if !app.budgets.rules().time_limits(&scope).is_empty() => {
+                Some(app.budgets.run_start(r).await?.unwrap_or(now))
+            }
+            _ => None,
+        };
+        app.budgets.remaining(&scope, now, start).await
+    };
+    match read.await {
+        Ok(r) => {
+            let field = |v: &Option<(u64, String)>, usd: bool| match v {
+                None => Value::Null,
+                Some((left, s)) if usd => json!({"remaining": *left as f64 / 1e6, "scope": s}),
+                Some((left, s)) => json!({"remaining": left, "scope": s}),
+            };
+            axum::Json(json!({
+                "scope": scope.as_string(),
+                "run": run,
+                "usd": field(&r.usd_micros, true),
+                "steps": field(&r.steps, false),
+                "seconds": field(&r.seconds, false),
+            }))
+            .into_response()
+        }
+        Err(e) => api_error(
+            endpoint,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_budget_store_unavailable",
+            "budget_store_unavailable",
             &format!("Jackline gateway: {e}"),
             Value::Null,
         ),
@@ -599,6 +672,30 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     };
     let price_key = model.as_deref().and_then(|m| app.config.prices.key_for(m));
     let metered = endpoint != Endpoint::Other && json_body.is_some();
+    // `seconds` limits: when this run started, and whether it's past one.
+    let run_start = if metered && !app.budgets.rules().time_limits(&scope).is_empty() {
+        match app.budgets.run_started(&run_id, started_ms).await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                app.metrics.count("budget_store_error");
+                tracing::error!(error = %e, "budget store unavailable");
+                if app.config.budget_store.on_error == OnJournalError::Closed {
+                    return api_error(
+                        endpoint,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "jackline_budget_store_unavailable",
+                        "budget_store_unavailable",
+                        "Jackline gateway: the budget store can't be reached, so the call wasn't forwarded.",
+                        Value::Null,
+                    );
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let late = run_start.and_then(|s| app.budgets.deadline(&scope, s, started_ms));
     let bound = match (&price_key, metered) {
         (Some(k), true) => app
             .config
@@ -664,7 +761,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 Err(resp) => return resp,
             };
         }
-        match exceeded {
+        match exceeded.or(late) {
             None => ("ok".into(), r, None),
             Some(e) => {
                 detail.insert("exceeded".into(), exceeded_json(&e));
@@ -682,7 +779,35 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                     (
                         format!("refused_{kind}"),
                         r,
-                        Some(budget_refusal(endpoint, &e, &run_id)),
+                        Some(
+                            if !e.is_rate()
+                                && app.config.refusals.budget
+                                    == crate::config::BudgetRefusal::Message
+                            {
+                                let mut resp = crate::refusal::as_message(
+                                    endpoint,
+                                    model.as_deref().unwrap_or(""),
+                                    &crate::refusal::budget_text(&e),
+                                    stream,
+                                    &format!(
+                                        "jackline_{}",
+                                        &blake3::hash(run_id.as_bytes()).to_hex()[..16]
+                                    ),
+                                );
+                                let h = resp.headers_mut();
+                                h.insert(
+                                    HeaderName::from_static("x-jackline-run"),
+                                    header_value(&run_id),
+                                );
+                                h.insert(
+                                    HeaderName::from_static("x-jackline-verdict"),
+                                    header_value("refused_budget"),
+                                );
+                                resp
+                            } else {
+                                budget_refusal(endpoint, &e, &run_id)
+                            },
+                        ),
                     )
                 }
             }
@@ -955,7 +1080,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     // What the scope path has left, counting this call at its worst case
     // (`[meter] headers`). A failed read leaves the headers out.
     let remaining = if app.config.meter.headers {
-        match app.budgets.remaining(&scope, now_ms()).await {
+        match app.budgets.remaining(&scope, now_ms(), run_start).await {
             Ok(r) => Some(r),
             Err(e) => {
                 tracing::warn!(error = %e, "can't read the remaining budget for the meter headers");
@@ -1002,6 +1127,12 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         if let Some((left, _)) = &r.steps {
             builder = builder.header(
                 HeaderName::from_static("x-jackline-budget-remaining-steps"),
+                header_value(&left.to_string()),
+            );
+        }
+        if let Some((left, _)) = &r.seconds {
+            builder = builder.header(
+                HeaderName::from_static("x-jackline-budget-remaining-seconds"),
                 header_value(&left.to_string()),
             );
         }

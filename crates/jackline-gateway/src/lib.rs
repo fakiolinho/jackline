@@ -12,6 +12,7 @@ pub mod journal;
 pub mod metrics;
 pub mod policy;
 pub mod redact;
+pub mod refusal;
 pub mod replay;
 pub mod report;
 pub mod scope;

@@ -129,10 +129,13 @@ A call is charged to every scope on its path that a budget matches. In a pattern
 | `usd_per_day` | Money | The current UTC day |
 | `steps` | Calls | The scope's lifetime |
 | `calls_per_minute` | Calls | The current minute |
+| `seconds` | Time since the run's first call | Each run (`X-Jackline-Run`) |
 
 **The worst case.** Before a call, the gateway reserves its input bound times the input price, plus the output cap times the output price. The output cap is `max_output_tokens` (Responses), `max_completion_tokens` or `max_tokens` times `n` (Chat Completions), or `max_tokens` (Messages). The input bound first counts every byte of text in the request, which is fast but overestimates about fourfold. If that would break a money limit, the gateway counts the input again with the model's own tokenizer (OpenAI models) before deciding; Anthropic's tokenizer isn't public, so Claude models keep the byte bound. Images get an allowance of 2,500 tokens each and files 100,000, instead of their base64 text. When a Responses or Chat Completions request sets no cap, enforce mode adds `default_max_output_tokens` to it, since without a cap the worst case has no limit. (The Messages API always requires `max_tokens`.)
 
 A streamed Chat Completions call reports its usage only if the request sets `stream_options.include_usage`. Enforce mode adds it, which adds one last chunk with an empty `choices` list to the stream; the official SDKs handle it. Shadow mode never changes requests, so in shadow such a stream is charged its reservation and marked as estimated.
+
+**Time.** A `seconds` limit bounds how long a run may keep calling the model, from its first call: a later call is refused like any other budget (would-refuse in shadow). The gateway only sees model calls, so a long shell command the agent runs is stopped at its next model call, not in the middle; cap commands in the sandbox too. With Redis, gateways share when each run started.
 
 **Settling.** The provider's reported usage replaces the reservation. If a stream breaks or the client disconnects before the usage arrives, the reservation is kept as the cost and marked as estimated. A provider error with no usage costs nothing.
 
@@ -151,9 +154,32 @@ Every response the gateway forwards then carries:
 |---|---|
 | `X-Jackline-Budget-Remaining-Usd` | Dollars left under the tightest `usd` or `usd_per_day` limit on the call's scope path, like `0.412800` |
 | `X-Jackline-Budget-Remaining-Steps` | Calls left under the tightest `steps` limit |
+| `X-Jackline-Budget-Remaining-Seconds` | Seconds the run has left under the tightest `seconds` limit |
 | `X-Jackline-Budget-Scope` | The scope whose limit is tightest (money first, else steps) |
 
 The numbers count this call at its worst case, because its reservation is still held when the response starts. That's the same figure the next call is checked against. When the call settles for less, the difference comes back and shows on the next response. A header is left out when no limit of its kind applies to the path. Every response also carries `X-Jackline-Run`, the run ID, including one the gateway made up. The meter is off by default, because shadow mode promises an unchanged response. With Redis, the numbers are one read after the reservation, so another gateway's calls in between can make them slightly stale.
+
+A harness that can't read response headers can ask instead, with a gateway key:
+
+```bash
+curl -s -H "Authorization: Bearer $GATEWAY_KEY" "http://127.0.0.1:8080/jackline/v1/budget?scope=agents/task:1&run=task-1"
+```
+
+```json
+{"scope": "agents/task:1", "run": "task-1", "usd": {"remaining": 4.2, "scope": "agents/task:1"}, "steps": {"remaining": 180, "scope": "agents/task:1"}, "seconds": {"remaining": 3300, "scope": "agents/task:1"}}
+```
+
+A limit that doesn't apply is `null`. Asking doesn't start a run's clock: a run that hasn't called the model yet has its full time left.
+### Refusals the agent can act on
+
+A refused call is an HTTP error by default: 402 for a budget, 429 for a rate limit, in the provider's error format, without `Retry-After`. Many agent loops stop on an error with nothing in the transcript. To have budget refusals arrive as an ordinary reply instead:
+
+```toml
+[refusals]
+budget = "message"
+```
+
+In enforce mode, a call refused for money, steps or time then gets a normal response in the provider's format (JSON or streamed, for Responses, Chat Completions and Messages) with a short note and no tool calls, such as *"[Jackline: this task reached the $5.00 spending limit for agents/task:1, so the model wasn't called. Raise the limit or start a new task to continue.]"* The loop ends cleanly and the note stays in the transcript. `X-Jackline-Verdict: refused_budget` and the journal still record the refusal. Rate limits stay 429s, since waiting fixes them, and shadow mode is unaffected.
 
 ## Shadow mode, then enforce
 

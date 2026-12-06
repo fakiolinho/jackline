@@ -6,13 +6,16 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ### Added
 
+- **Gateway: a time limit per run.** `seconds` on a budget rule bounds how long a run may keep calling the model, from its first call; a later call is refused like any other budget (would-refuse in shadow). Gateways sharing Redis share run start times. The meter adds `X-Jackline-Budget-Remaining-Seconds`, and `GET /jackline/v1/budget?scope=...&run=...` returns what's left as JSON for harnesses that can't read headers.
 - **`jackline --version`**, and issue and pull request templates in the style of pq-doctor's: a pre-flight check on each, forms for bugs, enforcement gaps, integrations, features and docs, and a safety checklist on pull requests.
+- **Gateway: refusals the agent can act on.** With `[refusals] budget = "message"`, a call refused for its budget in enforce mode gets a normal response in the provider's format (JSON or streamed; Responses, Chat Completions, Messages) whose text names the limit reached, so agent loops end cleanly instead of on an HTTP error. Checked with the official OpenAI and Anthropic SDKs. The verdict header and journal still record the refusal; rate limits stay 429s.
 - **Gateway: the budget left, in response headers.** With `[meter] headers = true`, forwarded responses carry `X-Jackline-Budget-Remaining-Usd`, `X-Jackline-Budget-Remaining-Steps` and `X-Jackline-Budget-Scope`: what the tightest limits on the call's scope path have left, counting the call at its worst case. Harnesses that show the model a cost meter can show the enforced numbers. Works with the memory and Redis budget stores; off by default.
 - **Dependency audit in CI.** A Dependencies job, part of "All checks passed" and also run weekly, checks Rust crates with cargo-deny (RustSec advisories, permissive licences only, crates.io as the only source; `deny.toml`), and the TypeScript and Python development dependencies with `npm audit` and `pip-audit`. The published npm and Python packages have no runtime dependencies.
 - **SBOMs with each release.** The GitHub Release has an SBOM in SPDX and in CycloneDX (`jackline-<version>.spdx.json`, `.cdx.json`), covered by `SHA256SUMS` and the build provenance, and both container images carry an SBOM attestation in the registry.
 
 ### Fixed
 
+- **Gateway: the default text for a blocked tool call no longer tells the model to stop.** It said "Don't retry it; continue without it or tell the user", wording that leads models to refuse legitimate work. It now says which call was blocked and why, that other calls aren't affected, and to use another way within the rules if there is one.
 - **A moderate advisory in a test-only dependency** (`@stablelib/ed25519` through `@anthropic-ai/sdk`'s `standardwebhooks`), updated in the lock file. It was never in a published package.
 
 ## [0.1.0-alpha.4] - 2026-12-05

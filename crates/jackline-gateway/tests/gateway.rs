@@ -1252,3 +1252,288 @@ async fn the_meter_headers_are_off_by_default() {
     assert!(r.headers().get("x-jackline-budget-remaining-usd").is_none());
     assert!(r.headers().get("x-jackline-run").is_some());
 }
+
+const TIMED: &str = r#"
+    [meter]
+    headers = true
+    [[budget]]
+    scope = "agents/task:*"
+    seconds = 1
+"#;
+
+#[tokio::test]
+async fn a_run_past_its_seconds_is_refused_and_others_are_not() {
+    let env = setup("seconds", "enforce", TIMED).await;
+    let first = env
+        .post(req("hi", false), "agents/task:1", "t:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.headers()["x-jackline-budget-remaining-seconds"], "1");
+    let _ = first.bytes().await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+    let late = env
+        .post(req("hi", false), "agents/task:1", "t:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late.status(), 402);
+    let body: Value = late.json().await.unwrap();
+    assert_eq!(body["error"]["jackline"]["limit"], "seconds", "{body}");
+
+    // Another run has its own clock.
+    let other = env
+        .post(req("hi", false), "agents/task:1", "t:2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), 200);
+    assert_eq!(
+        env.log.lock().unwrap().len(),
+        2,
+        "the late call never reached the provider"
+    );
+}
+
+#[tokio::test]
+async fn shadow_mode_only_records_a_late_run() {
+    let env = setup("seconds-shadow", "shadow", TIMED).await;
+    let _ = env
+        .post(req("hi", false), "agents/task:1", "s:1")
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let late = env
+        .post(req("hi", false), "agents/task:1", "s:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late.status(), 200);
+    assert_eq!(late.headers()["x-jackline-verdict"], "would_refuse_budget");
+}
+
+#[tokio::test]
+async fn the_budget_endpoint_answers_without_starting_a_clock() {
+    let env = setup(
+        "budget-endpoint",
+        "enforce",
+        &format!("{TIMED}\n[[budget]]\nscope = \"agents\"\nusd = 1.0\nsteps = 50"),
+    )
+    .await;
+    let get = |q: &str, key: Option<&str>| {
+        let mut r = env
+            .client
+            .get(format!("http://{}/jackline/v1/budget?{q}", env.gateway));
+        if let Some(k) = key {
+            r = r.bearer_auth(k);
+        }
+        r.send()
+    };
+    let r = get("scope=agents/task:9&run=fresh", Some(GATEWAY_KEY))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["usd"]["remaining"], 1.0);
+    assert_eq!(v["usd"]["scope"], "agents");
+    assert_eq!(v["steps"]["remaining"], 50);
+    assert_eq!(v["seconds"]["remaining"], 1);
+    assert_eq!(env.app.budgets.run_start("fresh").await.unwrap(), None);
+
+    // No limits on the path: nulls.
+    let v: Value = get("scope=elsewhere", Some(GATEWAY_KEY))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        v["usd"].is_null() && v["steps"].is_null() && v["seconds"].is_null(),
+        "{v}"
+    );
+
+    assert_eq!(get("scope=agents", None).await.unwrap().status(), 401);
+    assert_eq!(
+        get("scope=a//b", Some(GATEWAY_KEY)).await.unwrap().status(),
+        400
+    );
+}
+
+/// Two gateways share run clocks through Redis. Runs when
+/// JACKLINE_TEST_REDIS_URL is set.
+#[tokio::test]
+async fn run_clocks_are_shared_through_redis() {
+    let Ok(url) = std::env::var("JACKLINE_TEST_REDIS_URL") else {
+        return;
+    };
+    std::env::set_var("JACKLINE_REDIS_URL", &url);
+    let log: Log = Arc::default();
+    let upstream = spawn(
+        Router::new()
+            .route("/v1/responses", axum::routing::post(fake_responses))
+            .with_state(log.clone()),
+    )
+    .await;
+    let prefix = format!("jltest-clock-{}-{}", std::process::id(), server::now_ms());
+    let mut gateways = Vec::new();
+    for node in ["a", "b"] {
+        let journal = temp_journal(&format!("clock-{node}"));
+        let text = format!(
+            r#"
+            mode = "enforce"
+            journal = "{}"
+            [upstream]
+            base_url = "http://{upstream}/v1"
+            [budget_store]
+            kind = "redis"
+            key_prefix = "{prefix}"
+            [prices."gpt-test"]
+            input = 1.0
+            cached_input = 0.1
+            output = 10.0
+            {TIMED}
+            "#,
+            journal.display()
+        );
+        let app = App::with_keys(
+            Config::parse(&text).unwrap(),
+            PROVIDER_KEY,
+            None,
+            &[GATEWAY_KEY],
+        )
+        .await
+        .unwrap();
+        gateways.push(spawn(server::router(app)).await);
+    }
+    let client = reqwest::Client::new();
+    let call = |gateway: SocketAddr| {
+        client
+            .post(format!("http://{gateway}/v1/responses"))
+            .bearer_auth(GATEWAY_KEY)
+            .header("x-jackline-scope", "agents/task:1")
+            .header("x-jackline-run", "shared-run")
+            .json(&req("hi", false))
+            .send()
+    };
+    assert_eq!(call(gateways[0]).await.unwrap().status(), 200);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(
+        call(gateways[1]).await.unwrap().status(),
+        402,
+        "gateway b sees when the run started on a"
+    );
+}
+
+const AS_MESSAGE: &str = r#"
+    [refusals]
+    budget = "message"
+    [[budget]]
+    scope = "agents/task:*"
+    usd = 0.000001
+"#;
+
+#[tokio::test]
+async fn a_budget_refusal_can_come_back_as_a_message() {
+    let env = setup("refusal-message", "enforce", AS_MESSAGE).await;
+    let cases = [
+        (
+            "/v1/responses",
+            json!({"model": "gpt-test", "input": "hi", "max_output_tokens": 50}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": "gpt-test", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 50}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 50}),
+        ),
+    ];
+    for (path, body) in cases {
+        for stream in [false, true] {
+            let mut body = body.clone();
+            body["stream"] = json!(stream);
+            let r = env
+                .client
+                .post(format!("http://{}{path}", env.gateway))
+                .bearer_auth(GATEWAY_KEY)
+                .header("x-jackline-scope", "agents/task:1")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "{path} stream={stream}");
+            assert_eq!(r.headers()["x-jackline-verdict"], "refused_budget");
+            let text = r.text().await.unwrap();
+            assert!(
+                text.contains("spending limit for agents/task:1"),
+                "{path} {stream}: {text}"
+            );
+            if !stream {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let said = match path {
+                    "/v1/responses" => v["output"][0]["content"][0]["text"].clone(),
+                    "/v1/chat/completions" => v["choices"][0]["message"]["content"].clone(),
+                    _ => v["content"][0]["text"].clone(),
+                };
+                assert!(said.as_str().unwrap().starts_with("[Jackline:"), "{v}");
+            } else {
+                // Every event is valid JSON, and the stream ends the way the API's do.
+                for line in text.lines().filter_map(|l| l.strip_prefix("data: ")) {
+                    if line != "[DONE]" {
+                        serde_json::from_str::<Value>(line).unwrap();
+                    }
+                }
+                let end = match path {
+                    "/v1/responses" => "response.completed",
+                    "/v1/chat/completions" => "[DONE]",
+                    _ => "message_stop",
+                };
+                assert!(text.contains(end), "{path}: {text}");
+            }
+        }
+    }
+    assert!(
+        env.log.lock().unwrap().is_empty(),
+        "nothing reached the provider"
+    );
+    let rows = env.rows();
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|r| r.verdict == "refused_budget"));
+}
+
+#[tokio::test]
+async fn shadow_mode_and_rate_limits_ignore_the_message_form() {
+    // Shadow forwards; a rate limit is still a 429.
+    let env = setup("refusal-shadow", "shadow", AS_MESSAGE).await;
+    let r = env
+        .post(req("hi", false), "agents/task:1", "m:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["x-jackline-verdict"], "would_refuse_budget");
+    assert_eq!(env.log.lock().unwrap().len(), 1);
+    let rate = "[refusals]\nbudget = \"message\"\n[[budget]]\nscope = \"p\"\ncalls_per_minute = 1";
+    let env = setup("refusal-rate", "enforce", rate).await;
+    assert_eq!(
+        env.post(req("hi", false), "p", "r:1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        env.post(req("hi", false), "p", "r:1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+}
