@@ -76,6 +76,26 @@ struct RawConfig {
     egress: crate::egress::EgressConfig,
     #[serde(default)]
     meter: MeterConfig,
+    #[serde(default)]
+    refusals: RefusalsConfig,
+}
+
+/// The `[refusals]` section: how a refused call reaches the client.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefusalsConfig {
+    /// `error` (an HTTP 402, the default) or `message` (a normal response
+    /// whose text says which limit was reached; enforce mode only).
+    #[serde(default)]
+    pub budget: BudgetRefusal,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BudgetRefusal {
+    #[default]
+    Error,
+    Message,
 }
 
 /// The `[meter]` section: what the gateway tells the client about its budget.
@@ -323,6 +343,7 @@ pub struct Config {
     pub budgets: Vec<BudgetRule>,
     pub egress: crate::egress::EgressConfig,
     pub meter: MeterConfig,
+    pub refusals: RefusalsConfig,
 }
 
 fn micros(usd: f64, what: &str) -> Result<u64> {
@@ -457,6 +478,7 @@ impl Config {
             budgets,
             egress: raw.egress,
             meter: raw.meter,
+            refusals: raw.refusals,
         })
     }
 }
