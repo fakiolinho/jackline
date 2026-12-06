@@ -1,8 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Report a security vulnerability
+  - name: Report a security problem
     url: https://github.com/fakiolinho/jackline/security/advisories/new
-    about: Please report vulnerabilities privately, not as public issues.
+    about: A way around a budget, policy, capability, approval or the journal's integrity. Please report privately.
   - name: Documentation
     url: https://fakiolinho.github.io/jackline/
-    about: Guides, concepts and the full API reference.
+    about: Guides, concepts, the gateway and the API reference.
+  - name: Road to production
+    url: https://fakiolinho.github.io/jackline/production-readiness/
+    about: What's left before Jackline is ready for production, and in what order.

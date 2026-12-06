@@ -70,3 +70,9 @@ def test_check_flags_non_determinism_and_unmediated_calls(tmp_path):
     assert out.returncode == 1
     assert ":3: time.time" in out.stdout and ":4: requests.get" in out.stdout and ":5: random.random" in out.stdout
     assert ":7:" not in out.stdout
+
+
+def test_version_prints_the_installed_version():
+    out = cli("--version")
+    assert out.returncode == 0
+    assert out.stdout.strip() == f"jackline {jl.__version__}"

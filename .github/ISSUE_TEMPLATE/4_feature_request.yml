@@ -1,0 +1,63 @@
+name: Feature
+description: A new capability, option or output
+title: "[Feature] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the job you're trying to do first; there may already be a way.
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before you open this
+      options:
+        - label: "I searched [existing issues](https://github.com/fakiolinho/jackline/issues?q=is%3Aissue) and this isn't one of them."
+          required: true
+        - label: "I'm on the latest release (`jackline --version` or `jackline-gateway --version`), or I checked that the latest release still has this."
+          required: true
+        - label: "I checked the [docs](https://fakiolinho.github.io/jackline/) and the [road to production](https://fakiolinho.github.io/jackline/production-readiness/)."
+          required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Which part
+      options:
+        - Gateway (jackline-gateway)
+        - Python library
+        - TypeScript library
+        - Rust crates
+        - CLI (jackline)
+        - Docs, packaging or CI
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you're trying to do
+      description: "The job, not the solution. Concrete agents and tools help most."
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+      description: "The API, config or behaviour you have in mind."
+    validations:
+      required: true
+  - type: textarea
+    id: guarantees
+    attributes:
+      label: Effect on guarantees
+      description: "Would this change what Jackline promises (budgets, permissions, data-flow policy, approvals, the journal, shadow mode leaving traffic unchanged)? How?"
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What you do today
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: "The tests and docs that show it works."

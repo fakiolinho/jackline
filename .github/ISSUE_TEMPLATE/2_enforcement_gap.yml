@@ -1,0 +1,66 @@
+name: Enforcement gap
+description: Something an agent can do that no Jackline budget, policy or record covers
+title: "[Gap] "
+labels: [enhancement, security]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For things Jackline doesn't claim to stop yet. **If it gets around something Jackline does claim (a guarantee in the spec, a configured limit), report it privately** as described in [SECURITY.md](https://github.com/fakiolinho/jackline/blob/main/SECURITY.md).
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before you open this
+      options:
+        - label: "I searched [existing issues](https://github.com/fakiolinho/jackline/issues?q=is%3Aissue) and this isn't one of them."
+          required: true
+        - label: "I'm on the latest release (`jackline --version` or `jackline-gateway --version`), or I checked that the latest release still has this."
+          required: true
+        - label: "I checked the [docs](https://fakiolinho.github.io/jackline/) and the [road to production](https://fakiolinho.github.io/jackline/production-readiness/)."
+          required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Which part
+      options:
+        - Gateway (jackline-gateway)
+        - Python library
+        - TypeScript library
+        - Rust crates
+        - CLI (jackline)
+        - Docs, packaging or CI
+    validations:
+      required: true
+  - type: textarea
+    id: gap
+    attributes:
+      label: What an agent can do today
+      description: "The action, and why nothing in Jackline sees or limits it. e.g. a single bash tool's curl goes around the gateway."
+    validations:
+      required: true
+  - type: textarea
+    id: who
+    attributes:
+      label: Who it affects
+      description: "Which agents, harnesses or setups, and how likely it is."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would close it
+      description: "The check, limit or record you have in mind, and what it still wouldn't cover."
+    validations:
+      required: true
+  - type: textarea
+    id: guarantees
+    attributes:
+      label: Effect on guarantees
+      description: "Does this add or change a promise in docs/spec/guarantees.md or the gateway spec? Does it change requests or responses in shadow mode?"
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: "The tests and docs that show it's closed."
