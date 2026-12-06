@@ -76,6 +76,8 @@ pub struct Remaining {
     pub usd_micros: Option<(u64, String)>,
     /// Calls left, over every `steps` limit.
     pub steps: Option<(u64, String)>,
+    /// Seconds the run has left, over every `seconds` limit.
+    pub seconds: Option<(u64, String)>,
 }
 
 impl Remaining {
@@ -101,6 +103,34 @@ impl Remaining {
     }
 }
 
+/// The first `seconds` limit a run that started at `run_start_ms` has outlived.
+pub(crate) fn deadline(limits: &[TimeLimit], run_start_ms: u64, now_ms: u64) -> Option<Exceeded> {
+    let elapsed = now_ms.saturating_sub(run_start_ms);
+    limits
+        .iter()
+        .find(|(_, _, s)| elapsed > s * 1000)
+        .map(|(scope, rule, s)| Exceeded {
+            scope: scope.clone(),
+            rule: rule.clone(),
+            limit: "seconds",
+            limit_value: *s,
+            would_be: elapsed / 1000,
+        })
+}
+
+/// The seconds a run has left under the tightest `seconds` limit.
+pub(crate) fn seconds_left(
+    limits: &[TimeLimit],
+    run_start_ms: u64,
+    now_ms: u64,
+) -> Option<(u64, String)> {
+    let elapsed = now_ms.saturating_sub(run_start_ms) / 1000;
+    limits
+        .iter()
+        .map(|(scope, _, s)| (s.saturating_sub(elapsed), scope.clone()))
+        .min_by_key(|(left, _)| *left)
+}
+
 /// A reservation to settle later: the counters it touched.
 #[derive(Debug, Clone, Default)]
 pub struct Reservation {
@@ -112,7 +142,12 @@ pub struct Reservation {
 pub struct Budgets {
     rules: Vec<BudgetRule>,
     counters: Mutex<HashMap<(String, Window), Counter>>,
+    /// When each run made its first call, for `seconds` limits.
+    runs: Mutex<HashMap<String, u64>>,
 }
+
+/// A `seconds` limit on a scope path: (concrete scope, rule pattern, seconds).
+pub(crate) type TimeLimit = (String, String, u64);
 
 pub(crate) struct Check<'a> {
     pub key: (String, Window),
@@ -139,7 +174,53 @@ impl Budgets {
         Budgets {
             rules,
             counters: Mutex::new(HashMap::new()),
+            runs: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The `seconds` limits on `scope`'s path.
+    pub(crate) fn time_limits(&self, scope: &Scope) -> Vec<TimeLimit> {
+        let mut out = Vec::new();
+        for (n, prefix) in scope.prefixes() {
+            for rule in self
+                .rules
+                .iter()
+                .filter(|r| r.pattern.matches_prefix(scope, n))
+            {
+                if let Some(s) = rule.seconds {
+                    out.push((prefix.clone(), rule.pattern.as_str().to_string(), s));
+                }
+            }
+        }
+        out
+    }
+
+    /// The longest `seconds` limit of any rule: how long a run's start matters.
+    pub(crate) fn longest_time_limit(&self) -> Option<u64> {
+        self.rules.iter().filter_map(|r| r.seconds).max()
+    }
+
+    /// When `run` made its first call; `now_ms` if this is it.
+    pub fn run_started(&self, run: &str, now_ms: u64) -> u64 {
+        let mut runs = self.runs.lock().expect("runs lock");
+        if runs.len() > 100_000 {
+            // Forget runs older than any limit could care about.
+            let keep = self.longest_time_limit().unwrap_or(0) * 1000;
+            runs.retain(|_, start| now_ms.saturating_sub(*start) <= keep);
+        }
+        *runs.entry(run.to_string()).or_insert(now_ms)
+    }
+
+    /// When `run` made its first call, without starting its clock.
+    pub fn run_start(&self, run: &str) -> Option<u64> {
+        self.runs.lock().expect("runs lock").get(run).copied()
+    }
+
+    /// Record a run's call from the journal (at startup).
+    pub fn note_run(&self, run: &str, started_ms: u64) {
+        let mut runs = self.runs.lock().expect("runs lock");
+        let e = runs.entry(run.to_string()).or_insert(started_ms);
+        *e = (*e).min(started_ms);
     }
 
     pub(crate) fn checks(&self, scope: &Scope, now_ms: u64) -> Vec<Check<'_>> {
@@ -311,12 +392,55 @@ impl BudgetStore {
         }
     }
 
-    /// What `scope`'s path has left now (see `Budgets::remaining`).
-    pub async fn remaining(&self, scope: &Scope, now_ms: u64) -> anyhow::Result<Remaining> {
-        match self {
-            BudgetStore::Memory(b) => Ok(b.remaining(scope, now_ms)),
-            BudgetStore::Redis(r) => r.remaining(scope, now_ms).await,
+    /// What `scope`'s path has left now (see `Budgets::remaining`), and the
+    /// seconds left for a run that started at `run_start_ms`.
+    pub async fn remaining(
+        &self,
+        scope: &Scope,
+        now_ms: u64,
+        run_start_ms: Option<u64>,
+    ) -> anyhow::Result<Remaining> {
+        let mut r = match self {
+            BudgetStore::Memory(b) => b.remaining(scope, now_ms),
+            BudgetStore::Redis(r) => r.remaining(scope, now_ms).await?,
+        };
+        if let Some(start) = run_start_ms {
+            r.seconds = seconds_left(&self.rules().time_limits(scope), start, now_ms);
         }
+        Ok(r)
+    }
+
+    /// The rules, wherever the counters live.
+    pub fn rules(&self) -> &Budgets {
+        match self {
+            BudgetStore::Memory(b) => b,
+            BudgetStore::Redis(r) => r.rules(),
+        }
+    }
+
+    /// When `run` made its first call (shared across gateways with Redis).
+    /// Only tracked when some rule sets `seconds`; otherwise `now_ms`.
+    pub async fn run_started(&self, run: &str, now_ms: u64) -> anyhow::Result<u64> {
+        let Some(longest) = self.rules().longest_time_limit() else {
+            return Ok(now_ms);
+        };
+        match self {
+            BudgetStore::Memory(b) => Ok(b.run_started(run, now_ms)),
+            BudgetStore::Redis(r) => r.run_started(run, now_ms, longest).await,
+        }
+    }
+
+    /// When `run` made its first call, if it has made one; doesn't start it.
+    pub async fn run_start(&self, run: &str) -> anyhow::Result<Option<u64>> {
+        match self {
+            BudgetStore::Memory(b) => Ok(b.run_start(run)),
+            BudgetStore::Redis(r) => r.run_start(run).await,
+        }
+    }
+
+    /// The `seconds` limit a run has outlived, if any.
+    pub fn deadline(&self, scope: &Scope, run_start_ms: u64, now_ms: u64) -> Option<Exceeded> {
+        deadline(&self.rules().time_limits(scope), run_start_ms, now_ms)
     }
 
     pub fn memory(&self) -> Option<&Budgets> {
@@ -349,6 +473,7 @@ mod tests {
             usd_micros_per_day: None,
             steps: None,
             calls_per_minute: None,
+            seconds: None,
         }
     }
 
@@ -361,6 +486,7 @@ mod tests {
             BudgetRule {
                 usd_micros_per_day: Some(300),
                 calls_per_minute: Some(3),
+                seconds: None,
                 ..rule("platform/store:*")
             },
             BudgetRule {
@@ -449,6 +575,40 @@ mod tests {
             b.remaining(&Scope::parse("elsewhere").unwrap(), NOW),
             Remaining::default()
         );
+    }
+
+    #[test]
+    fn runs_past_their_seconds_are_late() {
+        let b = Budgets::new(vec![
+            BudgetRule {
+                seconds: Some(600),
+                ..rule("agents")
+            },
+            BudgetRule {
+                seconds: Some(60),
+                ..rule("agents/task:*")
+            },
+        ]);
+        let s = Scope::parse("agents/task:1").unwrap();
+        let start = b.run_started("r1", NOW);
+        assert_eq!(start, NOW);
+        // The first call fixes the start; later calls see it.
+        assert_eq!(b.run_started("r1", NOW + 30_000), NOW);
+        let limits = b.time_limits(&s);
+        assert!(deadline(&limits, start, NOW + 60_000).is_none());
+        let late = deadline(&limits, start, NOW + 61_000).unwrap();
+        assert_eq!(
+            (late.scope.as_str(), late.limit, late.limit_value),
+            ("agents/task:1", "seconds", 60)
+        );
+        assert_eq!(
+            seconds_left(&limits, start, NOW + 20_000),
+            Some((40, "agents/task:1".into()))
+        );
+        // A run seen earlier in the journal keeps its first call's time.
+        b.note_run("r2", NOW - 5_000);
+        b.note_run("r2", NOW - 9_000);
+        assert_eq!(b.run_started("r2", NOW), NOW - 9_000);
     }
 
     #[test]

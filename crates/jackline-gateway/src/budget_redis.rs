@@ -221,6 +221,42 @@ impl RedisBudgets {
         });
     }
 
+    /// The rules these counters enforce.
+    pub fn rules(&self) -> &Budgets {
+        &self.rules
+    }
+
+    /// When `run` made its first call, shared by every gateway: the first to
+    /// ask sets it. Kept a little longer than the longest `seconds` limit.
+    pub async fn run_started(&self, run: &str, now_ms: u64, longest_seconds: u64) -> Result<u64> {
+        let key = format!("{{{}}}run|{run}", self.prefix);
+        let mut conn = self.conn.clone();
+        let (_, start): (Option<String>, u64) = redis::pipe()
+            .cmd("SET")
+            .arg(&key)
+            .arg(now_ms)
+            .arg("NX")
+            .arg("EX")
+            .arg(longest_seconds.saturating_mul(2).max(3600))
+            .cmd("GET")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .context("Redis run start failed")?;
+        Ok(start)
+    }
+
+    /// When `run` made its first call, if any gateway has seen one.
+    pub async fn run_start(&self, run: &str) -> Result<Option<u64>> {
+        let mut conn = self.conn.clone();
+        let start: Option<u64> = redis::cmd("GET")
+            .arg(format!("{{{}}}run|{run}", self.prefix))
+            .query_async(&mut conn)
+            .await
+            .context("Redis run start failed")?;
+        Ok(start)
+    }
+
     /// What `scope`'s path has left now, reservations counted as spent (see
     /// `Budgets::remaining`). One pipelined read; not atomic with other
     /// gateways' reservations, which is fine for a meter.
@@ -341,6 +377,7 @@ mod tests {
                 usd_micros_per_day: None,
                 steps: None,
                 calls_per_minute: None,
+                seconds: None,
             },
             BudgetRule {
                 pattern: Pattern::parse("p/s:*").unwrap(),
@@ -348,6 +385,7 @@ mod tests {
                 usd_micros_per_day: Some(5_000),
                 steps: None,
                 calls_per_minute: Some(1_000),
+                seconds: None,
             },
         ]
     }
