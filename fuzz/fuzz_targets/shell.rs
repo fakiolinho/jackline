@@ -7,7 +7,9 @@ use jackline_gateway::shell::{classify, reads_completely, worst, Class};
 use libfuzzer_sys::fuzz_target;
 
 fn class(s: &str) -> Class {
-    worst(&classify(s)).map(|p| p.class).unwrap_or(Class::ReadOnly)
+    worst(&classify(s))
+        .map(|p| p.class)
+        .unwrap_or(Class::ReadOnly)
 }
 
 /// A command that ends where it looks like it ends: it reads completely on
