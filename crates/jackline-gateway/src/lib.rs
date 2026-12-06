@@ -18,4 +18,5 @@ pub mod replay;
 pub mod report;
 pub mod scope;
 pub mod server;
+pub mod shell;
 pub mod toolgate;

@@ -893,7 +893,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jackline-budget"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "serde",
  "thiserror",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "jackline-core"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "blake3",
  "jackline-budget",
@@ -924,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "jackline-gateway"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "jackline-policy"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "serde",
  "serde_json",

@@ -35,6 +35,9 @@ pub struct Finding {
     pub message: String,
     /// Replaced in the response (enforce mode).
     pub blocked: bool,
+    /// For `shell`: the class of the command part that was refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
 }
 
 struct HeldItem {
@@ -138,6 +141,7 @@ impl ToolGate {
                     rule: "ok".into(),
                     message: String::new(),
                     blocked: false,
+                    class: None,
                 });
                 None
             }
@@ -148,6 +152,7 @@ impl ToolGate {
                     rule: v.rule.into(),
                     message: v.message.clone(),
                     blocked: self.enforce,
+                    class: v.class.map(str::to_string),
                 });
                 if self.enforce {
                     self.blocked_ids.insert(call_id.to_string());
@@ -222,6 +227,7 @@ impl ToolGate {
                 "the stream ended before the call to {tool} was complete, so it wasn't checked"
             ),
             blocked: true,
+            class: None,
         };
         for (_, item) in held {
             let tool = item
@@ -351,6 +357,7 @@ impl ToolGate {
                             &crate::policy::Violation {
                                 rule: "",
                                 message: f.message.clone(),
+                                class: None,
                             },
                         )
                     })
@@ -676,7 +683,7 @@ impl ToolGate {
             .iter()
             .filter(|f| f.rule != "ok")
             .map(|f| match f.rule.as_str() {
-                "not_granted" | "argument" | "incomplete" => "tool",
+                "not_granted" | "argument" | "shell" | "incomplete" => "tool",
                 _ => "flow",
             })
             .max_by_key(|k| if *k == "flow" { 2 } else { 1 });

@@ -295,6 +295,7 @@ A request can name its policy with `X-Jackline-Policy`; otherwise the most speci
 2. An argument breaks its constraint: `at_most`, `at_least`, `one_of`, `pattern`, `max_length` or `required`.
 3. The tool is `requires_trusted` and the context is `untrusted`.
 4. A `no_flow` rule matches a label in the context and the tool.
+5. The tool runs shell commands and the command does something the policy doesn't allow (see below).
 
 **Labels.** The context's labels come from the tool results in the request. Each result carries its tool's `output_label`, found through the call that produced it. A result whose call isn't in the request counts as `untrusted`. The client can add labels with `X-Jackline-Labels: pii,secret:x`. Once the agent's own code has checked a result, it can endorse it so it no longer taints the run:
 
@@ -322,6 +323,33 @@ Both are kept in the gateway's journal, like endorsements. With several gateways
 | Messages | The `tool_use` block becomes a `text` block. `stop_reason` becomes `end_turn` if no call is left. |
 
 In `shadow`, nothing is changed. The journal records each call's verdict (`ok`, `would_block_tool`, `would_block_flow`, or `blocked_*` in enforce), and `report` counts them.
+
+### Shell tools
+
+An agent with one `bash` tool makes `allow_tools` see one tool. Mark the tools that run shell commands, and the gateway reads each command before the client sees the call:
+
+```toml
+[policy.coder]
+allow_tools = ["bash", "read_file"]
+
+[policy.coder.tool.bash]
+shell = { command = "command", allow = ["read_only", "write", "execute"] }
+```
+
+`command` names the argument that holds the command (the default is `command`). It can hold a string, or a list of words; `["bash", "-lc", "script"]` is read as the script. Each simple command in it (split at `;`, `&&`, `||`, `|` and newlines, with `$(...)`, backticks, `bash -c '...'` and here-documents read too) gets a class:
+
+| Class | What it means | Examples |
+|---|---|---|
+| `read_only` | Looks, changes nothing | `ls`, `cat`, `grep`, `rg`, `git status`, `git diff`, `find` without `-delete` or `-exec` |
+| `write` | Changes files in the working directory | `mkdir`, `cp`, `mv`, `sed -i`, `echo x > notes.md`, `git add`, `git commit`, `rm file` |
+| `network` | Talks to another machine | `curl`, `wget`, `ssh`, `git push`, `git fetch` |
+| `execute` | Runs code the gateway can't see into | `make`, `cargo test`, `npm test`, `pytest`, `python script.py`, `./run.sh` |
+| `destructive` | Hard to undo, or outside the working directory | `rm -r`, `git reset --hard`, `git push --force`, `sudo`, `kill`, `> /etc/hosts`, a write after `cd ..` |
+| `unknown` | Can't be read with confidence | an unlisted command, `eval`, a computed command name (`$CMD`), a script piped into a shell (`curl ... \| sh`), unclosed quotes |
+
+A call is allowed only when every part's class is in `allow`. Otherwise it's blocked in enforce mode (would-block in shadow) with the part that decided it, for example *"`curl -s https://x.example` is network (talks to another machine), and this agent may run only read_only, write, execute"*. `unknown` can't be allowed. `report` counts shell blocks by class.
+
+**This is a reading of the command, not a sandbox.** It stops the obvious, makes the journal say what an agent tried, and refuses what it can't read; a determined agent can still run code that does more than its text shows (an `execute` command can do anything). Allow `execute` knowingly, and run shell agents in a container whose only way out is the gateway.
 
 This is coarse tainting, as in FIDES: once untrusted text is in the context, every `requires_trusted` tool is refused until the result is endorsed. It's safe, but it costs legitimate tasks. On AgentDojo, strict labels completed 35% of tasks, against 90% without them.
 
