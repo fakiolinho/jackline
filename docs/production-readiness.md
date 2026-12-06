@@ -1,6 +1,6 @@
 # Road to production
 
-Jackline is alpha. This page says what "ready for production" means for it, where it stands, and what's left, in the order we plan to do it.
+Jackline is pre-1.0 and not yet ready for production. This page says what "ready for production" means for it, where it stands, and what's left, in the order we plan to do it.
 
 ## What "ready for production" means
 
