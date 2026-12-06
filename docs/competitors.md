@@ -1,6 +1,6 @@
 # Jackline vs its closest competitors
 
-**Date:** 2026-12-02, with AWS Greenlight added 2026-12-05
+**Date:** 2026-12-02, with AWS Greenlight added 2026-12-05 and AWS Bedrock AgentCore 2026-12-06
 **Compared against:** the guarantee spec, [`docs/spec/guarantees.md`](spec/guarantees.md) (G1–G9)
 **Method:** source code read directly from each repository (shallow clones, read only, nothing built or run), plus the full papers for CaMeL, FIDES, Progent and ETAS. Detailed notes with file and line references are in [`research_notes/Competitor deep read/`](<https://github.com/fakiolinho/jackline/tree/main/research_notes/Competitor%20deep%20read>).
 
@@ -71,6 +71,30 @@
 
 **What it means.** Tool permissions alone are becoming a commodity on the big platforms, with formal checks Jackline doesn't have. Jackline's distinct ground is the combination: hard spend budgets, data-flow labels, crash-safe execution and portability across clouds and providers. Dogwood being open source is an opening, not only a threat: the [Dogwood interop assessment](spec/dogwood-interop.md) looks at whether Jackline should read Dogwood rules.
 
+## Platform entrants: AWS Bedrock AgentCore
+
+**Added 2026-12-06,** from AWS's documentation, announcements and blog posts (sources below). The August announcement's text was read through search summaries, not in full, and nothing here was tried, so check details in AWS's docs.
+
+**What it is.** AgentCore is AWS's managed platform for running agents: a runtime, a gateway in front of tools, identity, memory and observability. Four parts overlap with Jackline:
+
+- **Policy** (generally available March 2026): Cedar rules checked before each tool call that goes through AgentCore Gateway. It denies by default, can use OAuth claims and tool inputs, and can be written in natural language and turned into Cedar.
+- **Temporal policies** (August 2026): Dogwood rules over sequences of actions, such as prerequisites, ordering, human approval steps and session budgets over values in tool calls (AWS's example caps a session's total trades at $60,000). The gateway also rate-limits tokens, requests and connection time per user, across tools and models.
+- **Egress:** domain allow-lists for agents in a VPC, through AWS Network Firewall.
+- **Limits and audit:** caps on a harness's iterations and timeout; traces in CloudWatch; control- and data-plane events in CloudTrail.
+
+| | AgentCore | Jackline |
+|---|---|---|
+| Tool allow-lists and argument conditions | ✅ Cedar, identity-aware, analysable | ✅ gateway policy (W4), shell command classes planned (0.3.0) |
+| Conditions over a session's earlier actions | ✅ temporal policies (Dogwood) | ❌ |
+| Budgets on model spend in dollars, reserved before each call | ❌ token rate limits per user, not dollar budgets | ✅ nested scopes, shared across gateways; time per run |
+| Data-flow labels against prompt injection | ❌ not described | ✅ library per value; gateway per context |
+| Network egress control for the agent's own traffic | ✅ Network Firewall in a VPC | Planned: egress proxy (0.4.0) |
+| Audit | CloudWatch and CloudTrail, kept by AWS | Hash-chained journal with signed run heads, `verify`, offline replay, evidence export |
+| Trying rules before enforcing | Not described for budgets | Shadow mode on real traffic, with a report of what it would have stopped |
+| Where it runs | AWS's gateway, runtime and VPC | Any cloud and provider, self-hosted, as a library or a gateway |
+
+**What it means.** AgentCore covers per-call tool permissions, session rules and egress as managed AWS services, and its policies can use identity and be analysed formally. Jackline's distinct ground is unchanged: dollar budgets reserved before every model call on nested scopes, data-flow labels, a record that can be verified without trusting the operator, shadow mode, and running outside one cloud with any provider. Its egress control comes in 0.4.0, and reading Dogwood rules is assessed in the [Dogwood interop assessment](spec/dogwood-interop.md).
+
 ## What changed in the spec (draft 0.2)
 
 1. **Data flow (G4) now uses labelled handles.** The CaMeL read found a real hole. As a library, Jackline can't see host Python, so labels would be lost on any string operation, and a call like `if "refund" in answer: issue_refund(100)` would pass even though the attacker decided it. Results now come back as opaque handles, readable only through a journaled `reveal()`. Every reveal raises a run-level context label, and every tool call carries it, whether the model or the host issued it.
@@ -119,5 +143,6 @@
 - BAML: [github.com/boundaryml/baml](https://github.com/boundaryml/baml), [docs](https://docs.boundaryml.com)
 - Chidori: ThousandBirdsInc on GitHub
 - ETAS: [arXiv 2607.17780](https://arxiv.org/abs/2607.17780)
+- AWS Bedrock AgentCore: [Policy (docs)](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy.html), [Policy generally available](https://aws.amazon.com/about-aws/whats-new/2026/03/policy-amazon-bedrock-agentcore-generally-available), [why Cedar](https://aws.amazon.com/blogs/security/why-policy-in-amazon-bedrock-agentcore-chose-cedar-for-securing-agentic-workflows/), [Policy and Lambda interceptors](https://aws.amazon.com/blogs/machine-learning/secure-ai-agents-with-policy-and-lambda-interceptors-in-amazon-bedrock-agentcore-gateway/), [behaviours and cost beyond a single action](https://aws.amazon.com/blogs/machine-learning/control-agent-behaviors-and-cost-beyond-a-single-action-new-capabilities-in-amazon-bedrock-agentcore/), [temporal policies](https://aws.amazon.com/blogs/machine-learning/securing-ai-agents-with-temporal-policies-in-amazon-bedrock-agentcore/), [domain control](https://aws.amazon.com/blogs/machine-learning/control-which-domains-your-ai-agents-can-access/), [harness operations](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/harness-operations.html)
 - AWS Greenlight: [AWS announcement](https://aws.amazon.com/about-aws/whats-new/2026/12/aws-greenlight-preview/), [InfoQ](https://www.infoq.com/news/2026/12/aws-greenlight-agents/) · Dogwood: [github.com/dogwood-policy/dogwood](https://github.com/dogwood-policy/dogwood/), [docs](https://dogwood-policy.github.io/dogwood/)
 - CaMeL: [arXiv 2503.18813](https://arxiv.org/abs/2503.18813) · FIDES: [arXiv 2505.23643](https://arxiv.org/abs/2505.23643) · Progent: [arXiv 2504.11703](https://arxiv.org/abs/2504.11703)
