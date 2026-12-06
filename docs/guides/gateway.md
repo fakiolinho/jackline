@@ -170,6 +170,16 @@ curl -s -H "Authorization: Bearer $GATEWAY_KEY" "http://127.0.0.1:8080/jackline/
 ```
 
 A limit that doesn't apply is `null`. Asking doesn't start a run's clock: a run that hasn't called the model yet has its full time left.
+### Refusals the agent can act on
+
+A refused call is an HTTP error by default: 402 for a budget, 429 for a rate limit, in the provider's error format, without `Retry-After`. Many agent loops stop on an error with nothing in the transcript. To have budget refusals arrive as an ordinary reply instead:
+
+```toml
+[refusals]
+budget = "message"
+```
+
+In enforce mode, a call refused for money, steps or time then gets a normal response in the provider's format (JSON or streamed, for Responses, Chat Completions and Messages) with a short note and no tool calls, such as *"[Jackline: this task reached the $5.00 spending limit for agents/task:1, so the model wasn't called. Raise the limit or start a new task to continue.]"* The loop ends cleanly and the note stays in the transcript. `X-Jackline-Verdict: refused_budget` and the journal still record the refusal. Rate limits stay 429s, since waiting fixes them, and shadow mode is unaffected.
 
 ## Shadow mode, then enforce
 

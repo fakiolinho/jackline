@@ -154,7 +154,7 @@ impl Policy {
             no_flow: raw.no_flow,
             tools,
             refusal_text: raw.refusal_text.unwrap_or_else(|| {
-                "[Jackline blocked this tool call: {reason}. Don't retry it; continue without it or tell the user what you can't do.]".into()
+                "[Jackline blocked this {tool} call: {reason}. Other tools and calls aren't affected. If there's another way to do the task within the rules, use it; if not, say what you couldn't do.]".into()
             }),
         })
     }

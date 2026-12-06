@@ -779,7 +779,35 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                     (
                         format!("refused_{kind}"),
                         r,
-                        Some(budget_refusal(endpoint, &e, &run_id)),
+                        Some(
+                            if !e.is_rate()
+                                && app.config.refusals.budget
+                                    == crate::config::BudgetRefusal::Message
+                            {
+                                let mut resp = crate::refusal::as_message(
+                                    endpoint,
+                                    model.as_deref().unwrap_or(""),
+                                    &crate::refusal::budget_text(&e),
+                                    stream,
+                                    &format!(
+                                        "jackline_{}",
+                                        &blake3::hash(run_id.as_bytes()).to_hex()[..16]
+                                    ),
+                                );
+                                let h = resp.headers_mut();
+                                h.insert(
+                                    HeaderName::from_static("x-jackline-run"),
+                                    header_value(&run_id),
+                                );
+                                h.insert(
+                                    HeaderName::from_static("x-jackline-verdict"),
+                                    header_value("refused_budget"),
+                                );
+                                resp
+                            } else {
+                                budget_refusal(endpoint, &e, &run_id)
+                            },
+                        ),
                     )
                 }
             }

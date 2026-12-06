@@ -1428,3 +1428,112 @@ async fn run_clocks_are_shared_through_redis() {
         "gateway b sees when the run started on a"
     );
 }
+
+const AS_MESSAGE: &str = r#"
+    [refusals]
+    budget = "message"
+    [[budget]]
+    scope = "agents/task:*"
+    usd = 0.000001
+"#;
+
+#[tokio::test]
+async fn a_budget_refusal_can_come_back_as_a_message() {
+    let env = setup("refusal-message", "enforce", AS_MESSAGE).await;
+    let cases = [
+        (
+            "/v1/responses",
+            json!({"model": "gpt-test", "input": "hi", "max_output_tokens": 50}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": "gpt-test", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 50}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 50}),
+        ),
+    ];
+    for (path, body) in cases {
+        for stream in [false, true] {
+            let mut body = body.clone();
+            body["stream"] = json!(stream);
+            let r = env
+                .client
+                .post(format!("http://{}{path}", env.gateway))
+                .bearer_auth(GATEWAY_KEY)
+                .header("x-jackline-scope", "agents/task:1")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "{path} stream={stream}");
+            assert_eq!(r.headers()["x-jackline-verdict"], "refused_budget");
+            let text = r.text().await.unwrap();
+            assert!(
+                text.contains("spending limit for agents/task:1"),
+                "{path} {stream}: {text}"
+            );
+            if !stream {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let said = match path {
+                    "/v1/responses" => v["output"][0]["content"][0]["text"].clone(),
+                    "/v1/chat/completions" => v["choices"][0]["message"]["content"].clone(),
+                    _ => v["content"][0]["text"].clone(),
+                };
+                assert!(said.as_str().unwrap().starts_with("[Jackline:"), "{v}");
+            } else {
+                // Every event is valid JSON, and the stream ends the way the API's do.
+                for line in text.lines().filter_map(|l| l.strip_prefix("data: ")) {
+                    if line != "[DONE]" {
+                        serde_json::from_str::<Value>(line).unwrap();
+                    }
+                }
+                let end = match path {
+                    "/v1/responses" => "response.completed",
+                    "/v1/chat/completions" => "[DONE]",
+                    _ => "message_stop",
+                };
+                assert!(text.contains(end), "{path}: {text}");
+            }
+        }
+    }
+    assert!(
+        env.log.lock().unwrap().is_empty(),
+        "nothing reached the provider"
+    );
+    let rows = env.rows();
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|r| r.verdict == "refused_budget"));
+}
+
+#[tokio::test]
+async fn shadow_mode_and_rate_limits_ignore_the_message_form() {
+    // Shadow forwards; a rate limit is still a 429.
+    let env = setup("refusal-shadow", "shadow", AS_MESSAGE).await;
+    let r = env
+        .post(req("hi", false), "agents/task:1", "m:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["x-jackline-verdict"], "would_refuse_budget");
+    assert_eq!(env.log.lock().unwrap().len(), 1);
+    let rate = "[refusals]\nbudget = \"message\"\n[[budget]]\nscope = \"p\"\ncalls_per_minute = 1";
+    let env = setup("refusal-rate", "enforce", rate).await;
+    assert_eq!(
+        env.post(req("hi", false), "p", "r:1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        env.post(req("hi", false), "p", "r:1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+}
