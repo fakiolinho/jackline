@@ -555,6 +555,31 @@ pub fn labelled(
                 results.extend(str_at(v, "tool_call_id"));
             }
         }
+        // Gemini: `functionCall` parts in model turns, `functionResponse`
+        // parts in user turns, matched by id, or by name without one.
+        Endpoint::Gemini => {
+            for part in v
+                .get("parts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(call) = part.get("functionCall") {
+                    if let Some(n) = str_at(call, "name") {
+                        names.insert(str_at(call, "id").unwrap_or_else(|| n.clone()), n);
+                    }
+                }
+                if let Some(resp) = part.get("functionResponse") {
+                    if let Some(n) = str_at(resp, "name") {
+                        let id = str_at(resp, "id").unwrap_or_else(|| n.clone());
+                        // A response names its function, so it can be
+                        // attributed even when its call isn't in the request.
+                        names.entry(id.clone()).or_insert(n);
+                        results.push(id);
+                    }
+                }
+            }
+        }
         Endpoint::Messages => {
             for block in v
                 .get("content")
@@ -578,6 +603,7 @@ pub fn labelled(
     let items = match endpoint {
         Endpoint::Responses => body.get("input"),
         Endpoint::ChatCompletions | Endpoint::Messages => body.get("messages"),
+        Endpoint::Gemini => body.get("contents"),
         _ => None,
     };
     for item in items.and_then(Value::as_array).into_iter().flatten() {
