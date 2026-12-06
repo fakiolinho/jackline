@@ -68,6 +68,39 @@ impl Exceeded {
     }
 }
 
+/// What a scope path has left: the tightest money and step limits on it, with
+/// the scope each belongs to. `None` where no limit of that kind applies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Remaining {
+    /// Micro-dollars left, over every `usd` and `usd_per_day` limit.
+    pub usd_micros: Option<(u64, String)>,
+    /// Calls left, over every `steps` limit.
+    pub steps: Option<(u64, String)>,
+}
+
+impl Remaining {
+    /// Fold the current counters of `checks` into the tightest limits.
+    /// `read` gives a counter's (spent + reserved micro-dollars, calls).
+    pub(crate) fn from_checks(
+        checks: &[Check<'_>],
+        mut read: impl FnMut(&(String, Window)) -> (u64, u64),
+    ) -> Self {
+        let mut out = Remaining::default();
+        for c in checks {
+            let (money, calls) = read(&c.key);
+            let (slot, left) = match c.limit {
+                "usd" | "usd_per_day" => (&mut out.usd_micros, c.limit_value.saturating_sub(money)),
+                "steps" => (&mut out.steps, c.limit_value.saturating_sub(calls)),
+                _ => continue,
+            };
+            if slot.as_ref().is_none_or(|(cur, _)| left < *cur) {
+                *slot = Some((left, c.key.0.clone()));
+            }
+        }
+        out
+    }
+}
+
 /// A reservation to settle later: the counters it touched.
 #[derive(Debug, Clone, Default)]
 pub struct Reservation {
@@ -226,6 +259,16 @@ impl Budgets {
         }
     }
 
+    /// What `scope`'s path has left now, reservations counted as spent.
+    pub fn remaining(&self, scope: &Scope, now_ms: u64) -> Remaining {
+        let checks = self.checks(scope, now_ms);
+        let counters = self.counters.lock().expect("budget lock");
+        Remaining::from_checks(&checks, |key| {
+            let c = counters.get(key).copied().unwrap_or_default();
+            (c.spent_micros + c.reserved_micros, c.calls)
+        })
+    }
+
     /// Money spent and reserved on a concrete scope today (for tests and metrics).
     pub fn today(&self, scope: &str, now_ms: u64) -> (u64, u64) {
         let counters = self.counters.lock().expect("budget lock");
@@ -265,6 +308,14 @@ impl BudgetStore {
         match self {
             BudgetStore::Memory(b) => b.settle(reservation, actual_micros),
             BudgetStore::Redis(r) => r.settle_in_background(reservation, actual_micros),
+        }
+    }
+
+    /// What `scope`'s path has left now (see `Budgets::remaining`).
+    pub async fn remaining(&self, scope: &Scope, now_ms: u64) -> anyhow::Result<Remaining> {
+        match self {
+            BudgetStore::Memory(b) => Ok(b.remaining(scope, now_ms)),
+            BudgetStore::Redis(r) => r.remaining(scope, now_ms).await,
         }
     }
 
@@ -371,6 +422,33 @@ mod tests {
         assert_eq!(b.today("platform/store:1", NOW), (0, 500));
         b.settle(&r, 500);
         assert_eq!(b.today("platform/store:1", NOW), (500, 0));
+    }
+
+    #[test]
+    fn remaining_is_the_tightest_limit_on_the_path() {
+        let b = budgets();
+        let s = Scope::parse("platform/store:1/conv:a").unwrap();
+        // Nothing spent: the store's 300 is tighter than the platform's 1000.
+        let r = b.remaining(&s, NOW);
+        assert_eq!(r.usd_micros, Some((300, "platform/store:1".into())));
+        assert_eq!(r.steps, Some((2, "platform/store:1/conv:a".into())));
+        // A reservation counts as spent until it settles.
+        let (res, _) = b.reserve(&s, 100, NOW, false);
+        let r = b.remaining(&s, NOW);
+        assert_eq!(r.usd_micros, Some((200, "platform/store:1".into())));
+        assert_eq!(r.steps.unwrap().0, 1);
+        b.settle(&res, 40);
+        assert_eq!(b.remaining(&s, NOW).usd_micros.unwrap().0, 260);
+        // Another store's spend doesn't count, the platform's would.
+        let other = Scope::parse("platform/store:2").unwrap();
+        let r = b.remaining(&other, NOW);
+        assert_eq!(r.usd_micros, Some((300, "platform/store:2".into())));
+        assert_eq!(r.steps, None);
+        // No rule at all: nothing to report.
+        assert_eq!(
+            b.remaining(&Scope::parse("elsewhere").unwrap(), NOW),
+            Remaining::default()
+        );
     }
 
     #[test]
