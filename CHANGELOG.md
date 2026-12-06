@@ -6,6 +6,7 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ### Added
 
+- **Gateway: a time limit per run.** `seconds` on a budget rule bounds how long a run may keep calling the model, from its first call; a later call is refused like any other budget (would-refuse in shadow). Gateways sharing Redis share run start times. The meter adds `X-Jackline-Budget-Remaining-Seconds`, and `GET /jackline/v1/budget?scope=...&run=...` returns what's left as JSON for harnesses that can't read headers.
 - **`jackline --version`**, and issue and pull request templates in the style of pq-doctor's: a pre-flight check on each, forms for bugs, enforcement gaps, integrations, features and docs, and a safety checklist on pull requests.
 - **Gateway: the budget left, in response headers.** With `[meter] headers = true`, forwarded responses carry `X-Jackline-Budget-Remaining-Usd`, `X-Jackline-Budget-Remaining-Steps` and `X-Jackline-Budget-Scope`: what the tightest limits on the call's scope path have left, counting the call at its worst case. Harnesses that show the model a cost meter can show the enforced numbers. Works with the memory and Redis budget stores; off by default.
 - **Dependency audit in CI.** A Dependencies job, part of "All checks passed" and also run weekly, checks Rust crates with cargo-deny (RustSec advisories, permissive licences only, crates.io as the only source; `deny.toml`), and the TypeScript and Python development dependencies with `npm audit` and `pip-audit`. The published npm and Python packages have no runtime dependencies.

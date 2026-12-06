@@ -288,6 +288,7 @@ struct RawBudget {
     usd_per_day: Option<f64>,
     steps: Option<u64>,
     calls_per_minute: Option<u64>,
+    seconds: Option<u64>,
 }
 
 /// One `[[budget]]` rule. Money is in micro-dollars.
@@ -298,6 +299,8 @@ pub struct BudgetRule {
     pub usd_micros_per_day: Option<u64>,
     pub steps: Option<u64>,
     pub calls_per_minute: Option<u64>,
+    /// How long a run may last, from its first call.
+    pub seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -399,11 +402,13 @@ impl Config {
                     .transpose()?,
                 steps: b.steps,
                 calls_per_minute: b.calls_per_minute,
+                seconds: b.seconds,
             };
             if rule.usd_micros.is_none()
                 && rule.usd_micros_per_day.is_none()
                 && rule.steps.is_none()
                 && rule.calls_per_minute.is_none()
+                && rule.seconds.is_none()
             {
                 bail!("budget for {} sets no limit", b.scope);
             }
