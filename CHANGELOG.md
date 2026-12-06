@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
+Shell-only agents: the gateway reads the commands in shell tool calls and allows only the kinds a policy lists, and a run's labels stay with it even when the agent edits its history.
+
 ### Added
 
 - **Gateway: labels stay with the run.** The gateway remembers every label a run's requests have carried, and checks calls against all of them, so a harness that drops or rewrites an untrusted tool result in its history (some let the model edit its transcript) no longer drops the label; only an endorsement does. With `strict_history = true`, a tool result whose call the gateway never sent in the run counts as untrusted and is journaled as unmatched.

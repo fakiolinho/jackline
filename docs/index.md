@@ -75,4 +75,4 @@ On the AgentDojo prompt-injection benchmark, we gave Jackline a scripted model t
 - **Using a coding agent?** Point it at [`llms.txt`](https://fakiolinho.github.io/jackline/llms.txt) and see [Coding agents](guides/coding-agents.md).
 
 !!! warning "Early software"
-    Jackline is pre-1.0 (0.2). The kernel, budgets, policy, approvals, resume and CLI work and are tested. It has run against a real model API only in benchmarks, and the API may still change. Don't rely on it in production yet.
+    Jackline is pre-1.0 (0.3). The kernel, budgets, policy, approvals, resume and CLI work and are tested. It has run against a real model API only in benchmarks, and the API may still change. Don't rely on it in production yet.
