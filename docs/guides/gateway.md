@@ -136,6 +136,25 @@ A streamed Chat Completions call reports its usage only if the request sets `str
 
 **Settling.** The provider's reported usage replaces the reservation. If a stream breaks or the client disconnects before the usage arrives, the reservation is kept as the cost and marked as estimated. A provider error with no usage costs nothing.
 
+### The budget left, for the agent's harness
+
+A harness can show the model or the user what's left of the budget the gateway enforces, instead of its own estimate. Turn on the meter:
+
+```toml
+[meter]
+headers = true
+```
+
+Every response the gateway forwards then carries:
+
+| Header | Value |
+|---|---|
+| `X-Jackline-Budget-Remaining-Usd` | Dollars left under the tightest `usd` or `usd_per_day` limit on the call's scope path, like `0.412800` |
+| `X-Jackline-Budget-Remaining-Steps` | Calls left under the tightest `steps` limit |
+| `X-Jackline-Budget-Scope` | The scope whose limit is tightest (money first, else steps) |
+
+The numbers count this call at its worst case, because its reservation is still held when the response starts. That's the same figure the next call is checked against. When the call settles for less, the difference comes back and shows on the next response. A header is left out when no limit of its kind applies to the path. Every response also carries `X-Jackline-Run`, the run ID, including one the gateway made up. The meter is off by default, because shadow mode promises an unchanged response. With Redis, the numbers are one read after the reservation, so another gateway's calls in between can make them slightly stale.
+
 ## Shadow mode, then enforce
 
 Start in `shadow`. Every check runs and is journaled with its verdict (`ok`, `would_refuse_budget`, `would_refuse_rate`, `would_refuse_unknown_price`), and every request is forwarded unchanged. After a while:

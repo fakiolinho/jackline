@@ -952,6 +952,20 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         }
     }
 
+    // What the scope path has left, counting this call at its worst case
+    // (`[meter] headers`). A failed read leaves the headers out.
+    let remaining = if app.config.meter.headers {
+        match app.budgets.remaining(&scope, now_ms()).await {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!(error = %e, "can't read the remaining budget for the meter headers");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut builder = Response::builder().status(response.status().as_u16());
     for (name, value) in response.headers() {
         let n = name.as_str();
@@ -972,6 +986,32 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             HeaderName::from_static("x-jackline-verdict"),
             header_value(&verdict),
         );
+    if let Some(r) = remaining {
+        // The scope whose limit is tightest: money first, else steps.
+        let tightest = r
+            .usd_micros
+            .as_ref()
+            .or(r.steps.as_ref())
+            .map(|(_, s)| s.clone());
+        if let Some((left, _)) = &r.usd_micros {
+            builder = builder.header(
+                HeaderName::from_static("x-jackline-budget-remaining-usd"),
+                header_value(&format!("{:.6}", *left as f64 / 1e6)),
+            );
+        }
+        if let Some((left, _)) = &r.steps {
+            builder = builder.header(
+                HeaderName::from_static("x-jackline-budget-remaining-steps"),
+                header_value(&left.to_string()),
+            );
+        }
+        if let Some(s) = tightest {
+            builder = builder.header(
+                HeaderName::from_static("x-jackline-budget-scope"),
+                header_value(&s),
+            );
+        }
+    }
 
     let call = Arc::new(Mutex::new(call));
     let on_chunk = call.clone();

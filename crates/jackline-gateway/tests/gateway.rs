@@ -806,6 +806,8 @@ async fn two_gateways_share_a_budget_through_redis() {
             journal = "{}"
             [upstream]
             base_url = "http://{upstream}/v1"
+            [meter]
+            headers = true
             [budget_store]
             kind = "redis"
             key_prefix = "{prefix}"
@@ -838,6 +840,12 @@ async fn two_gateways_share_a_budget_through_redis() {
     };
     let first = call(gateways[0]).await.unwrap();
     assert_eq!(first.status(), 200);
+    let left: f64 = first.headers()["x-jackline-budget-remaining-usd"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(left > 0.0 && left < 0.002, "read from Redis: {left}");
     let _ = first.bytes().await;
     // Settlement runs in the background; give it a moment.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1155,4 +1163,92 @@ async fn the_report_counts_what_the_guardrails_stopped() {
         metrics.contains("jackline_gateway_redactions_total 2"),
         "{metrics}"
     );
+}
+
+const METERED: &str = r#"
+    [meter]
+    headers = true
+    [[budget]]
+    scope = "platform/store:*"
+    usd = 0.004
+    [[budget]]
+    scope = "platform/store:*/conv:*"
+    steps = 3
+"#;
+
+fn remaining_usd(r: &reqwest::Response) -> f64 {
+    r.headers()["x-jackline-budget-remaining-usd"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_meter_headers_say_what_the_scope_path_has_left() {
+    let env = setup("meter", "enforce", METERED).await;
+    let scope = "platform/store:1/conv:a";
+
+    let first = env
+        .post(req("hi", false), scope, "m:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let h = first.headers();
+    assert_eq!(h["x-jackline-budget-remaining-steps"], "2");
+    assert_eq!(h["x-jackline-budget-scope"], "platform/store:1");
+    // This call's worst case is already counted.
+    let after_first = remaining_usd(&first);
+    assert!(after_first > 0.0 && after_first < 0.004, "{after_first}");
+    let _ = first.bytes().await;
+    wait_for_finished(&env, 1).await;
+
+    // A stream carries them too, and the numbers go down.
+    let second = env
+        .post(req("hi", true), scope, "m:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.headers()["x-jackline-budget-remaining-steps"], "1");
+    assert!(remaining_usd(&second) < after_first);
+    let _ = drain(second).await;
+
+    // A scope with no limit of a kind gets no header for it.
+    let other = env
+        .post(req("hi", false), "platform/store:2", "m:2")
+        .send()
+        .await
+        .unwrap();
+    assert!(other
+        .headers()
+        .get("x-jackline-budget-remaining-steps")
+        .is_none());
+    assert!(other
+        .headers()
+        .get("x-jackline-budget-remaining-usd")
+        .is_some());
+    let unlimited = env
+        .post(req("hi", false), "elsewhere", "m:3")
+        .send()
+        .await
+        .unwrap();
+    assert!(unlimited
+        .headers()
+        .get("x-jackline-budget-remaining-usd")
+        .is_none());
+    assert!(unlimited.headers().get("x-jackline-budget-scope").is_none());
+}
+
+#[tokio::test]
+async fn the_meter_headers_are_off_by_default() {
+    let env = setup("meter-off", "shadow", STORE_BUDGET).await;
+    let r = env
+        .post(req("hi", false), "platform/store:1", "o:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("x-jackline-budget-remaining-usd").is_none());
+    assert!(r.headers().get("x-jackline-run").is_some());
 }

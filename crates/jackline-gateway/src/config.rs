@@ -74,6 +74,18 @@ struct RawConfig {
     budget: Vec<RawBudget>,
     #[serde(default)]
     egress: crate::egress::EgressConfig,
+    #[serde(default)]
+    meter: MeterConfig,
+}
+
+/// The `[meter]` section: what the gateway tells the client about its budget.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeterConfig {
+    /// Add `X-Jackline-Budget-Remaining-*` headers to forwarded responses.
+    /// Off by default: shadow mode promises an unchanged response.
+    #[serde(default)]
+    pub headers: bool,
 }
 
 fn default_listen() -> SocketAddr {
@@ -307,6 +319,7 @@ pub struct Config {
     pub prices: Prices,
     pub budgets: Vec<BudgetRule>,
     pub egress: crate::egress::EgressConfig,
+    pub meter: MeterConfig,
 }
 
 fn micros(usd: f64, what: &str) -> Result<u64> {
@@ -438,6 +451,7 @@ impl Config {
             prices: Prices { book },
             budgets,
             egress: raw.egress,
+            meter: raw.meter,
         })
     }
 }

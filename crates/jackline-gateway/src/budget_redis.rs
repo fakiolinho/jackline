@@ -221,6 +221,46 @@ impl RedisBudgets {
         });
     }
 
+    /// What `scope`'s path has left now, reservations counted as spent (see
+    /// `Budgets::remaining`). One pipelined read; not atomic with other
+    /// gateways' reservations, which is fine for a meter.
+    pub async fn remaining(&self, scope: &Scope, now_ms: u64) -> Result<crate::budget::Remaining> {
+        let checks = self.rules.checks(scope, now_ms);
+        let mut keys: Vec<(String, Window)> = Vec::new();
+        for c in &checks {
+            if !keys.contains(&c.key) {
+                keys.push(c.key.clone());
+            }
+        }
+        if keys.is_empty() {
+            return Ok(crate::budget::Remaining::default());
+        }
+        let mut pipe = redis::pipe();
+        for (s, w) in &keys {
+            pipe.cmd("HMGET")
+                .arg(self.key(s, *w))
+                .arg("spent")
+                .arg("reserved")
+                .arg("calls");
+        }
+        let mut conn = self.conn.clone();
+        let rows: Vec<(Option<i64>, Option<i64>, Option<i64>)> = pipe
+            .query_async(&mut conn)
+            .await
+            .context("Redis budget read failed")?;
+        let values: HashMap<&(String, Window), (u64, u64)> = keys
+            .iter()
+            .zip(rows)
+            .map(|(k, (spent, reserved, calls))| {
+                let n = |v: Option<i64>| v.unwrap_or(0).max(0) as u64;
+                (k, (n(spent) + n(reserved), n(calls)))
+            })
+            .collect();
+        Ok(crate::budget::Remaining::from_checks(&checks, |k| {
+            values.get(k).copied().unwrap_or_default()
+        }))
+    }
+
     /// The reservation a call made, rebuilt from its scope and start time (to
     /// settle calls a crashed gateway left open).
     pub fn reservation_for(&self, scope: &Scope, started_ms: u64, amount: u64) -> Reservation {
