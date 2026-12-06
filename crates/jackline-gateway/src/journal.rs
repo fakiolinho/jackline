@@ -262,6 +262,12 @@ impl Journal {
                 at_ms       INTEGER NOT NULL,
                 PRIMARY KEY (run_id, call_id)
              );
+             CREATE TABLE IF NOT EXISTS run_labels (
+                run_id      TEXT    NOT NULL,
+                source      TEXT    NOT NULL,
+                label       TEXT    NOT NULL,
+                PRIMARY KEY (run_id, source, label)
+             );
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         conn.execute(
@@ -638,6 +644,51 @@ impl Journal {
         let mut stmt = conn.prepare("SELECT call_id FROM endorsements WHERE run_id = ?1")?;
         let rows = stmt.query_map(params![run_id], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Remember the labels a run's request carried, with their sources, so a
+    /// later request is checked against them even if the history drops them.
+    pub fn record_labels(&self, run_id: &str, sources: &[(String, String)]) -> Result<()> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().expect("journal lock");
+        for (source, label) in sources {
+            conn.execute(
+                "INSERT OR IGNORE INTO run_labels (run_id, source, label) VALUES (?1, ?2, ?3)",
+                params![run_id, source, label],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Every (source, label) a run's requests have carried.
+    pub fn run_labels(&self, run_id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare("SELECT source, label FROM run_labels WHERE run_id = ?1")?;
+        let rows = stmt.query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The tool call ids this gateway sent to the client in a run's responses.
+    pub fn seen_calls(&self, run_id: &str) -> Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT tool_detail FROM calls WHERE run_id = ?1 AND tool_detail IS NOT NULL",
+        )?;
+        let details = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for d in details {
+            let v: serde_json::Value = serde_json::from_str(&d?).unwrap_or_default();
+            for f in v.as_array().into_iter().flatten() {
+                if let Some(id) = f.get("call_id").and_then(serde_json::Value::as_str) {
+                    if !id.is_empty() {
+                        out.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// A run's calls in order, with their stored payloads (for replay and export).
