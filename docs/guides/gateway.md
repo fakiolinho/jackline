@@ -546,6 +546,26 @@ jackline-gateway replay --fixtures tests/fixtures
 
 Replayed responses are the stored, redacted text, so a test sees `[redacted:email]` where the live response had an address. A run recorded in `hashed` or `none` mode answers **424**: there's nothing to replay.
 
+## Latency
+
+`crates/jackline-gateway/examples/load.rs` measures what the gateway adds: a fake provider that answers at once, the gateway in front of it with its journal on local disk, and Responses calls at a fixed rate, JSON and streamed. It reports the gateway's own time before forwarding (auth, the budget reservation, the policy and the journal write, from the journal's `overhead_us`) and the end-to-end latency with and without the gateway:
+
+```bash
+cargo run --release -p jackline-gateway --example load -- 200 30
+```
+
+Set `JACKLINE_TEST_REDIS_URL` to keep the budgets in Redis. The Gateway latency workflow runs both weekly on a GitHub runner and puts the tables in its summary.
+
+Measured on an Apple M1 Pro (8 cores) at 200 calls a second for 10 seconds, milliseconds:
+
+| | Budgets in memory, p50 / p95 / p99 | Budgets in Redis (Docker), p50 / p95 / p99 |
+|---|---|---|
+| Gateway time before forwarding | 0.02 / 0.06 / 0.15 | 0.62 / 1.60 / 7.50 |
+| Added end to end, JSON | 0.63 / 2.29 / 2.67 | 1.16 / 5.05 / 53.90 |
+| Added end to end, streamed | 0.78 / 3.01 / 7.07 | 1.19 / 3.03 / 3.76 |
+
+The spec's target, under 5 ms added at p95, holds in memory and is at the edge with Redis running in Docker Desktop, whose own latency spikes show at p99. Measure on your hardware and at your request rate before relying on these; a provider's own latency, hundreds of milliseconds to seconds, dwarfs them.
+
 ## Metrics and health
 
 - `GET /healthz` returns `ok`.

@@ -279,7 +279,7 @@ The preview (`crates/jackline-gateway`) covers:
 - **Gemini:** `generateContent` and `streamGenerateContent` to a `[gemini]` upstream: priced from `usageMetadata`, capped by `generationConfig.maxOutputTokens`, `functionCall` parts through the tool gate, labels from `functionResponse` parts, refusals in Google's error shape.
 - **W7:** `jackline-gateway replay` serves runs recorded in `full` mode, from the journal or from `export`ed JSONL fixtures, matched by run and position; a differing request gets 409 with the first difference as a JSON path.
 
-Measured against a fake provider on a laptop, the gateway added 0.08 ms at p50 and 0.19 ms at p95 before forwarding.
+Measured against a fake provider (see [Latency](../guides/gateway.md#latency)): at 200 calls a second, the gateway's own time before forwarding is under 0.1 ms at p95 with budgets in memory and about 1.6 ms with Redis; end to end it adds 2–3 ms at p95 in memory and 3–5 ms with Redis.
 
 ### Findings from a design partner's stack (laravel/ai 1.4.1)
 

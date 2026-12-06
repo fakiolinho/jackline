@@ -1,0 +1,36 @@
+# What the gateway adds to a call (crates/jackline-gateway/examples/load.rs),
+# weekly and on demand, with budgets in memory and in Redis. The tables go to
+# the job summary.
+name: Gateway latency
+
+on:
+  schedule:
+    - cron: "41 5 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  latency:
+    name: Gateway latency
+    runs-on: ubuntu-24.04
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Budgets in memory
+        run: cargo run -q --release -p jackline-gateway --example load -- 200 30 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Budgets in Redis
+        env:
+          JACKLINE_TEST_REDIS_URL: redis://127.0.0.1:6379
+        run: |
+          echo >> "$GITHUB_STEP_SUMMARY"
+          cargo run -q --release -p jackline-gateway --example load -- 200 30 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Machine
+        run: |
+          { echo; echo "Runner: $(nproc) CPUs, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"; } >> "$GITHUB_STEP_SUMMARY"
