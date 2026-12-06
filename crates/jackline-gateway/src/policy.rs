@@ -37,6 +37,10 @@ pub struct RawPolicy {
     no_flow: Vec<(String, String)>,
     /// What the model sees in place of a blocked call.
     refusal_text: Option<String>,
+    /// A tool result whose call this gateway never sent in the run counts as
+    /// untrusted (a forged or edited history).
+    #[serde(default)]
+    strict_history: bool,
     #[serde(default)]
     tool: BTreeMap<String, RawToolRule>,
 }
@@ -88,6 +92,7 @@ pub struct Policy {
     no_flow: Vec<(String, String)>,
     tools: HashMap<String, ToolRule>,
     refusal_text: String,
+    pub strict_history: bool,
 }
 
 /// Why a call is blocked.
@@ -153,6 +158,7 @@ impl Policy {
             allow,
             no_flow: raw.no_flow,
             tools,
+            strict_history: raw.strict_history,
             refusal_text: raw.refusal_text.unwrap_or_else(|| {
                 "[Jackline blocked this {tool} call: {reason}. Other tools and calls aren't affected. If there's another way to do the task within the rules, use it; if not, say what you couldn't do.]".into()
             }),
@@ -341,6 +347,29 @@ pub fn context_labels(
     endorsed: &HashSet<String>,
     client_labels: &[String],
 ) -> BTreeSet<String> {
+    labelled(policy, endpoint, body, endorsed, client_labels, None).labels
+}
+
+/// The labels in a request, where each came from, and the tool results whose
+/// calls this gateway never sent in the run (with `strict_history`).
+#[derive(Debug, Default)]
+pub struct Labelled {
+    pub labels: BTreeSet<String>,
+    /// (source, label): a tool call id, or `client` for `X-Jackline-Labels`.
+    pub sources: Vec<(String, String)>,
+    pub unmatched: Vec<String>,
+}
+
+/// `context_labels`, with each label's source. With `seen` (the call ids the
+/// gateway sent in this run), a result for any other call is untrusted.
+pub fn labelled(
+    policy: &Policy,
+    endpoint: Endpoint,
+    body: &Value,
+    endorsed: &HashSet<String>,
+    client_labels: &[String],
+    seen: Option<&HashSet<String>>,
+) -> Labelled {
     let mut names: HashMap<String, String> = HashMap::new();
     let mut results: Vec<String> = Vec::new();
     let mut visit = |v: &Value| match endpoint {
@@ -399,21 +428,32 @@ pub fn context_labels(
     for item in items.and_then(Value::as_array).into_iter().flatten() {
         visit(item);
     }
-    let mut labels: BTreeSet<String> = client_labels.iter().cloned().collect();
+    let mut out = Labelled::default();
+    for l in client_labels {
+        out.labels.insert(l.clone());
+        out.sources.push(("client".into(), l.clone()));
+    }
     for id in results {
         if endorsed.contains(&id) {
             continue;
         }
-        // A result whose call isn't in the request can't be attributed: treat
-        // it as untrusted.
-        match names.get(&id) {
-            Some(tool) => labels.extend(policy.output_label(tool).map(str::to_string)),
-            None => {
-                labels.insert(UNTRUSTED.into());
-            }
+        let forged = seen.is_some_and(|s| !s.contains(&id));
+        if forged {
+            out.unmatched.push(id.clone());
+        }
+        // A result whose call isn't in the request can't be attributed, and
+        // one whose call the gateway never sent may be forged: both are
+        // untrusted.
+        let label = match names.get(&id) {
+            Some(tool) if !forged => policy.output_label(tool).map(str::to_string),
+            _ => Some(UNTRUSTED.to_string()),
+        };
+        if let Some(l) = label {
+            out.labels.insert(l.clone());
+            out.sources.push((id, l));
         }
     }
-    labels
+    out
 }
 
 fn str_at(v: &Value, key: &str) -> Option<String> {

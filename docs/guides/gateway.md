@@ -304,6 +304,15 @@ curl -s http://127.0.0.1:8080/jackline/v1/endorse -H "Authorization: Bearer $KEY
 
 Endorsements are per run, so send `X-Jackline-Run`.
 
+**Labels stay with the run.** The gateway remembers every label a run's requests have carried, and where each came from, and checks a call against all of them, not only the ones in the current request. A harness that trims or rewrites its history (some let the model edit its own transcript) can't drop an untrusted result's label that way; only an endorsement removes it. Client labels from `X-Jackline-Labels` stay for the run too. With `strict_history = true` in a policy, a tool result whose call this gateway never sent in the run (a forged call and result, say) counts as untrusted, and the journal records it as unmatched:
+
+```toml
+[policy.support]
+strict_history = true
+```
+
+Both are kept in the gateway's journal, like endorsements. With several gateways, send a run's requests to the same one: another gateway doesn't see its labels or endorsements yet, and with `strict_history` it treats calls it didn't send as unmatched.
+
 **Blocking.** The gateway never holds back text, only the events that make up a tool call, and only until the call is complete. In `enforce`, a blocked call is replaced by text the model and the client can read: the `refusal_text`, with `{tool}` and `{reason}` filled in.
 
 | API | Replacement |

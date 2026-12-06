@@ -875,7 +875,27 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                         .collect()
                 })
                 .unwrap_or_default();
-            let labels = crate::policy::context_labels(p, endpoint, b, &endorsed, &client);
+            let seen = if p.strict_history {
+                Some(app.journal.seen_calls(&run_id).unwrap_or_default())
+            } else {
+                None
+            };
+            let found = crate::policy::labelled(p, endpoint, b, &endorsed, &client, seen.as_ref());
+            // Labels stay with the run: a history that drops a result, or is
+            // edited, doesn't drop its label. Endorsement removes it.
+            let mut labels = found.labels;
+            for (source, label) in app.journal.run_labels(&run_id).unwrap_or_default() {
+                if !endorsed.contains(&source) {
+                    labels.insert(label);
+                }
+            }
+            if let Err(e) = app.journal.record_labels(&run_id, &found.sources) {
+                app.metrics.count("journal_error");
+                tracing::error!(error = %e, "recording a run's labels failed");
+            }
+            if !found.unmatched.is_empty() {
+                detail.insert("unmatched_results".into(), json!(found.unmatched));
+            }
             detail.insert("policy".into(), json!(p.name));
             if !labels.is_empty() {
                 detail.insert("labels".into(), json!(labels));

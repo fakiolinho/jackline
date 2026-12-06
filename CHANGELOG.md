@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **Gateway: labels stay with the run.** The gateway remembers every label a run's requests have carried, and checks calls against all of them, so a harness that drops or rewrites an untrusted tool result in its history (some let the model edit its transcript) no longer drops the label; only an endorsement does. With `strict_history = true`, a tool result whose call the gateway never sent in the run counts as untrusted and is journaled as unmatched.
+
 ## [0.2.0] - 2026-12-06
 
 The first release without "alpha" in its version: before 1.0, minor versions may still change the API, but pip and cargo now install releases without `--pre`. For minimal agent harnesses: the gateway shows agents the budget they have left and limits a run's time, refuses in a form agents can act on, writes a policy note for the model, and keeps a run's labels when the history is edited. Also a dependency audit in CI and SBOMs with each release.

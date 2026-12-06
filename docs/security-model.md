@@ -137,6 +137,10 @@ The gateway's `[egress] pq` setting guards against "harvest now, decrypt later":
 
 A hybrid group such as X25519MLKEM768 uses ML-KEM-768. CNSA 2.0 specifies ML-KEM-1024, which `evidence export` counts separately.
 
+### Labels are per gateway
+
+The gateway's context labels are sticky per run, so a history the agent edits can't drop them, and `strict_history` catches tool results for calls the gateway never sent. Both are kept in each gateway's journal: behind a load balancer, keep a run on one gateway, or another gateway won't see its earlier labels.
+
 ### Other limits in the current code
 
 - **Resume can't tell a crashed run from one still running** in another process. Only resume a run whose process is gone.
