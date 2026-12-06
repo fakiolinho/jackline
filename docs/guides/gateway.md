@@ -180,6 +180,24 @@ budget = "message"
 ```
 
 In enforce mode, a call refused for money, steps or time then gets a normal response in the provider's format (JSON or streamed, for Responses, Chat Completions and Messages) with a short note and no tool calls, such as *"[Jackline: this task reached the $5.00 spending limit for agents/task:1, so the model wasn't called. Raise the limit or start a new task to continue.]"* The loop ends cleanly and the note stays in the transcript. `X-Jackline-Verdict: refused_budget` and the journal still record the refusal. Rate limits stay 429s, since waiting fixes them, and shadow mode is unaffected.
+### A note for the model
+
+A model that knows its limits plans around them instead of probing them. `describe` prints a short note, generated from the config, for the agent's system prompt:
+
+```bash
+jackline-gateway describe --config jackline.toml --scope agents/task:1
+```
+
+```text
+You work through a Jackline gateway as agents/task:1. It checks every model call and tool call before it happens.
+Budget: at most $100.00 a day for agents; $5.00 in total for this task; 200 model calls for this task.
+Each call's worst-case cost is counted before it's sent, so a long answer near the end of the budget can be refused. ...
+You may call these tools: read_file, search_web, send_email, write_file. Calls to other tools are blocked.
+send_email is blocked once untrusted tool output (web pages, emails, documents) is in the conversation, unless the user endorses it.
+...
+```
+
+It covers the budgets on the scope's path and the policy a request on that scope gets (`--policy` picks another). It reads the same in shadow mode, so shadow mode sees the behaviour enforcing will.
 
 ## Shadow mode, then enforce
 

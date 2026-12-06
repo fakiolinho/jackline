@@ -44,6 +44,8 @@ usd_per_day = 100.0
 - **The meter can show the enforced numbers.** With `[meter] headers = true`, each response carries `X-Jackline-Budget-Remaining-Usd` and `X-Jackline-Budget-Remaining-Steps`. A harness can print them in its footer instead of its own estimate.
 - **A model-chosen timeout isn't a budget.** A shell command the model gives 24 hours runs in the harness's process; the gateway only sees model calls. Cap wall-clock time in the harness or the sandbox (for example, the container's own timeout).
 
+Put `jackline-gateway describe --scope agents/task:1` in the system prompt, so the model knows its limits instead of finding them by hitting them.
+
 Start in `mode = "shadow"`: nothing is refused, and `jackline-gateway report` shows what the budgets would have stopped.
 
 ## A record the agent can't edit
