@@ -59,6 +59,7 @@ struct Tally {
     rate_limited: u64,
     unknown_price: u64,
     tool: BTreeMap<String, u64>,
+    shell_by_class: BTreeMap<String, u64>,
     flow: BTreeMap<String, u64>,
     flow_by_tool: BTreeMap<String, u64>,
     flow_labels: BTreeMap<String, u64>,
@@ -77,6 +78,7 @@ impl Tally {
             "rate_limited_calls": self.rate_limited,
             "unpriced_model_calls": self.unknown_price,
             "tool_calls_outside_permissions": self.tool,
+            "shell_commands_by_class": self.shell_by_class,
             "tool_calls_in_untrusted_context": {
                 "by_rule": self.flow,
                 "by_tool": self.flow_by_tool,
@@ -190,6 +192,9 @@ fn saves(rows: &[&Row]) -> Value {
                 }
             } else {
                 *t.tool.entry(rule.to_string()).or_default() += 1;
+                if let Some(class) = f.get("class").and_then(Value::as_str) {
+                    *t.shell_by_class.entry(class.to_string()).or_default() += 1;
+                }
             }
             incidents.push(json!({
                 "at_ms": r.started_ms, "run_id": r.run_id, "scope": r.scope, "shadow": !blocked,
@@ -403,8 +408,18 @@ fn render_tally(out: &mut String, t: &Value, would: bool) {
         .unwrap_or(0);
     if tool_n > 0 {
         out.push_str(&format!(
-            "  {tool_n} tool calls {} outside the agent's permissions (ungranted tools or arguments over a limit)\n",
+            "  {tool_n} tool calls {} outside the agent's permissions (ungranted tools, arguments over a limit, or shell commands of a kind it may not run)\n",
             verb("blocked", "would have been blocked")
+        ));
+    }
+    let shell: Vec<String> = t["shell_commands_by_class"]
+        .as_object()
+        .map(|m| m.iter().map(|(k, n)| format!("{k} ×{n}")).collect())
+        .unwrap_or_default();
+    if !shell.is_empty() {
+        out.push_str(&format!(
+            "    shell commands by kind: {}\n",
+            shell.join(", ")
         ));
     }
 }

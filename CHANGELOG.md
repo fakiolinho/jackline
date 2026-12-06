@@ -7,6 +7,7 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 ### Added
 
 - **Gateway: labels stay with the run.** The gateway remembers every label a run's requests have carried, and checks calls against all of them, so a harness that drops or rewrites an untrusted tool result in its history (some let the model edit its transcript) no longer drops the label; only an endorsement does. With `strict_history = true`, a tool result whose call the gateway never sent in the run counts as untrusted and is journaled as unmatched.
+- **Gateway: shell commands in tool policy.** A tool rule with `shell = { command = "command", allow = [...] }` has each command in a shell tool call read and classified (`read_only`, `write`, `network`, `execute`, `destructive`, `unknown`), and blocked unless every part's class is allowed, in every API, streamed or not. Blocks are journaled with the part and its class, and `report` counts them by class. A fuzz target checks the classifier. It's a reading of the command, not a sandbox, and the docs say so.
 
 ## [0.2.0] - 2026-12-06
 

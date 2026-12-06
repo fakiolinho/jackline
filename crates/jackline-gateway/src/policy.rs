@@ -53,6 +53,22 @@ struct RawToolRule {
     requires_trusted: bool,
     #[serde(default)]
     args: BTreeMap<String, RawArg>,
+    /// This tool runs shell commands: read them (`crate::shell`).
+    shell: Option<RawShell>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawShell {
+    /// The argument that holds the command (a string, or an argv list).
+    #[serde(default = "default_command_arg")]
+    command: String,
+    /// The classes of command the agent may run.
+    allow: Vec<crate::shell::Class>,
+}
+
+fn default_command_arg() -> String {
+    "command".into()
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -82,6 +98,13 @@ struct ToolRule {
     output_label: Option<String>,
     requires_trusted: bool,
     args: BTreeMap<String, ArgRule>,
+    shell: Option<ShellRule>,
+}
+
+#[derive(Debug, Clone)]
+struct ShellRule {
+    command: String,
+    allow: BTreeSet<crate::shell::Class>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,18 +119,20 @@ pub struct Policy {
 }
 
 /// Why a call is blocked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Violation {
-    /// `not_granted`, `argument`, `requires_trusted` or `no_flow`.
+    /// `not_granted`, `argument`, `shell`, `requires_trusted` or `no_flow`.
     pub rule: &'static str,
     pub message: String,
+    /// For `shell`: the class of the part that was refused.
+    pub class: Option<&'static str>,
 }
 
 impl Violation {
     /// Grants and arguments are tool checks; the rest are data flow.
     pub fn kind(&self) -> &'static str {
         match self.rule {
-            "not_granted" | "argument" => "tool",
+            "not_granted" | "argument" | "shell" => "tool",
             _ => "flow",
         }
     }
@@ -137,12 +162,27 @@ impl Policy {
                     },
                 );
             }
+            let shell = match r.shell {
+                None => None,
+                Some(s) => {
+                    if s.allow.contains(&crate::shell::Class::Unknown) {
+                        bail!(
+                            "policy {name}: tool {tool}: shell can't allow unknown: it means the command couldn't be read"
+                        );
+                    }
+                    Some(ShellRule {
+                        command: s.command,
+                        allow: s.allow.into_iter().collect(),
+                    })
+                }
+            };
             tools.insert(
                 tool,
                 ToolRule {
                     output_label: r.output_label,
                     requires_trusted: r.requires_trusted,
                     args,
+                    shell,
                 },
             );
         }
@@ -194,6 +234,13 @@ impl Policy {
         names.sort();
         for name in names {
             let rule = &self.tools[name];
+            if let Some(sh) = &rule.shell {
+                let kinds: Vec<&str> = sh.allow.iter().map(|c| c.as_str()).collect();
+                out.push(format!(
+                    "{name} runs shell commands. Allowed kinds: {}. Commands of any other kind (network, destructive, ...), and commands that can't be read with confidence, are blocked; keep commands plain and one step at a time.",
+                    kinds.join(", ")
+                ));
+            }
             if rule.requires_trusted {
                 out.push(format!(
                     "{name} is blocked once untrusted tool output (web pages, emails, documents) is in the conversation, unless the user endorses it."
@@ -254,6 +301,7 @@ impl Policy {
             return Err(Violation {
                 rule: "not_granted",
                 message: format!("{name} isn't granted to this agent"),
+                class: None,
             });
         }
         let rule = self.tools.get(name).cloned().unwrap_or_default();
@@ -263,12 +311,16 @@ impl Policy {
                 check_arg(name, arg, args.get(arg), c)?;
             }
         }
+        if let Some(sh) = &rule.shell {
+            check_shell(name, arguments, sh)?;
+        }
         if rule.requires_trusted && labels.contains(UNTRUSTED) {
             return Err(Violation {
                 rule: "requires_trusted",
                 message: format!(
                     "{name} needs a trusted context, and untrusted tool output is in it"
                 ),
+                class: None,
             });
         }
         for (label, tool) in &self.no_flow {
@@ -276,11 +328,80 @@ impl Policy {
                 return Err(Violation {
                     rule: "no_flow",
                     message: format!("data labelled {label} may not flow to {name}"),
+                    class: None,
                 });
             }
         }
         Ok(())
     }
+}
+
+/// The command in a shell tool call: a string, or an argv list
+/// (`["bash", "-lc", "script"]` reads the script).
+fn shell_command(arguments: &str, arg: &str) -> Option<String> {
+    let args: Value = serde_json::from_str(arguments).ok()?;
+    match args.get(arg)? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
+            let words: Vec<&str> = items.iter().map(Value::as_str).collect::<Option<_>>()?;
+            let shells = [
+                "sh",
+                "bash",
+                "zsh",
+                "dash",
+                "/bin/sh",
+                "/bin/bash",
+                "/bin/zsh",
+            ];
+            if words.len() == 3
+                && shells.contains(&words[0])
+                && words[1].starts_with('-')
+                && words[1].ends_with('c')
+            {
+                return Some(words[2].to_string());
+            }
+            Some(
+                words
+                    .iter()
+                    .map(|w| format!("'{}'", w.replace('\'', "'\\''")))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn check_shell(tool: &str, arguments: &str, rule: &ShellRule) -> Result<(), Violation> {
+    let allowed = || {
+        rule.allow
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let Some(command) = shell_command(arguments, &rule.command) else {
+        return Err(Violation {
+            rule: "shell",
+            message: format!("{tool}: no command in argument {} to read", rule.command),
+            class: None,
+        });
+    };
+    let parts = crate::shell::classify(&command);
+    if let Some(p) = parts.iter().find(|p| !rule.allow.contains(&p.class)) {
+        return Err(Violation {
+            rule: "shell",
+            message: format!(
+                "`{}` is {} ({}), and this agent may run only {}",
+                p.text,
+                p.class.as_str(),
+                p.why,
+                allowed()
+            ),
+            class: Some(p.class.as_str()),
+        });
+    }
+    Ok(())
 }
 
 fn label_matches(pattern: &str, label: &str) -> bool {
@@ -295,6 +416,7 @@ fn check_arg(tool: &str, arg: &str, value: Option<&Value>, c: &ArgRule) -> Resul
         Err(Violation {
             rule: "argument",
             message: format!("{tool}: argument {arg} {what}"),
+            class: None,
         })
     };
     let Some(v) = value.filter(|v| !v.is_null()) else {
@@ -566,6 +688,87 @@ mod tests {
                 .unwrap_err()
                 .rule,
             "no_flow"
+        );
+    }
+
+    fn coder() -> Policy {
+        let raw: RawPolicy = toml::from_str(
+            r#"
+            allow_tools = ["bash", "shell"]
+            [tool.bash]
+            shell = { allow = ["read_only", "write", "execute"] }
+            [tool.shell]
+            shell = { command = "argv", allow = ["read_only"] }
+            "#,
+        )
+        .unwrap();
+        Policy::from_raw("coder", raw).unwrap()
+    }
+
+    #[test]
+    fn shell_tools_allow_only_the_classes_listed() {
+        let p = coder();
+        let none = labels(&[]);
+        let call = |tool: &str, args: serde_json::Value| p.check(tool, &args.to_string(), &none);
+        assert!(call("bash", json!({"command": "cargo test && git diff"})).is_ok());
+        assert!(call(
+            "bash",
+            json!({"command": "mkdir -p out && echo hi > out/a.txt"})
+        )
+        .is_ok());
+
+        let v = call(
+            "bash",
+            json!({"command": "ls && curl -s https://x.example | head"}),
+        )
+        .unwrap_err();
+        assert_eq!((v.rule, v.kind()), ("shell", "tool"));
+        assert!(
+            v.message.contains("`curl -s https://x.example` is network"),
+            "{}",
+            v.message
+        );
+        assert!(
+            v.message.contains("may run only read_only, write, execute"),
+            "{}",
+            v.message
+        );
+
+        let v = call("bash", json!({"command": "eval \"$X\""})).unwrap_err();
+        assert!(v.message.contains("is unknown"), "{}", v.message);
+        assert!(call("bash", json!({"command": "rm -rf build"})).is_err());
+
+        // An argv list: a shell's -c script is read as a script.
+        assert!(call("shell", json!({"argv": ["bash", "-lc", "git status"]})).is_ok());
+        assert!(call("shell", json!({"argv": ["bash", "-lc", "git push"]})).is_err());
+        assert!(
+            call("shell", json!({"argv": ["cat", "a; rm -rf /"]})).is_ok(),
+            "one quoted argument, not a command"
+        );
+        // No command to read is a block, not a pass.
+        let v = call("bash", json!({"cmd": "ls"})).unwrap_err();
+        assert!(v.message.contains("no command"), "{}", v.message);
+        assert!(call("bash", json!({"command": 42})).is_err());
+    }
+
+    #[test]
+    fn the_policy_note_names_the_shell_kinds() {
+        let s = coder().sentences().join("\n");
+        assert!(
+            s.contains("bash runs shell commands. Allowed kinds: read_only, write, execute."),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn a_shell_rule_cant_allow_unknown() {
+        let raw: RawPolicy =
+            toml::from_str("[tool.bash]\nshell = { allow = [\"read_only\", \"unknown\"] }")
+                .unwrap();
+        let e = Policy::from_raw("p", raw).unwrap_err().to_string();
+        assert!(e.contains("can't allow unknown"), "{e}");
+        assert!(
+            toml::from_str::<RawPolicy>("[tool.bash]\nshell = { allow = [\"sideways\"] }").is_err()
         );
     }
 
