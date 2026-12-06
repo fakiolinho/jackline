@@ -1729,3 +1729,101 @@ async fn a_key_can_stand_for_a_scope_and_headers_only_narrow_it() {
     assert_eq!(v["scope"], "agents/task:a");
     assert_eq!(budget("scope=agents/task:b").await.unwrap().status(), 403);
 }
+
+/// Labels, endorsements and sent calls are shared by gateways using the same
+/// Redis. Runs when JACKLINE_TEST_REDIS_URL is set.
+#[tokio::test]
+async fn gateways_sharing_redis_share_a_runs_labels() {
+    let Ok(url) = std::env::var("JACKLINE_TEST_REDIS_URL") else {
+        return;
+    };
+    std::env::set_var("JACKLINE_REDIS_URL", &url);
+    let log: Log = Arc::default();
+    let upstream = spawn(
+        Router::new()
+            .route("/v1/responses", axum::routing::post(fake_responses))
+            .with_state(log.clone()),
+    )
+    .await;
+    let prefix = format!("jltest-labels-{}-{}", std::process::id(), server::now_ms());
+    let policy = SHOP_POLICY.replace("[policy.shop]\n", "[policy.shop]\nstrict_history = true\n");
+    let mut gw = Vec::new();
+    for node in ["a", "b"] {
+        let journal = temp_journal(&format!("labels-{node}"));
+        let text = format!(
+            r#"
+            mode = "enforce"
+            journal = "{}"
+            {policy}
+            [upstream]
+            base_url = "http://{upstream}/v1"
+            [budget_store]
+            kind = "redis"
+            key_prefix = "{prefix}"
+            [prices."gpt-test"]
+            input = 1.0
+            output = 10.0
+            "#,
+            journal.display()
+        );
+        let app = App::with_keys(
+            Config::parse(&text).unwrap(),
+            PROVIDER_KEY,
+            None,
+            &[GATEWAY_KEY],
+        )
+        .await
+        .unwrap();
+        gw.push(spawn(server::router(app)).await);
+    }
+    let client = reqwest::Client::new();
+    let blocked = |g: SocketAddr, body: Value, run: &'static str| {
+        let client = client.clone();
+        async move {
+            let r = client
+                .post(format!("http://{g}/v1/responses"))
+                .bearer_auth(GATEWAY_KEY)
+                .header("x-jackline-scope", "p")
+                .header("x-jackline-run", run)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            drain(r).await.contains("JACKLINE BLOCKED add_to_cart")
+        }
+    };
+    // A label set through gateway a holds on gateway b.
+    assert!(blocked(gw[0], tainted_request(false), "shared-1").await);
+    assert!(
+        blocked(gw[1], cleaned_request(), "shared-1").await,
+        "b sees a's label"
+    );
+    // An endorsement through a clears it on b.
+    client
+        .post(format!("http://{}/jackline/v1/endorse", gw[0]))
+        .bearer_auth(GATEWAY_KEY)
+        .json(&json!({"run_id": "shared-1", "call_ids": ["call_docs"]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !blocked(gw[1], cleaned_request(), "shared-1").await,
+        "a's endorsement holds on b"
+    );
+    // strict_history on b accepts a call that a sent.
+    assert!(!blocked(gw[0], cleaned_request(), "shared-2").await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sent_by_a = json!({
+        "model": "gpt-test", "max_output_tokens": 100,
+        "tools": [{"type": "function", "name": "add_to_cart", "parameters": {"type": "object"}}],
+        "input": [
+            {"type": "message", "role": "user", "content": "add the shoes"},
+            {"type": "function_call", "call_id": "call_new", "name": "add_to_cart", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_new", "output": "added"},
+        ],
+    });
+    assert!(
+        !blocked(gw[1], sent_by_a, "shared-2").await,
+        "b knows a sent call_new"
+    );
+}

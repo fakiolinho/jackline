@@ -66,6 +66,16 @@ return 1
 "#;
 
 const DAY_TTL_SECONDS: u64 = 3 * 86_400;
+/// How long a run's labels, endorsements and sent calls are kept in Redis.
+const RUN_SET_TTL_SECONDS: u64 = 7 * 86_400;
+
+/// What gateways sharing Redis know about a run's context.
+#[derive(Debug, Default)]
+pub struct RunSets {
+    pub labels: Vec<(String, String)>,
+    pub endorsed: std::collections::HashSet<String>,
+    pub seen: std::collections::HashSet<String>,
+}
 const MINUTE_TTL_SECONDS: u64 = 120;
 
 pub struct RedisBudgets {
@@ -224,6 +234,86 @@ impl RedisBudgets {
     /// The rules these counters enforce.
     pub fn rules(&self) -> &Budgets {
         &self.rules
+    }
+
+    fn run_key(&self, run: &str, what: &str) -> String {
+        format!("{{{}}}run|{run}|{what}", self.prefix)
+    }
+
+    /// A run's labels (`source\tlabel`), endorsed results and the tool calls
+    /// gateways sent, as every gateway sharing this Redis recorded them.
+    pub async fn run_sets(&self, run: &str) -> Result<RunSets> {
+        let mut conn = self.conn.clone();
+        let (labels, endorsed, seen): (Vec<String>, Vec<String>, Vec<String>) = redis::pipe()
+            .cmd("SMEMBERS")
+            .arg(self.run_key(run, "labels"))
+            .cmd("SMEMBERS")
+            .arg(self.run_key(run, "endorsed"))
+            .cmd("SMEMBERS")
+            .arg(self.run_key(run, "seen"))
+            .query_async(&mut conn)
+            .await
+            .context("Redis run labels read failed")?;
+        Ok(RunSets {
+            labels: labels
+                .into_iter()
+                .filter_map(|l| {
+                    l.split_once('\t')
+                        .map(|(s, l)| (s.to_string(), l.to_string()))
+                })
+                .collect(),
+            endorsed: endorsed.into_iter().collect(),
+            seen: seen.into_iter().collect(),
+        })
+    }
+
+    /// Add members to one of a run's sets, keeping it for a week.
+    pub async fn add_to_run(&self, run: &str, what: &str, members: &[String]) -> Result<()> {
+        if members.is_empty() {
+            return Ok(());
+        }
+        let key = self.run_key(run, what);
+        let mut conn = self.conn.clone();
+        let _: () = redis::pipe()
+            .cmd("SADD")
+            .arg(&key)
+            .arg(members)
+            .ignore()
+            .cmd("EXPIRE")
+            .arg(&key)
+            .arg(RUN_SET_TTL_SECONDS)
+            .ignore()
+            .query_async(&mut conn)
+            .await
+            .context("Redis run labels write failed")?;
+        Ok(())
+    }
+
+    /// `add_to_run` in the background, for a call that's finishing.
+    pub fn add_to_run_in_background(&self, run: &str, what: &str, members: Vec<String>) {
+        if members.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (key, mut conn) = (self.run_key(run, what), self.conn.clone());
+        handle.spawn(async move {
+            let r: redis::RedisResult<()> = redis::pipe()
+                .cmd("SADD")
+                .arg(&key)
+                .arg(&members)
+                .ignore()
+                .cmd("EXPIRE")
+                .arg(&key)
+                .arg(RUN_SET_TTL_SECONDS)
+                .ignore()
+                .query_async(&mut conn)
+                .await;
+            if let Err(e) = r {
+                tracing::error!(error = %e, "Redis run labels write failed");
+            }
+        });
     }
 
     /// When `run` made its first call, shared by every gateway: the first to

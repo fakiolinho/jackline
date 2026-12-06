@@ -430,6 +430,20 @@ async fn endorse(State(app): State<Arc<App>>, req: Request) -> Response {
             Value::Null,
         );
     };
+    if let BudgetStore::Redis(r) = &app.budgets {
+        if let Err(e) = r.add_to_run(run, "endorsed", &ids).await {
+            return api_error(
+                endpoint,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "jackline_budget_store_unavailable",
+                "budget_store_unavailable",
+                &format!(
+                    "Jackline gateway: the endorsement couldn't be shared with other gateways: {e}"
+                ),
+                Value::Null,
+            );
+        }
+    }
     match app.journal.endorse(run, &ids, now_ms()) {
         Ok(n) => axum::Json(json!({"run_id": run, "endorsed": n})).into_response(),
         Err(e) => api_error(
@@ -968,7 +982,33 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     };
     let labels = match (&policy, &json_body) {
         (Some(p), Some(b)) => {
-            let endorsed = app.journal.endorsed(&run_id).unwrap_or_default();
+            // With Redis, every gateway's view of the run; else this one's.
+            let shared = match &app.budgets {
+                BudgetStore::Redis(r) => match r.run_sets(&run_id).await {
+                    Ok(sets) => Some(sets),
+                    Err(e) => {
+                        app.metrics.count("budget_store_error");
+                        tracing::error!(error = %e, "budget store unavailable");
+                        if app.config.budget_store.on_error == OnJournalError::Closed {
+                            app.budgets.settle(&reservation, 0);
+                            return api_error(
+                                endpoint,
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "jackline_budget_store_unavailable",
+                                "budget_store_unavailable",
+                                "Jackline gateway: the budget store can't be reached, so the call wasn't forwarded.",
+                                Value::Null,
+                            );
+                        }
+                        None
+                    }
+                },
+                BudgetStore::Memory(_) => None,
+            };
+            let mut endorsed = app.journal.endorsed(&run_id).unwrap_or_default();
+            if let Some(sets) = &shared {
+                endorsed.extend(sets.endorsed.iter().cloned());
+            }
             let client: Vec<String> = header(&parts.headers, "x-jackline-labels")
                 .map(|h| {
                     h.split(',')
@@ -978,7 +1018,11 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 })
                 .unwrap_or_default();
             let seen = if p.strict_history {
-                Some(app.journal.seen_calls(&run_id).unwrap_or_default())
+                let mut seen = app.journal.seen_calls(&run_id).unwrap_or_default();
+                if let Some(sets) = &shared {
+                    seen.extend(sets.seen.iter().cloned());
+                }
+                Some(seen)
             } else {
                 None
             };
@@ -986,9 +1030,23 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             // Labels stay with the run: a history that drops a result, or is
             // edited, doesn't drop its label. Endorsement removes it.
             let mut labels = found.labels;
-            for (source, label) in app.journal.run_labels(&run_id).unwrap_or_default() {
+            let mut stored = app.journal.run_labels(&run_id).unwrap_or_default();
+            if let Some(sets) = &shared {
+                stored.extend(sets.labels.iter().cloned());
+            }
+            for (source, label) in stored {
                 if !endorsed.contains(&source) {
                     labels.insert(label);
+                }
+            }
+            if let BudgetStore::Redis(r) = &app.budgets {
+                let members: Vec<String> = found
+                    .sources
+                    .iter()
+                    .map(|(s, l)| format!("{s}\t{l}"))
+                    .collect();
+                if let Err(e) = r.add_to_run(&run_id, "labels", &members).await {
+                    tracing::error!(error = %e, "recording a run's labels in Redis failed");
                 }
             }
             if let Err(e) = app.journal.record_labels(&run_id, &found.sources) {
@@ -1056,6 +1114,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
 
     let mut call = Call {
         app: app.clone(),
+        run_id: run_id.clone(),
         row_id,
         payload_mode: payloads.mode,
         capture: Vec::new(),
@@ -1357,6 +1416,7 @@ fn budget_refusal(endpoint: Endpoint, e: &Exceeded, run_id: &str) -> Response {
 /// it is dropped (the client disconnected, or the stream broke).
 struct Call {
     app: Arc<App>,
+    run_id: String,
     row_id: Option<i64>,
     reservation: Reservation,
     endpoint: Endpoint,
@@ -1507,6 +1567,17 @@ impl Call {
         };
         if let Some(v) = &f.tool_verdict {
             self.app.metrics.count(&format!("tool_{v}"));
+        }
+        // Gateways sharing Redis learn which tool calls this one sent, for
+        // `strict_history`.
+        if let (BudgetStore::Redis(r), Some(g)) = (&self.app.budgets, &self.gate) {
+            let ids: Vec<String> = g
+                .findings
+                .iter()
+                .filter(|f| !f.call_id.is_empty())
+                .map(|f| f.call_id.clone())
+                .collect();
+            r.add_to_run_in_background(&self.run_id, "seen", ids);
         }
         if let Err(e) = self.app.journal.finish(id, &f) {
             self.app.metrics.count("journal_error");

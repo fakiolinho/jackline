@@ -324,7 +324,7 @@ Endorsements are per run, so send `X-Jackline-Run`.
 strict_history = true
 ```
 
-Both are kept in the gateway's journal, like endorsements. With several gateways, send a run's requests to the same one: another gateway doesn't see its labels or endorsements yet, and with `strict_history` it treats calls it didn't send as unmatched.
+Both are kept in the gateway's journal, like endorsements. With `[budget_store] kind = "redis"`, gateways also share them, with endorsements and the tool calls each gateway sent, through the same Redis (kept for a week), so a run can move between gateways. If Redis can't be reached, `on_error` decides as for budgets: `closed` refuses the call, `open` falls back to this gateway's journal. With the in-memory store, keep a run on one gateway.
 
 **Blocking.** The gateway never holds back text, only the events that make up a tool call, and only until the call is complete. In `enforce`, a blocked call is replaced by text the model and the client can read: the `refusal_text`, with `{tool}` and `{reason}` filled in.
 
