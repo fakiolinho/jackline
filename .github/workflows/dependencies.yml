@@ -1,0 +1,49 @@
+# Dependency audit: known vulnerabilities, licences and sources, for Rust,
+# TypeScript and Python. Part of "All checks passed" (called from checks.yml),
+# and weekly on its own, so an advisory published against main is noticed
+# without a pull request. An advisory we accept goes in deny.toml's `ignore`
+# (Rust) with why.
+name: Dependencies
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust (advisories, licences, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: TypeScript (npm audit; the published package has no dependencies)
+        working-directory: typescript
+        run: npm audit --audit-level=moderate
+      - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          version: "0.13.1" # pinned: resolving "latest" can time out
+      - name: Python (pip-audit; the published package has no dependencies)
+        # The extras and the dev group, read from pyproject.toml (exporting
+        # them with uv would build the Rust extension first).
+        run: |
+          uv run --no-project --python 3.12 python -c '
+          import tomllib
+          p = tomllib.load(open("pyproject.toml", "rb"))
+          deps = [d for ds in p["project"].get("optional-dependencies", {}).values() for d in ds]
+          deps += p["dependency-groups"]["dev"]
+          print("\n".join(deps))
+          ' > dev-requirements.txt
+          cat dev-requirements.txt
+          uvx --python 3.12 pip-audit -r dev-requirements.txt -r docs/requirements.txt

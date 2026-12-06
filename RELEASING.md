@@ -8,7 +8,7 @@ GitHub Packages has no Python registry, so the Python release is published in th
 
 | What | Where | Install |
 |---|---|---|
-| Wheels for Linux (x86_64, aarch64), macOS (arm64, x86_64) and Windows (x64), plus a source archive, `SHA256SUMS` and build provenance | [GitHub Releases](https://github.com/fakiolinho/jackline/releases) | download, or use the index below |
+| Wheels for Linux (x86_64, aarch64), macOS (arm64, x86_64) and Windows (x64), plus a source archive, SBOMs (SPDX and CycloneDX), `SHA256SUMS` and build provenance | [GitHub Releases](https://github.com/fakiolinho/jackline/releases) | download, or use the index below |
 | A pip package index that points at those wheels, with hashes | GitHub Pages: `https://fakiolinho.github.io/jackline/simple/` | `pip install jackline --index-url https://fakiolinho.github.io/jackline/simple/` |
 | A container image with the `jackline` CLI (linux/amd64 and linux/arm64) | [GitHub Container Registry](https://github.com/fakiolinho/jackline/pkgs/container/jackline) | `docker pull ghcr.io/fakiolinho/jackline:<version>` |
 | The Python wheels and source archive | [PyPI](https://pypi.org/project/jackline/) | `pip install jackline` |

@@ -6,7 +6,7 @@
 #      jackline-gateway binary is built for them too;
 #   4. each platform's wheel and npm package is installed and smoke-tested;
 #   5. a GitHub Release is created with the wheels, the npm .tgz files,
-#      SHA256SUMS and build provenance;
+#      SBOMs (SPDX and CycloneDX), SHA256SUMS and build provenance;
 #   6. container images with the CLI and with the gateway are pushed to ghcr.io;
 #   7. the package index on GitHub Pages is rebuilt to include the new version;
 #   8. the packages are published to npmjs.org, PyPI and crates.io, each once
@@ -272,6 +272,22 @@ jobs:
           pattern: gateway-*
           merge-multiple: true
           path: dist
+      # Software bills of materials for the release: every Rust, npm and
+      # Python dependency in the lock files, in SPDX and CycloneDX.
+      - uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/jackline-${{ needs.version.outputs.version }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/jackline-${{ needs.version.outputs.version }}.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
       - name: Checksums
         run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       - uses: actions/attest-build-provenance@v4
@@ -339,6 +355,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # An SBOM attestation in the registry, next to the image.
+          sbom: true
       - uses: actions/attest-build-provenance@v4
         with:
           subject-name: ghcr.io/${{ github.repository }}
@@ -386,6 +404,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # An SBOM attestation in the registry, next to the image.
+          sbom: true
       - uses: actions/attest-build-provenance@v4
         with:
           subject-name: ghcr.io/${{ github.repository }}-gateway

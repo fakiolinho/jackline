@@ -45,6 +45,7 @@ These are the checks CI runs on every pull request. Run them locally before you 
 | Demos | `for d in examples/*.py; do .venv/bin/python "$d"; done` |
 | Formatters and linters | `uvx pre-commit run --all-files` |
 | Docs | `uvx --with-requirements docs/requirements.txt mkdocs build --strict` |
+| Dependency audit | `cargo deny check` (`cargo install cargo-deny`), `npm audit --prefix typescript` |
 
 The tools behind the formatter and linter row:
 

@@ -187,11 +187,14 @@ jobs:
           version: "0.13.1" # pinned: resolving "latest" can time out
       - run: uvx --with-requirements docs/requirements.txt mkdocs build --strict
 
+  dependencies:
+    uses: ./.github/workflows/dependencies.yml
+
   # One status to require in branch protection.
   all-checks:
     name: All checks passed
     if: always()
-    needs: [lint, rust, python, typescript, docs]
+    needs: [lint, rust, python, typescript, docs, dependencies]
     runs-on: ubuntu-latest
     steps:
       - name: Require every check to have succeeded

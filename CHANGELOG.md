@@ -4,6 +4,15 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **Dependency audit in CI.** A Dependencies job, part of "All checks passed" and also run weekly, checks Rust crates with cargo-deny (RustSec advisories, permissive licences only, crates.io as the only source; `deny.toml`), and the TypeScript and Python development dependencies with `npm audit` and `pip-audit`. The published npm and Python packages have no runtime dependencies.
+- **SBOMs with each release.** The GitHub Release has an SBOM in SPDX and in CycloneDX (`jackline-<version>.spdx.json`, `.cdx.json`), covered by `SHA256SUMS` and the build provenance, and both container images carry an SBOM attestation in the registry.
+
+### Fixed
+
+- **A moderate advisory in a test-only dependency** (`@stablelib/ed25519` through `@anthropic-ai/sdk`'s `standardwebhooks`), updated in the lock file. It was never in a published package.
+
 ## [0.1.0-alpha.4] - 2026-12-05
 
 Post-quantum egress for the gateway: it prefers hybrid post-quantum key exchange with providers, records the key exchange of every call in the journal, can refuse calls that aren't post-quantum, and exports evidence for an auditor. Also signed run heads, the saves report, fuzzing and more tests. Still an alpha: the gateway has been tested against fake providers and one real client library, not yet against the real OpenAI or Anthropic APIs.
