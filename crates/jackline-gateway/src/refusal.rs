@@ -43,6 +43,32 @@ fn dollars(micros: u64) -> String {
 /// A complete, successful response carrying `text`, in `endpoint`'s format.
 pub fn as_message(endpoint: Endpoint, model: &str, text: &str, stream: bool, id: &str) -> Response {
     let created = crate::server::now_ms() / 1000;
+    if endpoint == Endpoint::Gemini {
+        let body = json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": text}]},
+                "finishReason": "STOP", "index": 0,
+            }],
+            "usageMetadata": {"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0},
+            "modelVersion": model, "responseId": id,
+        });
+        // A stream (`alt=sse`) is one chunk holding the whole response.
+        return if stream {
+            (
+                StatusCode::OK,
+                [("content-type", "text/event-stream")],
+                format!("data: {body}\n\n"),
+            )
+                .into_response()
+        } else {
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                body.to_string(),
+            )
+                .into_response()
+        };
+    }
     if !stream {
         let body = match endpoint {
             Endpoint::Messages => json!({

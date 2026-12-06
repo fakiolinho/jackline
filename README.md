@@ -114,7 +114,7 @@ Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py`,
 
 ### Gateway (M6, preview)
 
-`jackline-gateway` runs the kernel as an HTTP server in front of the model provider, so an agent in any language uses Jackline by changing one base URL. It covers OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming included. It adds:
+`jackline-gateway` runs the kernel as an HTTP server in front of the model provider, so an agent in any language uses Jackline by changing one base URL. It covers OpenAI's Responses, Chat Completions and embeddings APIs, Anthropic's Messages API and Google's Gemini API, streaming included. It adds:
 
 - **Budgets:** hard budgets on nested scopes (platform, organisation, store, conversation), shared across gateways through Redis.
 - **Shadow mode:** a report of what enforcing would have broken.

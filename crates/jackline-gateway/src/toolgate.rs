@@ -14,6 +14,8 @@
 //!   left.
 //! - Anthropic Messages: a `tool_use` block becomes a `text` block at the same
 //!   index; `stop_reason: "tool_use"` becomes `"end_turn"` when none is left.
+//! - Gemini: a function call arrives whole in one chunk, so nothing is held;
+//!   a blocked `functionCall` part becomes a `text` part in place.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -276,6 +278,14 @@ impl ToolGate {
             Endpoint::Responses => self.responses_event(raw, name, data),
             Endpoint::Messages => self.messages_event(raw, data),
             Endpoint::ChatCompletions => self.chat_event(raw, data),
+            Endpoint::Gemini => {
+                let mut data = data;
+                if self.gemini_rewrite(&mut data) {
+                    sse_event(None, &data)
+                } else {
+                    raw
+                }
+            }
             _ => raw,
         }
     }
@@ -545,8 +555,55 @@ impl ToolGate {
         out
     }
 
+    /// Check every `functionCall` part in a Gemini response, replacing the
+    /// blocked ones with a text part. True if anything was replaced.
+    fn gemini_rewrite(&mut self, v: &mut Value) -> bool {
+        let mut changed = false;
+        let candidates = v.get_mut("candidates").and_then(Value::as_array_mut);
+        for cand in candidates.into_iter().flatten() {
+            let parts = cand
+                .pointer_mut("/content/parts")
+                .and_then(Value::as_array_mut);
+            for part in parts.into_iter().flatten() {
+                let Some(call) = part.get("functionCall") else {
+                    continue;
+                };
+                let name = call
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                // Results are matched by the call's id, or its name without one.
+                let id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| name.clone());
+                let args = call.get("args").cloned().unwrap_or(json!({})).to_string();
+                if let Some(text) = self.decide(&id, &name, &args) {
+                    *part = json!({ "text": text });
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     fn rewrite_json(&mut self, v: &mut Value) {
         match self.endpoint {
+            Endpoint::Gemini => {
+                // `streamGenerateContent` without `alt=sse` returns an array.
+                match v {
+                    Value::Array(items) => {
+                        for item in items {
+                            self.gemini_rewrite(item);
+                        }
+                    }
+                    other => {
+                        self.gemini_rewrite(other);
+                    }
+                }
+            }
             Endpoint::Responses => {
                 let calls: Vec<(String, String, String)> = v
                     .get("output")

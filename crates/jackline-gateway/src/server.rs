@@ -58,6 +58,7 @@ pub struct App {
     shadow_client: reqwest::Client,
     upstream_key: String,
     anthropic_key: Option<String>,
+    gemini_key: Option<String>,
     /// Each gateway key's hash, and the scope and run it stands for.
     gateway_keys: HashMap<blake3::Hash, KeyScope>,
     run_counter: AtomicU64,
@@ -184,6 +185,12 @@ impl App {
             let _ = tiktoken_rs::o200k_base_singleton();
             let _ = tiktoken_rs::cl100k_base_singleton();
         });
+        let gemini_key = match &config.gemini {
+            Some(g) => Some(std::env::var(&g.api_key_env).map_err(|_| {
+                anyhow::anyhow!("the Gemini key isn't set: export {}", g.api_key_env)
+            })?),
+            None => None,
+        };
         let journal = Journal::open(&config.journal)?;
         let now = now_ms();
         let closed = journal.close_interrupted(now)?;
@@ -250,6 +257,7 @@ impl App {
             shadow_client,
             upstream_key,
             anthropic_key,
+            gemini_key,
             gateway_keys,
             run_counter: AtomicU64::new(0),
             redactor: Redactor::new(&config.redaction)?,
@@ -351,7 +359,10 @@ impl App {
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
-        let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+        let api_key = headers
+            .get("x-api-key")
+            .or_else(|| headers.get("x-goog-api-key"))
+            .and_then(|v| v.to_str().ok());
         let token = bearer.or(api_key)?;
         self.gateway_keys
             .get(&blake3::hash(token.trim().as_bytes()))
@@ -564,6 +575,17 @@ fn api_error(
 ) -> Response {
     let body = if endpoint == Endpoint::Messages {
         json!({"type": "error", "error": {"type": ty, "message": message, "jackline": extra}})
+    } else if endpoint == Endpoint::Gemini {
+        // Google's shape: a numeric code, a message and a status name.
+        let status_name = match status.as_u16() {
+            400 => "INVALID_ARGUMENT",
+            401 => "UNAUTHENTICATED",
+            402 | 429 => "RESOURCE_EXHAUSTED",
+            403 => "PERMISSION_DENIED",
+            404 => "NOT_FOUND",
+            _ => "UNAVAILABLE",
+        };
+        json!({"error": {"code": status.as_u16(), "message": message, "status": status_name, "jackline": extra}})
     } else {
         json!({
             "error": {"message": message, "type": ty, "code": code, "param": null, "jackline": extra}
@@ -598,6 +620,7 @@ const HOP_BY_HOP: &[&str] = &[
     "transfer-encoding",
     "upgrade",
     "x-api-key",
+    "x-goog-api-key",
     // The gateway reads streams as they pass, so it asks for them uncompressed.
     "accept-encoding",
 ];
@@ -606,7 +629,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_string();
     let endpoint = Endpoint::from_path(&path);
-    if !path.starts_with("/v1/") {
+    if !path.starts_with("/v1/") && endpoint != Endpoint::Gemini {
         return api_error(
             endpoint,
             StatusCode::NOT_FOUND,
@@ -616,7 +639,19 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             Value::Null,
         );
     }
-    let Some(key) = app.key_scope(&parts.headers) else {
+    // Gemini clients may send the key as `?key=`.
+    let query_key = parts.uri.query().and_then(|q| {
+        q.split('&')
+            .find_map(|kv| kv.strip_prefix("key="))
+            .map(str::to_string)
+    });
+    let mut auth_headers = parts.headers.clone();
+    if let Some(k) = &query_key {
+        if let Ok(v) = HeaderValue::from_str(k) {
+            auth_headers.insert("x-goog-api-key", v);
+        }
+    }
+    let Some(key) = app.key_scope(&auth_headers) else {
         app.metrics.count("unauthorized");
         return api_error(
             endpoint,
@@ -627,6 +662,16 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             Value::Null,
         );
     };
+    if endpoint == Endpoint::Gemini && app.gemini_key.is_none() {
+        return api_error(
+            endpoint,
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "not_found",
+            "Jackline gateway: no [gemini] upstream is configured.",
+            Value::Null,
+        );
+    }
     if endpoint == Endpoint::Messages && app.anthropic_key.is_none() {
         return api_error(
             endpoint,
@@ -706,16 +751,24 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     } else {
         serde_json::from_slice(&body).ok()
     };
-    let model = json_body
-        .as_ref()
-        .and_then(|b| b.get("model"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let stream = json_body
-        .as_ref()
-        .and_then(|b| b.get("stream"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    // Gemini puts the model, and whether it streams, in the path.
+    let gemini = estimate::gemini_call(&path);
+    let model = match &gemini {
+        Some((m, _)) => Some(m.clone()),
+        None => json_body
+            .as_ref()
+            .and_then(|b| b.get("model"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    };
+    let stream = match &gemini {
+        Some((_, s)) => *s,
+        None => json_body
+            .as_ref()
+            .and_then(|b| b.get("stream"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
 
     // The worst case: every input token, and the output cap.
     let mut detail = serde_json::Map::new();
@@ -783,6 +836,40 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 forward_body = Bytes::from(b.to_string());
             }
             (estimate::input_token_bound(b), cap.saturating_mul(choices))
+        }
+        // Gemini caps output in `generationConfig.maxOutputTokens`, for each
+        // of `candidateCount` candidates.
+        (Some(b), Endpoint::Gemini) => {
+            let config = b.get("generationConfig");
+            let cap = config
+                .and_then(|c| c.get("maxOutputTokens"))
+                .and_then(Value::as_u64);
+            let candidates = config
+                .and_then(|c| c.get("candidateCount"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1);
+            let cap = match cap {
+                Some(c) => c,
+                None => {
+                    let d = app.config.default_max_output_tokens;
+                    if mode == Mode::Enforce {
+                        if !b.get("generationConfig").is_some_and(Value::is_object) {
+                            b["generationConfig"] = json!({});
+                        }
+                        b["generationConfig"]["maxOutputTokens"] = json!(d);
+                        forward_body = Bytes::from(b.to_string());
+                        detail.insert("output_cap_added".into(), json!(d));
+                    } else {
+                        detail.insert("no_output_cap".into(), json!(true));
+                    }
+                    d
+                }
+            };
+            (
+                estimate::input_token_bound(b),
+                cap.saturating_mul(candidates),
+            )
         }
         _ => (0, 0),
     };
@@ -958,7 +1045,10 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
 
     // Tool and data-flow policy (W4).
     let policy = match (endpoint, &json_body) {
-        (Endpoint::Responses | Endpoint::ChatCompletions | Endpoint::Messages, Some(_)) => {
+        (
+            Endpoint::Responses | Endpoint::ChatCompletions | Endpoint::Messages | Endpoint::Gemini,
+            Some(_),
+        ) => {
             match app
                 .config
                 .policies
@@ -1151,16 +1241,28 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         (Some(a), Some(k)) if endpoint == Endpoint::Messages => (a.base_url.as_str(), Some(k)),
         _ => (app.config.upstream.base_url.as_str(), None),
     };
-    let url = format!(
-        "{}{}{}",
-        base_url.trim_end_matches('/'),
-        &path["/v1".len()..],
-        parts
-            .uri
-            .query()
-            .map(|q| format!("?{q}"))
-            .unwrap_or_default()
-    );
+    // The client's `key=` is a gateway key; it never goes upstream.
+    let query: Vec<&str> = parts
+        .uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|kv| !kv.is_empty() && !kv.starts_with("key="))
+        .collect();
+    let query = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", query.join("&"))
+    };
+    let url = match (endpoint, &app.config.gemini) {
+        // Gemini's base URL has no version: the path keeps its own.
+        (Endpoint::Gemini, Some(g)) => format!("{}{path}{query}", g.base_url.trim_end_matches('/')),
+        _ => format!(
+            "{}{}{query}",
+            base_url.trim_end_matches('/'),
+            &path["/v1".len()..]
+        ),
+    };
     call.upstream_host = reqwest::Url::parse(&url).ok().and_then(|u| {
         let host = u.host_str()?.to_string();
         Some(match u.port() {
@@ -1176,9 +1278,12 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let mut upstream = client
         .request(parts.method.clone(), &url)
         .body(forward_body);
-    upstream = match anthropic_key {
-        Some(k) => upstream.header("x-api-key", k),
-        None => upstream.bearer_auth(&app.upstream_key),
+    upstream = match (anthropic_key, endpoint) {
+        (Some(k), _) => upstream.header("x-api-key", k),
+        (None, Endpoint::Gemini) => {
+            upstream.header("x-goog-api-key", app.gemini_key.as_deref().unwrap_or(""))
+        }
+        (None, _) => upstream.bearer_auth(&app.upstream_key),
     };
     for (name, value) in &parts.headers {
         let n = name.as_str();
@@ -1484,7 +1589,15 @@ impl Call {
         } else {
             serde_json::from_slice::<Value>(&self.json)
                 .ok()
-                .and_then(|v| v.get("usage").cloned())
+                .and_then(|v| {
+                    // Gemini: `usageMetadata`, on the last element when a stream
+                    // comes back as a JSON array.
+                    let v = match v {
+                        Value::Array(mut a) => a.pop().unwrap_or(Value::Null),
+                        v => v,
+                    };
+                    v.get("usage").or_else(|| v.get("usageMetadata")).cloned()
+                })
         };
         let cost = usage
             .as_ref()

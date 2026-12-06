@@ -14,6 +14,9 @@ pub enum Endpoint {
     Embeddings,
     /// Anthropic Messages API (`/v1/messages`).
     Messages,
+    /// Google's Gemini API (`/v1beta/models/{model}:generateContent` and
+    /// `:streamGenerateContent`).
+    Gemini,
     /// Anything else under `/v1`: forwarded and journaled, not priced.
     Other,
 }
@@ -25,6 +28,7 @@ impl Endpoint {
             "/v1/chat/completions" => Endpoint::ChatCompletions,
             "/v1/embeddings" => Endpoint::Embeddings,
             "/v1/messages" => Endpoint::Messages,
+            p if gemini_call(p).is_some() => Endpoint::Gemini,
             _ => Endpoint::Other,
         }
     }
@@ -35,8 +39,27 @@ impl Endpoint {
             Endpoint::ChatCompletions => "chat_completions",
             Endpoint::Embeddings => "embeddings",
             Endpoint::Messages => "messages",
+            Endpoint::Gemini => "gemini",
             Endpoint::Other => "other",
         }
+    }
+}
+
+/// For a Gemini path, the model and whether it streams:
+/// `/v1beta/models/gemini-3-pro:streamGenerateContent` gives
+/// `("gemini-3-pro", true)`.
+pub fn gemini_call(path: &str) -> Option<(String, bool)> {
+    let rest = path
+        .strip_prefix("/v1beta/models/")
+        .or_else(|| path.strip_prefix("/v1/models/"))?;
+    let (model, method) = rest.rsplit_once(':')?;
+    if model.is_empty() || model.contains('/') {
+        return None;
+    }
+    match method {
+        "generateContent" => Some((model.to_string(), false)),
+        "streamGenerateContent" => Some((model.to_string(), true)),
+        _ => None,
     }
 }
 
@@ -183,6 +206,23 @@ pub fn usage_from(endpoint: Endpoint, usage: &Value) -> Option<Usage> {
                 .and_then(n)
                 .unwrap_or(0),
         }),
+        // Gemini counts cached tokens inside the prompt, and thinking tokens
+        // apart from the candidates; both are billed as output.
+        Endpoint::Gemini => {
+            let prompt = n(usage.get("promptTokenCount")?)?;
+            let cached = usage
+                .get("cachedContentTokenCount")
+                .and_then(n)
+                .unwrap_or(0)
+                .min(prompt);
+            Some(Usage {
+                input_tokens: prompt - cached,
+                output_tokens: usage.get("candidatesTokenCount").and_then(n).unwrap_or(0)
+                    + usage.get("thoughtsTokenCount").and_then(n).unwrap_or(0),
+                cache_write_tokens: 0,
+                cache_read_tokens: cached,
+            })
+        }
         Endpoint::Other => None,
     }
 }
@@ -290,6 +330,15 @@ impl StreamWatcher {
                 "error" => self.final_status = Some("failed".into()),
                 _ => {}
             },
+            // Each chunk is a whole response; the last one's usage is final.
+            Endpoint::Gemini => {
+                if let Some(u) = v.get("usageMetadata").filter(|u| u.is_object()) {
+                    self.usage = Some(u.clone());
+                }
+                if v.pointer("/candidates/0/finishReason").is_some() {
+                    self.final_status = Some("completed".into());
+                }
+            }
             Endpoint::Embeddings | Endpoint::Other => {}
         }
     }

@@ -3,7 +3,7 @@
 The gateway runs Jackline's budgets and journal as an HTTP server in front of the model provider. Any agent can use it by changing one base URL, whatever language or framework it's written in.
 
 !!! warning "Preview"
-    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs and Anthropic's Messages API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Quarantined extraction (W6) and a tokenizer for Claude models aren't built yet.
+    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs, Anthropic's Messages API and Google's Gemini API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Quarantined extraction (W6) and a tokenizer for Claude models aren't built yet.
 
 ## What it does and doesn't do
 
@@ -122,6 +122,22 @@ Point your agent at the gateway and give it a gateway key instead of the provide
 
 - **OpenAI SDKs:** base URL `http://127.0.0.1:8080/v1`. The key goes in `Authorization: Bearer`, as usual.
 - **Anthropic SDKs:** base URL `http://127.0.0.1:8080`, since they add `/v1/messages` themselves. The key goes in `x-api-key`, as usual. Headers such as `anthropic-version` and `anthropic-beta` pass through.
+- **Gemini (Google Gen AI SDKs):** add a `[gemini]` upstream (below), and set the SDK's base URL to `http://127.0.0.1:8080` with the gateway key as its API key.
+
+### Gemini
+
+```toml
+[gemini]
+base_url = "https://generativelanguage.googleapis.com"  # the default
+api_key_env = "GEMINI_API_KEY"                         # the default
+
+[prices."gemini-3-pro"]
+input = 1.25
+cached_input = 0.125
+output = 10.0
+```
+
+`generateContent` and `streamGenerateContent` (under `/v1beta/models/` or `/v1/models/`) are forwarded with the Gemini key in `x-goog-api-key`. Clients may send the gateway key as `x-goog-api-key`, `Authorization: Bearer` or `?key=`; it's removed before the call goes on. A key that stands for a scope works the same way here. The model comes from the path, the output cap from `generationConfig.maxOutputTokens` times `candidateCount` (enforce mode adds `default_max_output_tokens` when it's missing), and the cost from `usageMetadata`, with cached tokens at the cached price and thinking tokens as output. `functionCall` parts go through the tool policy like other tool calls: a blocked one becomes a `text` part in place. A `functionResponse` carries its function's `output_label`, matched by call `id` or, without one, by name. Refusals use Google's error shape (`{"error": {"code": 402, "status": "RESOURCE_EXHAUSTED", ...}}`), or a normal response with `[refusals] budget = "message"`. Streams should use `alt=sse`, as Google's SDKs do. Checked with the official `google-genai` Python SDK.
 
 ## Scopes and runs
 

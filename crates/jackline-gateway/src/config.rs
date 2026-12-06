@@ -53,6 +53,7 @@ struct RawConfig {
     max_request_bytes: usize,
     upstream: Upstream,
     anthropic: Option<AnthropicUpstream>,
+    gemini: Option<GeminiUpstream>,
     #[serde(default)]
     auth: Auth,
     #[serde(default)]
@@ -248,6 +249,23 @@ fn default_key_prefix() -> String {
     "jackline".into()
 }
 
+/// Where Gemini calls (`/v1beta/models/...:generateContent`) go.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeminiUpstream {
+    #[serde(default = "default_gemini_url")]
+    pub base_url: String,
+    #[serde(default = "default_gemini_key_env")]
+    pub api_key_env: String,
+}
+
+fn default_gemini_url() -> String {
+    "https://generativelanguage.googleapis.com".into()
+}
+fn default_gemini_key_env() -> String {
+    "GEMINI_API_KEY".into()
+}
+
 /// Where `/v1/messages` (Anthropic's Messages API) goes.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -352,6 +370,7 @@ pub struct Config {
     pub max_request_bytes: usize,
     pub upstream: Upstream,
     pub anthropic: Option<AnthropicUpstream>,
+    pub gemini: Option<GeminiUpstream>,
     pub auth: Auth,
     pub budget_store: BudgetStoreConfig,
     pub payload_mode: PayloadMode,
@@ -477,6 +496,7 @@ impl Config {
             max_request_bytes: raw.max_request_bytes,
             upstream: raw.upstream,
             anthropic: raw.anthropic,
+            gemini: raw.gemini,
             auth: raw.auth,
             budget_store: raw.budget_store,
             payload_mode: raw.payload_mode,
