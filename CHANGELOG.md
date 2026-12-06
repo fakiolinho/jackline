@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
+Egress for sandboxed agents: the gateway's egress proxy allows only listed hosts, refuses private addresses and journals every connection, and `examples/sandbox` shows an agent whose only way out is the gateway.
+
 ### Added
 
 - **Gateway: an egress proxy for sandboxed agents.** `[proxy] listen` starts a forward proxy (CONNECT and plain HTTP) that agents reach through `HTTPS_PROXY`, with the scope and a gateway key in the URL. Only hosts in the policy's `allow_hosts` are allowed; private and special addresses are refused after resolution unless `allow_private`; every connection is journaled in the hash chain, and refused ones are counted by host in `report`. Per-scope connection rates and per-connection byte caps. `examples/sandbox` is a Docker Compose recipe, checked in CI, where the gateway is the agent's only way out.
