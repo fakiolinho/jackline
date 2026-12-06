@@ -106,6 +106,18 @@ Each reservation is one Lua script, so every limit on a call's path is checked a
 OPENAI_API_KEY=sk-... JACKLINE_GATEWAY_KEYS=gw-key-1 jackline-gateway serve --config jackline.toml
 ```
 
+**Keys that stand for a scope.** Many harnesses can set a base URL and an API key, but not extra headers, so every call would land in the `default` scope. Give each agent or task its own key instead:
+
+```toml
+[auth]
+keys = [
+  { env = "GW_KEY_TASK_A", scope = "agents/task:a" },
+  { env = "GW_KEY_NIGHTLY", scope = "ci/nightly", run = "nightly" },
+]
+```
+
+A call with that key is charged to its scope (and run) without any header. `X-Jackline-Scope` can still narrow it to a deeper scope, such as `agents/task:a/sub:1`, but not leave it: a scope outside the key's gets 403 `scope_outside_key`. Keys from `keys_env` stand for no scope, as before.
+
 Point your agent at the gateway and give it a gateway key instead of the provider key:
 
 - **OpenAI SDKs:** base URL `http://127.0.0.1:8080/v1`. The key goes in `Authorization: Bearer`, as usual.

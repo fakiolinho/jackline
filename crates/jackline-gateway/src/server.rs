@@ -1,6 +1,7 @@
 //! The HTTP gateway (W1): forwards provider API calls, streaming included,
 //! checks budgets before each call and journals every call.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -57,9 +58,36 @@ pub struct App {
     shadow_client: reqwest::Client,
     upstream_key: String,
     anthropic_key: Option<String>,
-    gateway_keys: Vec<blake3::Hash>,
+    /// Each gateway key's hash, and the scope and run it stands for.
+    gateway_keys: HashMap<blake3::Hash, KeyScope>,
     run_counter: AtomicU64,
     redactor: Redactor,
+}
+
+/// What a gateway key stands for: nothing (any scope), or a scope and run.
+#[derive(Debug, Clone, Default)]
+pub struct KeyScope {
+    pub scope: Option<Scope>,
+    pub run: Option<String>,
+}
+
+impl KeyScope {
+    /// The scope a request gets: the key's, narrowed by the header if it's
+    /// inside it. `Err` when the header tries to leave the key's scope.
+    pub fn resolve(&self, header: Option<Scope>) -> Result<Scope, String> {
+        match (&self.scope, header) {
+            (None, h) => Ok(h.unwrap_or_else(Scope::default_scope)),
+            (Some(base), None) => Ok(base.clone()),
+            (Some(base), Some(h)) => {
+                let (b, s) = (base.as_string(), h.as_string());
+                if s == b || s.starts_with(&format!("{b}/")) {
+                    Ok(h)
+                } else {
+                    Err(format!("this key is for {b}, and {s} isn't inside it"))
+                }
+            }
+        }
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -79,23 +107,39 @@ impl App {
                 config.upstream.api_key_env
             )
         })?;
-        let gateway_keys: Vec<blake3::Hash> = if config.auth.disabled {
-            Vec::new()
+        let gateway_keys = if config.auth.disabled {
+            HashMap::new()
         } else {
-            let raw = std::env::var(&config.auth.keys_env).map_err(|_| {
-                anyhow::anyhow!(
-                    "no gateway keys: export {} (comma-separated), or set auth.disabled = true for local testing",
-                    config.auth.keys_env
-                )
-            })?;
-            let keys: Vec<_> = raw
+            let mut keys = HashMap::new();
+            for k in std::env::var(&config.auth.keys_env)
+                .unwrap_or_default()
                 .split(',')
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
-                .map(|k| blake3::hash(k.as_bytes()))
-                .collect();
+            {
+                keys.insert(blake3::hash(k.as_bytes()), KeyScope::default());
+            }
+            for sk in &config.auth.keys {
+                let key = std::env::var(&sk.env).map_err(|_| {
+                    anyhow::anyhow!(
+                        "the gateway key for {} isn't set: export {}",
+                        sk.scope,
+                        sk.env
+                    )
+                })?;
+                keys.insert(
+                    blake3::hash(key.trim().as_bytes()),
+                    KeyScope {
+                        scope: Some(Scope::parse(&sk.scope)?),
+                        run: sk.run.clone(),
+                    },
+                );
+            }
             if keys.is_empty() {
-                anyhow::bail!("{} is empty", config.auth.keys_env);
+                anyhow::bail!(
+                    "no gateway keys: export {} (comma-separated), add [[auth.keys]], or set auth.disabled = true for local testing",
+                    config.auth.keys_env
+                );
             }
             keys
         };
@@ -117,7 +161,7 @@ impl App {
     ) -> anyhow::Result<Arc<Self>> {
         let keys = gateway_keys
             .iter()
-            .map(|k| blake3::hash(k.as_bytes()))
+            .map(|k| (blake3::hash(k.as_bytes()), KeyScope::default()))
             .collect();
         Self::build(
             config,
@@ -132,7 +176,7 @@ impl App {
         config: Config,
         upstream_key: String,
         anthropic_key: Option<String>,
-        gateway_keys: Vec<blake3::Hash>,
+        gateway_keys: HashMap<blake3::Hash, KeyScope>,
     ) -> anyhow::Result<Arc<Self>> {
         // Load the tokenizers in the background, so the first call that
         // needs one doesn't wait half a second for it.
@@ -263,17 +307,44 @@ impl App {
         format!("gw-{}", &h.to_hex()[..16])
     }
 
-    /// Whether `token` is one of the gateway keys.
-    pub(crate) fn key_ok(&self, token: &str) -> bool {
-        self.config.auth.disabled
-            || self
-                .gateway_keys
-                .contains(&blake3::hash(token.trim().as_bytes()))
+    /// What `token` stands for, if it's a gateway key.
+    pub(crate) fn key_for(&self, token: &str) -> Option<KeyScope> {
+        if self.config.auth.disabled {
+            return Some(KeyScope::default());
+        }
+        self.gateway_keys
+            .get(&blake3::hash(token.trim().as_bytes()))
+            .cloned()
+    }
+
+    /// Like `with_keys`, with keys that stand for a scope: (key, scope, run).
+    pub async fn with_scoped_keys(
+        config: Config,
+        upstream_key: &str,
+        keys: &[(&str, Option<&str>, Option<&str>)],
+    ) -> anyhow::Result<Arc<Self>> {
+        let mut map = HashMap::new();
+        for (k, scope, run) in keys {
+            map.insert(
+                blake3::hash(k.as_bytes()),
+                KeyScope {
+                    scope: scope.map(Scope::parse).transpose()?,
+                    run: run.map(str::to_string),
+                },
+            );
+        }
+        Self::build(config, upstream_key.to_string(), None, map).await
     }
 
     fn authorized(&self, headers: &HeaderMap) -> bool {
+        self.key_scope(headers).is_some()
+    }
+
+    /// The scope and run the request's gateway key stands for; `None` if the
+    /// key isn't a gateway key.
+    fn key_scope(&self, headers: &HeaderMap) -> Option<KeyScope> {
         if self.config.auth.disabled {
-            return true;
+            return Some(KeyScope::default());
         }
         // OpenAI SDKs send `Authorization: Bearer`, Anthropic's send `x-api-key`.
         let bearer = headers
@@ -281,11 +352,10 @@ impl App {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
         let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
-        let Some(token) = bearer.or(api_key) else {
-            return false;
-        };
-        let h = blake3::hash(token.trim().as_bytes());
-        self.gateway_keys.contains(&h)
+        let token = bearer.or(api_key)?;
+        self.gateway_keys
+            .get(&blake3::hash(token.trim().as_bytes()))
+            .cloned()
     }
 }
 
@@ -382,7 +452,7 @@ async fn budget_left(
     headers: HeaderMap,
 ) -> Response {
     let endpoint = Endpoint::Other;
-    if !app.authorized(&headers) {
+    let Some(key) = app.key_scope(&headers) else {
         return api_error(
             endpoint,
             StatusCode::UNAUTHORIZED,
@@ -391,10 +461,22 @@ async fn budget_left(
             "Jackline gateway: missing or unknown gateway key.",
             Value::Null,
         );
-    }
+    };
     let scope = match q.get("scope").map(|s| Scope::parse(s)) {
-        Some(Ok(s)) => s,
-        None => Scope::default_scope(),
+        Some(Ok(s)) => match key.resolve(Some(s)) {
+            Ok(s) => s,
+            Err(msg) => {
+                return api_error(
+                    endpoint,
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    "scope_outside_key",
+                    &format!("Jackline gateway: {msg}"),
+                    Value::Null,
+                )
+            }
+        },
+        None => key.resolve(None).unwrap_or_else(|_| Scope::default_scope()),
         Some(Err(e)) => {
             return api_error(
                 endpoint,
@@ -520,7 +602,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             Value::Null,
         );
     }
-    if !app.authorized(&parts.headers) {
+    let Some(key) = app.key_scope(&parts.headers) else {
         app.metrics.count("unauthorized");
         return api_error(
             endpoint,
@@ -530,7 +612,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             "Jackline gateway: missing or unknown gateway key.",
             Value::Null,
         );
-    }
+    };
     if endpoint == Endpoint::Messages && app.anthropic_key.is_none() {
         return api_error(
             endpoint,
@@ -557,21 +639,33 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let t0 = Instant::now();
     let started_ms = now_ms();
 
-    let scope = match header(&parts.headers, "x-jackline-scope") {
-        Some(s) => match Scope::parse(s) {
-            Ok(s) => s,
-            Err(e) => {
-                return api_error(
-                    endpoint,
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "invalid_scope",
-                    &format!("Jackline gateway: bad X-Jackline-Scope: {e}"),
-                    Value::Null,
-                )
-            }
-        },
-        None => Scope::default_scope(),
+    let asked = match header(&parts.headers, "x-jackline-scope").map(Scope::parse) {
+        None => None,
+        Some(Ok(s)) => Some(s),
+        Some(Err(e)) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_scope",
+                &format!("Jackline gateway: bad X-Jackline-Scope: {e}"),
+                Value::Null,
+            )
+        }
+    };
+    // A key that stands for a scope sets it; the header may only narrow it.
+    let scope = match key.resolve(asked) {
+        Ok(s) => s,
+        Err(msg) => {
+            return api_error(
+                endpoint,
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "scope_outside_key",
+                &format!("Jackline gateway: {msg}"),
+                Value::Null,
+            )
+        }
     };
     let run_id = match header(&parts.headers, "x-jackline-run") {
         Some(r) if r.len() <= 256 && !r.chars().any(char::is_control) => r.to_string(),
@@ -585,7 +679,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 Value::Null,
             )
         }
-        None => app.new_run_id(),
+        None => key.run.clone().unwrap_or_else(|| app.new_run_id()),
     };
     // A request may only narrow the mode: enforce to shadow, never the reverse.
     let mode = match (app.config.mode, header(&parts.headers, "x-jackline-mode")) {

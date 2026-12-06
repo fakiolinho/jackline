@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **Gateway: keys that stand for a scope.** `[auth] keys = [{ env, scope, run }]` gives each agent or task its own gateway key, for harnesses that can set a base URL and key but not headers. Calls with it are charged to its scope and run; `X-Jackline-Scope` (or the egress proxy's user name) may only narrow it, and a scope outside the key's gets 403 `scope_outside_key`.
+
 ## [0.4.0] - 2026-12-06
 
 Egress for sandboxed agents: the gateway's egress proxy allows only listed hosts, refuses private addresses and journals every connection, and `examples/sandbox` shows an agent whose only way out is the gateway.

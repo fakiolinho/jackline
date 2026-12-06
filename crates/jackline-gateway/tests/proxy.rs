@@ -313,3 +313,45 @@ async fn credentials_work_encoded_or_decoded() {
         ("agents/task:1", "run-6")
     );
 }
+
+#[tokio::test]
+async fn a_keyed_scope_holds_in_the_proxy_too() {
+    let target = echo().await;
+    let dir = std::env::temp_dir().join(format!("jlgw-proxy-{}-keyed", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = dir.join("journal.db");
+    let text = format!(
+        "mode = \"enforce\"\njournal = \"{}\"\ndefault_policy = \"agent\"\n[upstream]\nbase_url = \"http://127.0.0.1:9/v1\"\n[proxy]\nallow_private = true\n[policy.agent]\nallow_hosts = [\"127.0.0.1:*\"]",
+        journal.display()
+    );
+    let app = App::with_scoped_keys(
+        Config::parse(&text).unwrap(),
+        "sk",
+        &[("task-a-key", Some("agents/task:a"), Some("run-a"))],
+    )
+    .await
+    .unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let env = Env {
+        proxy: l.local_addr().unwrap(),
+        journal,
+    };
+    tokio::spawn(jackline_gateway::proxy::run(app, l));
+    // No scope in the user name: the key's scope and run.
+    let (status, _) = connect(&env, &target.to_string(), Some(basic("", "task-a-key"))).await;
+    assert!(status.contains("200"), "{status}");
+    // Another task's scope: refused.
+    let (status, _) = connect(
+        &env,
+        &target.to_string(),
+        Some(basic("agents/task:b", "task-a-key")),
+    )
+    .await;
+    assert!(status.contains("407"), "{status}");
+    let r = &rows(&env, 1).await[0];
+    assert_eq!(
+        (r.scope.as_str(), r.run_id.as_str()),
+        ("agents/task:a", "run-a")
+    );
+}

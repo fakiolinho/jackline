@@ -274,6 +274,22 @@ pub struct Auth {
     /// Accept any client. Only for local testing.
     #[serde(default)]
     pub disabled: bool,
+    /// Keys that stand for a scope (and optionally a run), for clients that
+    /// can set an API key but not headers.
+    #[serde(default)]
+    pub keys: Vec<ScopedKey>,
+}
+
+/// One `[[auth.keys]]` entry.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedKey {
+    /// The environment variable that holds the key.
+    pub env: String,
+    /// The scope the key's calls are charged to; headers may only narrow it.
+    pub scope: String,
+    /// The run the key's calls belong to, when the request doesn't say.
+    pub run: Option<String>,
 }
 
 // Written out, so a config without an [auth] table gets the same defaults as
@@ -283,6 +299,7 @@ impl Default for Auth {
         Auth {
             keys_env: default_keys_env(),
             disabled: false,
+            keys: Vec::new(),
         }
     }
 }
@@ -549,6 +566,26 @@ mod tests {
         usd_per_day = 2
         calls_per_minute = 60
     "#;
+
+    #[test]
+    fn keys_can_stand_for_a_scope() {
+        let c = Config::parse(
+            r#"
+            journal = "j.db"
+            [upstream]
+            base_url = "https://api.openai.com/v1"
+            [auth]
+            keys = [
+                { env = "GW_KEY_TASK_A", scope = "agents/task:a" },
+                { env = "GW_KEY_CI", scope = "ci", run = "nightly" },
+            ]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.auth.keys.len(), 2);
+        assert_eq!(c.auth.keys[1].run.as_deref(), Some("nightly"));
+        assert!(Config::parse("journal = \"j\"\n[upstream]\nbase_url = \"https://x/v1\"\n[auth]\nkeys = [{ env = \"K\" }]").is_err());
+    }
 
     #[test]
     fn parses_prices_and_budgets() {

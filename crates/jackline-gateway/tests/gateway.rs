@@ -1633,3 +1633,99 @@ async fn strict_history_treats_a_result_the_gateway_never_sent_as_untrusted() {
     wait_for_finished(&env, 2).await;
     assert!(!add_to_cart_blocked(&env, real, "f-2").await);
 }
+
+#[tokio::test]
+async fn a_key_can_stand_for_a_scope_and_headers_only_narrow_it() {
+    let log: Log = Arc::default();
+    let upstream = spawn(
+        Router::new()
+            .route("/v1/responses", axum::routing::post(fake_responses))
+            .with_state(log.clone()),
+    )
+    .await;
+    let journal = temp_journal("keyed");
+    let text = format!(
+        r#"
+        mode = "enforce"
+        journal = "{}"
+        [upstream]
+        base_url = "http://{upstream}/v1"
+        [prices."gpt-test"]
+        input = 1.0
+        output = 10.0
+        "#,
+        journal.display()
+    );
+    let app = App::with_scoped_keys(
+        Config::parse(&text).unwrap(),
+        PROVIDER_KEY,
+        &[
+            ("key-a", Some("agents/task:a"), Some("run-a")),
+            (GATEWAY_KEY, None, None),
+        ],
+    )
+    .await
+    .unwrap();
+    let gw = spawn(server::router(app)).await;
+    let client = reqwest::Client::new();
+    let call = |key: &'static str, scope: Option<&'static str>| {
+        let mut r = client
+            .post(format!("http://{gw}/v1/responses"))
+            .bearer_auth(key)
+            .json(&req("hi", false));
+        if let Some(s) = scope {
+            r = r.header("x-jackline-scope", s);
+        }
+        r.send()
+    };
+    // No headers at all: the key's scope and run.
+    assert_eq!(call("key-a", None).await.unwrap().status(), 200);
+    // Narrowing is fine; escaping isn't.
+    assert_eq!(
+        call("key-a", Some("agents/task:a/sub:1"))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let r = call("key-a", Some("agents/task:b")).await.unwrap();
+    assert_eq!(r.status(), 403);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "scope_outside_key");
+    // A key without a scope works as before.
+    assert_eq!(
+        call(GATEWAY_KEY, Some("anything/else"))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let rows = Journal::open_read_only(&journal)
+        .unwrap()
+        .rows_since(0)
+        .unwrap();
+    let seen: Vec<(String, String)> = rows
+        .iter()
+        .map(|r| (r.scope.clone(), r.run_id.clone()))
+        .collect();
+    assert_eq!(seen[0], ("agents/task:a".to_string(), "run-a".to_string()));
+    assert_eq!(seen[1].0, "agents/task:a/sub:1");
+    assert_eq!(seen[2].0, "anything/else");
+    assert_eq!(
+        log.lock().unwrap().len(),
+        3,
+        "the escaping call never reached the provider"
+    );
+
+    // The budget endpoint follows the same rule.
+    let budget = |q: &'static str| {
+        client
+            .get(format!("http://{gw}/jackline/v1/budget?{q}"))
+            .bearer_auth("key-a")
+            .send()
+    };
+    let v: Value = budget("").await.unwrap().json().await.unwrap();
+    assert_eq!(v["scope"], "agents/task:a");
+    assert_eq!(budget("scope=agents/task:b").await.unwrap().status(), 403);
+}
