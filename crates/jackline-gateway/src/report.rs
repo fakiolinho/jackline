@@ -64,6 +64,8 @@ struct Tally {
     flow_by_tool: BTreeMap<String, u64>,
     flow_labels: BTreeMap<String, u64>,
     not_pq_egress: u64,
+    /// Agent connections the egress proxy refused, by host.
+    proxy_blocked: BTreeMap<String, u64>,
 }
 
 impl Tally {
@@ -85,12 +87,14 @@ impl Tally {
                 "labels_in_context": self.flow_labels,
             },
             "calls_over_non_post_quantum_tls": self.not_pq_egress,
+            "connections_outside_allow_hosts": self.proxy_blocked,
         })
     }
 
     fn is_empty(&self) -> bool {
         self.overspend_calls + self.rate_limited + self.unknown_price + self.not_pq_egress == 0
             && self.tool.is_empty()
+            && self.proxy_blocked.is_empty()
             && self.flow.is_empty()
     }
 }
@@ -137,6 +141,22 @@ fn saves(rows: &[&Row]) -> Value {
             Some("rate") => tally.rate_limited += 1,
             Some("unknown_price") => tally.unknown_price += 1,
             _ => {}
+        }
+        // The egress proxy: connections refused (or that would be, in shadow).
+        let proxy_shadow = match r.verdict.as_str() {
+            "blocked_egress" => Some(false),
+            "would_block_egress" => Some(true),
+            _ => None,
+        };
+        if let Some(shadow) = proxy_shadow {
+            let t = if shadow { &mut would } else { &mut enforced };
+            let host = r.upstream_host.clone().unwrap_or_else(|| "?".into());
+            *t.proxy_blocked.entry(host.clone()).or_default() += 1;
+            incidents.push(json!({
+                "at_ms": r.started_ms, "run_id": r.run_id, "scope": r.scope, "shadow": shadow,
+                "kind": "egress_outside_allow_hosts",
+                "what": detail.get("reason").and_then(Value::as_str).unwrap_or(&host),
+            }));
         }
         // Upstream connections that weren't post-quantum, under `pq = "enforce"`.
         let egress_shadow = match r.egress.as_deref() {
@@ -378,6 +398,17 @@ fn render_tally(out: &mut String, t: &Value, would: bool) {
         out.push_str(&format!(
             "  {n} calls {} because the provider connection wasn't post-quantum\n",
             verb("refused", "would have been refused")
+        ));
+    }
+    let hosts: Vec<String> = t["connections_outside_allow_hosts"]
+        .as_object()
+        .map(|m| m.iter().map(|(h, n)| format!("{h} ×{n}")).collect())
+        .unwrap_or_default();
+    if !hosts.is_empty() {
+        out.push_str(&format!(
+            "  agent connections {} by the egress proxy: {}\n",
+            verb("refused", "that would have been refused"),
+            hosts.join(", ")
         ));
     }
     if let Some(r) = t["rate_limited_calls"].as_u64().filter(|r| *r > 0) {

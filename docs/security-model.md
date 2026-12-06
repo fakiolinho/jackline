@@ -143,6 +143,9 @@ The gateway's context labels are sticky per run, so a history the agent edits ca
 ### Shell tool classes are a reading, not a sandbox
 
 For shell tools, the gateway classifies each command from its text. It refuses what it can't read (`unknown`), but a command it can read may still do more than its text shows: an `execute` command runs code the gateway never sees, and a `read_only` program can have been replaced on the machine. Treat shell classes as a guard against the obvious and a record of intent, and contain shell agents with a sandbox whose only network route is the gateway.
+### The egress proxy needs the network to enforce it
+
+The gateway's egress proxy allows only listed hosts and records every connection, but it only sees connections sent to it. Contain the agent with a network that routes nowhere else (as in `examples/sandbox`); an agent with its own route out can ignore `HTTPS_PROXY`. For HTTPS, the proxy sees the host and port, not what's sent.
 
 ### Other limits in the current code
 

@@ -1,0 +1,32 @@
+# The sandbox recipe (examples/sandbox): an agent whose only way out is the
+# gateway's egress proxy. Builds the gateway, brings the recipe up with Docker
+# Compose, and checks an allowed host answers, another is refused, and the
+# agent can't reach anything without the proxy.
+name: Sandbox recipe
+
+on:
+  pull_request:
+    paths:
+      - crates/jackline-gateway/**
+      - examples/sandbox/**
+      - .github/workflows/sandbox.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox:
+    name: Sandbox recipe
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the gateway
+        run: |
+          cargo build --release -p jackline-gateway
+          mkdir -p examples/sandbox/bin
+          cp target/release/jackline-gateway examples/sandbox/bin/
+      - name: Bring the recipe up and check it
+        run: examples/sandbox/test.sh

@@ -257,10 +257,18 @@ impl App {
         }
     }
 
-    fn new_run_id(&self) -> String {
+    pub(crate) fn new_run_id(&self) -> String {
         let n = self.run_counter.fetch_add(1, Ordering::Relaxed);
         let h = blake3::hash(format!("{}:{}:{}", now_ms(), std::process::id(), n).as_bytes());
         format!("gw-{}", &h.to_hex()[..16])
+    }
+
+    /// Whether `token` is one of the gateway keys.
+    pub(crate) fn key_ok(&self, token: &str) -> bool {
+        self.config.auth.disabled
+            || self
+                .gateway_keys
+                .contains(&blake3::hash(token.trim().as_bytes()))
     }
 
     fn authorized(&self, headers: &HeaderMap) -> bool {

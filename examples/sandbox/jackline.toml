@@ -1,0 +1,21 @@
+listen = "0.0.0.0:8080"
+mode = "enforce"
+journal = "/var/lib/jackline/journal.db"
+default_policy = "agent"
+
+[upstream]
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[proxy]
+listen = "0.0.0.0:3128"
+connections_per_minute = 120
+
+[policy.agent]
+# Hosts the agent's own connections may reach: here, Python packages and GitHub.
+allow_hosts = ["pypi.org", "files.pythonhosted.org", "github.com", "*.githubusercontent.com"]
+
+[[budget]]
+scope = "agents/task:*"
+usd = 5.0
+seconds = 3600

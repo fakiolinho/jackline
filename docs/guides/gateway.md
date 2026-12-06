@@ -393,6 +393,38 @@ jackline-gateway erase --run conv-77:3 --entries
 
 Set `JACKLINE_JOURNAL_KEY` (in the gateway's environment, and wherever you run `verify`) to sign each run's head, so removing a run's last calls, or rewriting them, needs the key. See the [journal format](../reference/journal-format.md#signing-run-heads-with-a-journal-key). The gateway applies retention every hour; `jackline-gateway prune` applies it now.
 
+## Egress proxy for sandboxed agents
+
+A shell tool can open any connection, going around the gateway: `curl`, `pip install`, `git push`. Run the agent where its only way out is the gateway, and the gateway's egress proxy checks and records every connection it makes:
+
+```toml
+[proxy]
+listen = "0.0.0.0:3128"
+connections_per_minute = 120   # optional, per scope
+max_bytes = 500_000_000        # optional, per connection, both ways
+
+[policy.agent]
+allow_hosts = ["pypi.org", "files.pythonhosted.org", "github.com", "*.githubusercontent.com"]
+```
+
+In the agent's environment, put the scope and a gateway key in the proxy URL. Most tools (curl, pip, npm, git, Python's and Node's HTTP clients) read these variables:
+
+```bash
+export HTTPS_PROXY="http://agents%2Ftask%3A1:$GATEWAY_KEY@gateway:3128"
+export HTTP_PROXY="$HTTPS_PROXY" https_proxy="$HTTPS_PROXY" http_proxy="$HTTPS_PROXY"
+export NO_PROXY=gateway no_proxy=gateway
+```
+
+Set both spellings: curl reads only the lowercase `http_proxy`, and some tools read only the uppercase ones.
+
+- **Identity.** The user name is the scope, percent-encoded (`/` is `%2F`, `:` is `%3A`), optionally followed by `+` and a run ID. The password is a gateway key. Without valid credentials, the proxy answers 407.
+- **What's allowed.** Only hosts in the policy's `allow_hosts`: `example.com` allows ports 80 and 443, `example.com:8443` one port, `example.com:*` any port, and `*.example.com` any subdomain (not the domain itself). A policy without `allow_hosts` allows nothing. A refused connection gets a 403 saying why; over `connections_per_minute` it's a 429.
+- **Addresses.** The proxy resolves the host once, checks every address, and connects only to an address it checked, so a name can't be pointed somewhere else between the check and the connection. Private, loopback, link-local and other special addresses are refused, even for listed hosts, unless `allow_private = true` in `[proxy]`. That stops an agent reaching the cloud metadata endpoint or the internal network.
+- **The record.** Every connection is a row in the journal's hash chain with endpoint `connect`: scope, run, `host:port`, verdict (`ok`, `blocked_egress`, or `would_block_egress` in shadow mode) and the reason, with the bytes each way. `verify` checks these rows too, and `report` counts refused connections by host.
+- **HTTPS** goes through `CONNECT`, so the proxy sees the host and port but not the traffic. Plain `http://` URLs are forwarded one request per connection, without the proxy's credentials.
+
+The network does the containing: the proxy only sees what's sent to it. [`examples/sandbox`](https://github.com/fakiolinho/jackline/tree/main/examples/sandbox) is a Docker Compose recipe where the agent's network has no route out, the gateway sits on both networks, and the agent's model calls and connections both go through it. A CI job brings it up and checks that an allowed host answers, another is refused, and nothing is reachable without the proxy. The agent can still change files in its own container; the proxy is about what leaves it.
+
 ## Post-quantum egress
 
 The gateway offers hybrid post-quantum key exchange (X25519MLKEM768) first on every provider connection, and records the key exchange that each call actually used. The journal keeps the provider's host, the TLS version and the negotiated group for each forwarded call. These are covered by the run's hash chain, so a recorded group can't be changed later without `verify` noticing.
