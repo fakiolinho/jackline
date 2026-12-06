@@ -107,6 +107,7 @@ nav:
       - Jackline in CI: guides/ci.md
       - Coding agents: guides/coding-agents.md
       - Gateway (preview): guides/gateway.md
+      - Minimal harnesses: guides/minimal-harnesses.md
   - Reference:
       - Python API: reference/python-api.md
       - CLI: reference/cli.md
