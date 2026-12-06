@@ -5,6 +5,7 @@
 pub mod budget;
 pub mod budget_redis;
 pub mod config;
+pub mod describe;
 pub mod egress;
 pub mod estimate;
 pub mod evidence;

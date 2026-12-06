@@ -166,6 +166,72 @@ impl Policy {
             .replace("{tool}", name)
     }
 
+    /// The policy in plain sentences, for `describe`.
+    pub(crate) fn sentences(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        match (&self.allow, self.deny_unlisted) {
+            (Some(a), true) => {
+                let mut tools: Vec<&String> = a.iter().collect();
+                tools.sort();
+                let list = tools
+                    .iter()
+                    .map(|t| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push(format!(
+                    "You may call these tools: {list}. Calls to other tools are blocked."
+                ));
+            }
+            _ => out.push("Every tool may be called, subject to the rules below.".into()),
+        }
+        let mut names: Vec<&String> = self.tools.keys().collect();
+        names.sort();
+        for name in names {
+            let rule = &self.tools[name];
+            if rule.requires_trusted {
+                out.push(format!(
+                    "{name} is blocked once untrusted tool output (web pages, emails, documents) is in the conversation, unless the user endorses it."
+                ));
+            }
+            for (arg, c) in &rule.args {
+                let mut parts = Vec::new();
+                if let Some(v) = c.at_least {
+                    parts.push(format!("at least {v}"));
+                }
+                if let Some(v) = c.at_most {
+                    parts.push(format!("at most {v}"));
+                }
+                if let Some(v) = &c.one_of {
+                    let vals: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+                    parts.push(format!("one of {}", vals.join(", ")));
+                }
+                if let Some(v) = c.max_length {
+                    parts.push(format!("at most {v} characters"));
+                }
+                if c.pattern.is_some() {
+                    parts.push("in the expected format".into());
+                }
+                if c.required {
+                    parts.push("required".into());
+                }
+                if !parts.is_empty() {
+                    out.push(format!("{name}: {arg} must be {}.", parts.join(", ")));
+                }
+            }
+        }
+        for (label, tool) in &self.no_flow {
+            let target = if tool == "*" {
+                "any tool".to_string()
+            } else {
+                tool.clone()
+            };
+            out.push(format!(
+                "Data labelled {label} may not be sent to {target}."
+            ));
+        }
+        out
+    }
+
     /// The label a tool's results carry.
     pub fn output_label(&self, tool: &str) -> Option<&str> {
         self.tools.get(tool).and_then(|t| t.output_label.as_deref())

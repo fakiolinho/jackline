@@ -53,6 +53,17 @@ enum Command {
         #[command(subcommand)]
         command: EvidenceCommand,
     },
+    /// A short note on a scope's limits and policy, for the model's system prompt.
+    Describe {
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        /// The scope the agent works as, like agents/task:1.
+        #[arg(long, default_value = "default")]
+        scope: String,
+        /// The policy to describe (default: the one a request on this scope gets).
+        #[arg(long)]
+        policy: Option<String>,
+    },
     /// Check the journal's hash chains and its log of erasures.
     Verify {
         #[arg(long)]
@@ -287,6 +298,19 @@ fn main() -> Result<()> {
                 config.payload_policy(&s)
             })?;
             println!("pruned {payloads} payloads and {calls} calls");
+            Ok(())
+        }
+        Command::Describe {
+            config,
+            scope,
+            policy,
+        } => {
+            let config = Config::load(&config)?;
+            let scope = jackline_gateway::scope::Scope::parse(&scope)?;
+            println!(
+                "{}",
+                jackline_gateway::describe::describe(&config, &scope, policy.as_deref())?
+            );
             Ok(())
         }
         Command::Verify { journal, config } => {
