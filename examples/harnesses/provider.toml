@@ -1,0 +1,29 @@
+# CI only: a stand-in for OpenAI and Anthropic. A second gateway whose budget
+# is spent answers every call with a short note in that API's own format
+# ([refusals] budget = "message"), streamed or not, so the harnesses get a
+# real-looking reply and no model is called.
+listen = "127.0.0.1:18101"
+mode = "enforce"
+journal = "provider.db"
+
+[auth]
+disabled = true
+
+[upstream]
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "PROVIDER_KEY"
+
+[anthropic]
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "PROVIDER_KEY"
+
+[refusals]
+budget = "message"
+
+[prices."gpt-test"]
+input = 1.0
+output = 1.0
+
+[[budget]]
+scope = "default"
+usd = 0.000001

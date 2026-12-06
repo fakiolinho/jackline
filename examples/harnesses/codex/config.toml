@@ -1,0 +1,9 @@
+# ~/.codex/config.toml (user-level: a project's .codex/config.toml can't set providers)
+model_provider = "jackline"
+model = "gpt-test"
+
+[model_providers.jackline]
+name = "Jackline gateway"
+base_url = "http://127.0.0.1:18100/v1"
+env_key = "GW_KEY_CODEX"
+wire_api = "responses"
