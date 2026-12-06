@@ -4,6 +4,8 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
 ### Added
 
 - **Gateway latency, measured.** `cargo run --release --example load` drives a fake provider directly and through the gateway, and prints what the gateway adds (p50, p95, p99), with budgets in memory or in Redis. A weekly workflow runs it, and the gateway guide lists the numbers: on an M1 Pro at 200 calls a second, about 0.06 ms p95 of gateway time before forwarding with budgets in memory, and 1.6 ms with Redis.
