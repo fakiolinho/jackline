@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
+The first release without "alpha" in its version: before 1.0, minor versions may still change the API, but pip and cargo now install releases without `--pre`. For minimal agent harnesses: the gateway shows agents the budget they have left and limits a run's time, refuses in a form agents can act on, writes a policy note for the model, and keeps a run's labels when the history is edited. Also a dependency audit in CI and SBOMs with each release.
+
 ### Added
 
 - **Gateway: a time limit per run.** `seconds` on a budget rule bounds how long a run may keep calling the model, from its first call; a later call is refused like any other budget (would-refuse in shadow). Gateways sharing Redis share run start times. The meter adds `X-Jackline-Budget-Remaining-Seconds`, and `GET /jackline/v1/budget?scope=...&run=...` returns what's left as JSON for harnesses that can't read headers.

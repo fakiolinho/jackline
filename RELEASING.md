@@ -21,7 +21,7 @@ GitHub Packages has no Python registry, so the Python release is published in th
 
 - **The version lives in the root `Cargo.toml`:** `[workspace.package] version`, repeated in the internal crates' entries under `[workspace.dependencies]`. The Python package takes its version from it through maturin, in Python's spelling (`0.1.0-alpha.1` becomes `0.1.0a1`). The npm package uses it as is; `typescript/scripts/sync-version.mjs` copies it into `typescript/package.json` and `package-lock.json`, and CI and the release workflow refuse a mismatch.
 - **Semantic versioning.** Before 1.0, a minor bump (0.1 → 0.2) may break the API or the journal format, and the changelog says so under "Breaking".
-- **Pre-releases use a hyphen:** `0.2.0-alpha.1`, `0.2.0-rc.1`. They're published as GitHub pre-releases and never tagged `latest` in the container registry. pip installs them only with `--pre` or an exact version.
+- **Releases are plain `0.x` versions** (0.2.0, 0.3.0): before 1.0, semantic versioning already allows breaking changes in a minor release, and pip and cargo install them without asking. **Pre-releases use a hyphen** (`0.3.0-rc.1`) and are kept for release candidates. They're published as GitHub pre-releases and never tagged `latest` in the container registry. pip installs them only with `--pre` or an exact version.
 
 ## Steps
 
