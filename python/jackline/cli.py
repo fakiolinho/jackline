@@ -476,6 +476,9 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="jackline", description="Inspect, replay and check Jackline runs.")
+    from . import __version__
+
+    parser.add_argument("--version", action="version", version=f"jackline {__version__}")
     parser.add_argument("--journal", default="jackline.db", help="journal file (default: jackline.db)")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     sub = parser.add_subparsers(dest="command", required=True)

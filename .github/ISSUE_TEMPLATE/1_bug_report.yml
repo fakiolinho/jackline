@@ -1,0 +1,67 @@
+name: Bug
+description: A crash, an error, a broken install, or something that doesn't work as documented
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. **A way around a budget, policy, capability, approval or the journal's integrity is a security problem: report it privately** as described in [SECURITY.md](https://github.com/fakiolinho/jackline/blob/main/SECURITY.md), not here.
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before you open this
+      options:
+        - label: "I searched [existing issues](https://github.com/fakiolinho/jackline/issues?q=is%3Aissue) and this isn't one of them."
+          required: true
+        - label: "I'm on the latest release (`jackline --version` or `jackline-gateway --version`), or I checked that the latest release still has this."
+          required: true
+        - label: "I checked the [docs](https://fakiolinho.github.io/jackline/) and the [road to production](https://fakiolinho.github.io/jackline/production-readiness/)."
+          required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Which part
+      options:
+        - Gateway (jackline-gateway)
+        - Python library
+        - TypeScript library
+        - Rust crates
+        - CLI (jackline)
+        - Docs, packaging or CI
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: "What you did, what you expected, and what happened instead."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: "The smallest agent, script or request that shows it. `jackline.mock` reproduces without an API key; for the gateway, include the relevant part of `jackline.toml`."
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or error
+      description: "Logs, `jackline explain`, or `jackline-gateway report --json`. Remove keys and anything private."
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: "jackline 0.2.0 / jackline-gateway 0.2.0"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "Python 3.12 / Node 22, macOS 27 arm64, Redis 7"
+    validations:
+      required: true
