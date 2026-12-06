@@ -275,6 +275,7 @@ The preview (`crates/jackline-gateway`) covers:
 - **Refusals as messages:** with `[refusals] budget = "message"`, a budget refusal in enforce mode is a normal provider-format response (JSON or streamed) whose text names the limit, instead of an HTTP 402; the verdict and journal are unchanged.
 - **Sticky labels:** a run's context labels are remembered with their sources and checked on every later request, so editing the history doesn't drop them; `strict_history` makes results for calls the gateway never sent untrusted. Per gateway, like endorsements.
 - **Shell tools:** a tool rule with `shell = { command, allow }` has each shell command classified (`read_only`, `write`, `network`, `execute`, `destructive`, `unknown`) and blocked unless every part's class is allowed. A reading of the command, not a sandbox.
+- **Egress proxy:** `[proxy] listen` starts a CONNECT and plain-HTTP forward proxy for sandboxed agents. Policies list `allow_hosts` (deny by default); private and special addresses are refused after resolution unless `allow_private`; each connection is journaled in the hash chain (endpoint `connect`), with per-scope connection rates and per-connection byte caps.
 - **W7:** `jackline-gateway replay` serves runs recorded in `full` mode, from the journal or from `export`ed JSONL fixtures, matched by run and position; a differing request gets 409 with the first difference as a JSON path.
 
 Measured against a fake provider on a laptop, the gateway added 0.08 ms at p50 and 0.19 ms at p95 before forwarding.

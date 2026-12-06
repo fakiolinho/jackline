@@ -30,6 +30,9 @@ pub const UNTRUSTED: &str = "untrusted";
 pub struct RawPolicy {
     /// The tools the agent may call. Without it, every tool is allowed.
     allow_tools: Option<Vec<String>>,
+    /// Hosts the egress proxy lets the agent reach (`[proxy]`). Without it,
+    /// the proxy refuses every host for this policy.
+    allow_hosts: Option<Vec<String>>,
     /// Block tools that aren't in `allow_tools` (the default when it's set).
     deny_unlisted: Option<bool>,
     /// `[["secret:*", "send_email"]]`: block the tool while the label is in context.
@@ -115,6 +118,7 @@ pub struct Policy {
     no_flow: Vec<(String, String)>,
     tools: HashMap<String, ToolRule>,
     refusal_text: String,
+    allow_hosts: Option<Vec<crate::proxy::HostRule>>,
     pub strict_history: bool,
 }
 
@@ -192,12 +196,22 @@ impl Policy {
             }
         }
         let allow: Option<HashSet<String>> = raw.allow_tools.map(|t| t.into_iter().collect());
+        let allow_hosts = raw
+            .allow_hosts
+            .map(|h| {
+                h.iter()
+                    .map(|e| crate::proxy::HostRule::parse(e))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()
+            .with_context(|| format!("policy {name}: allow_hosts"))?;
         Ok(Policy {
             name: name.to_string(),
             deny_unlisted: raw.deny_unlisted.unwrap_or(allow.is_some()),
             allow,
             no_flow: raw.no_flow,
             tools,
+            allow_hosts,
             strict_history: raw.strict_history,
             refusal_text: raw.refusal_text.unwrap_or_else(|| {
                 "[Jackline blocked this {tool} call: {reason}. Other tools and calls aren't affected. If there's another way to do the task within the rules, use it; if not, say what you couldn't do.]".into()
@@ -210,6 +224,14 @@ impl Policy {
         self.refusal_text
             .replace("{reason}", &v.message)
             .replace("{tool}", name)
+    }
+
+    /// Whether the egress proxy may connect to `host:port` for this policy;
+    /// `None` when the policy has no `allow_hosts`.
+    pub fn host_allowed(&self, host: &str, port: u16) -> Option<bool> {
+        self.allow_hosts
+            .as_ref()
+            .map(|rules| rules.iter().any(|r| r.allows(host, port)))
     }
 
     /// The policy in plain sentences, for `describe`.
@@ -271,6 +293,17 @@ impl Policy {
                     out.push(format!("{name}: {arg} must be {}.", parts.join(", ")));
                 }
             }
+        }
+        if let Some(hosts) = &self.allow_hosts {
+            let list: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
+            out.push(if list.is_empty() {
+                "Your own network connections go through the gateway's proxy, which allows none.".to_string()
+            } else {
+                format!(
+                    "Your own network connections go through the gateway's proxy, which allows only: {}.",
+                    list.join(", ")
+                )
+            });
         }
         for (label, tool) in &self.no_flow {
             let target = if tool == "*" {

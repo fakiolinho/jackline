@@ -1,0 +1,47 @@
+# A shell agent whose only way out is the Jackline gateway.
+#
+# The agent runs on the `sandbox` network, which has no route out. The gateway
+# is on both networks: model calls go to its API (8080), and every other
+# connection goes through its egress proxy (3128), which allows only the hosts
+# in jackline.toml and journals every connection.
+#
+#   export JACKLINE_GATEWAY_KEY=$(openssl rand -hex 24) OPENAI_API_KEY=sk-...
+#   docker compose up -d
+#   docker compose exec agent curl -sI https://pypi.org/simple/      # allowed
+#   docker compose exec agent curl -sI https://example.com/          # 403 from the proxy
+services:
+  gateway:
+    image: ghcr.io/fakiolinho/jackline-gateway:${JACKLINE_VERSION:-latest}
+    command: ["serve", "--config", "/etc/jackline/jackline.toml"]
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      JACKLINE_GATEWAY_KEYS: ${JACKLINE_GATEWAY_KEY:?set JACKLINE_GATEWAY_KEY}
+    volumes:
+      - ./jackline.toml:/etc/jackline/jackline.toml:ro
+      - journal:/var/lib/jackline
+    networks: [sandbox, outside]
+
+  # Replace with your agent's image. Everything it runs sees only the gateway.
+  agent:
+    image: ${AGENT_IMAGE:-curlimages/curl:8.11.1}
+    entrypoint: ["sleep", "infinity"]
+    environment:
+      # The scope (percent-encoded) and a gateway key, in the proxy URL.
+      HTTPS_PROXY: http://agents%2Ftask%3A1:${JACKLINE_GATEWAY_KEY}@gateway:3128
+      HTTP_PROXY: http://agents%2Ftask%3A1:${JACKLINE_GATEWAY_KEY}@gateway:3128
+      NO_PROXY: gateway
+      # curl reads only the lowercase http_proxy; set both spellings.
+      https_proxy: http://agents%2Ftask%3A1:${JACKLINE_GATEWAY_KEY}@gateway:3128
+      http_proxy: http://agents%2Ftask%3A1:${JACKLINE_GATEWAY_KEY}@gateway:3128
+      no_proxy: gateway
+      OPENAI_BASE_URL: http://gateway:8080/v1
+      OPENAI_API_KEY: ${JACKLINE_GATEWAY_KEY}
+    networks: [sandbox]
+
+networks:
+  sandbox:
+    internal: true # no route out except through the gateway
+  outside: {}
+
+volumes:
+  journal: {}

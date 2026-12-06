@@ -68,6 +68,6 @@ Jackline's tool policy works on tool calls: which tools an agent may call, with 
 Two pieces of work address this, in later releases:
 
 - **Shell command classification** (0.3.0): the gateway reads the command in each shell tool call and classifies it as read-only, a write, a network call, destructive or unknown, so policy can allow `read_only` and `write` and block the rest. It's a careful reading of the command, not a sandbox.
-- **An egress proxy** (0.4.0): run the agent in a container whose only way out is the gateway, which allows listed hosts, refuses the rest and journals every connection.
+- **An egress proxy** (0.4.0): run the agent in a container whose only way out is the gateway, which allows listed hosts, refuses the rest and journals every connection. See [Egress proxy for sandboxed agents](gateway.md#egress-proxy-for-sandboxed-agents) and the [`examples/sandbox`](https://github.com/fakiolinho/jackline/tree/main/examples/sandbox) recipe.
 
-Until then, run a shell agent in a container or VM with no network except the route to the gateway, and treat the journal as the record of its model calls, not of its commands.
+Whichever you use, run a shell agent in a container or VM with no network except the route to the gateway. The journal then records its model calls and its connections, though not the commands it runs locally.

@@ -1,0 +1,19 @@
+# CI only: the gateway from a binary built in the job, two web servers as the
+# outside world, and a config that allows one of them.
+services:
+  gateway:
+    image: ubuntu:24.04
+    entrypoint: ["/usr/local/bin/jackline-gateway"]
+    command: ["serve", "--config", "/etc/jackline/jackline.toml"]
+    volumes:
+      - ./bin/jackline-gateway:/usr/local/bin/jackline-gateway:ro
+      - ./jackline.test.toml:/etc/jackline/jackline.toml:ro
+      # The release image installs CA certificates; this bare image borrows the host's.
+      - ${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}:/etc/ssl/certs/ca-certificates.crt:ro
+      - journal:/var/lib/jackline
+  allowed:
+    image: nginx:1.27-alpine
+    networks: [outside]
+  other:
+    image: nginx:1.27-alpine
+    networks: [outside]

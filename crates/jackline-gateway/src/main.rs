@@ -164,6 +164,7 @@ fn main() -> Result<()> {
             rt.block_on(async move {
                 let app = server::App::new(config).await?;
                 server::spawn_retention(app.clone());
+                let proxy = tokio::spawn(jackline_gateway::proxy::serve(app.clone()));
                 let listener = tokio::net::TcpListener::bind(listen).await?;
                 tracing::info!(%listen, mode = mode.as_str(), "jackline gateway listening");
                 axum::serve(listener, server::router(app))
@@ -171,6 +172,7 @@ fn main() -> Result<()> {
                         let _ = tokio::signal::ctrl_c().await;
                     })
                     .await?;
+                proxy.abort();
                 anyhow::Ok(())
             })
         }

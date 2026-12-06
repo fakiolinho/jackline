@@ -1,0 +1,15 @@
+listen = "0.0.0.0:8080"
+mode = "enforce"
+journal = "/var/lib/jackline/journal.db"
+default_policy = "agent"
+
+[upstream]
+base_url = "http://127.0.0.1:9/v1"
+
+[proxy]
+listen = "0.0.0.0:3128"
+# The test's web servers are on a private Docker network.
+allow_private = true
+
+[policy.agent]
+allow_hosts = ["allowed:80"]

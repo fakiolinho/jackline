@@ -77,6 +77,8 @@ struct RawConfig {
     #[serde(default)]
     meter: MeterConfig,
     #[serde(default)]
+    proxy: crate::proxy::ProxyConfig,
+    #[serde(default)]
     refusals: RefusalsConfig,
 }
 
@@ -343,6 +345,7 @@ pub struct Config {
     pub budgets: Vec<BudgetRule>,
     pub egress: crate::egress::EgressConfig,
     pub meter: MeterConfig,
+    pub proxy: crate::proxy::ProxyConfig,
     pub refusals: RefusalsConfig,
 }
 
@@ -478,6 +481,7 @@ impl Config {
             budgets,
             egress: raw.egress,
             meter: raw.meter,
+            proxy: raw.proxy,
             refusals: raw.refusals,
         })
     }

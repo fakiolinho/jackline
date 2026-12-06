@@ -88,12 +88,12 @@
 | Conditions over a session's earlier actions | ✅ temporal policies (Dogwood) | ❌ |
 | Budgets on model spend in dollars, reserved before each call | ❌ token rate limits per user, not dollar budgets | ✅ nested scopes, shared across gateways; time per run |
 | Data-flow labels against prompt injection | ❌ not described | ✅ library per value; gateway per context |
-| Network egress control for the agent's own traffic | ✅ Network Firewall in a VPC | Planned: egress proxy (0.4.0) |
+| Network egress control for the agent's own traffic | ✅ Network Firewall in a VPC | ✅ egress proxy (0.4.0), with a sandbox recipe |
 | Audit | CloudWatch and CloudTrail, kept by AWS | Hash-chained journal with signed run heads, `verify`, offline replay, evidence export |
 | Trying rules before enforcing | Not described for budgets | Shadow mode on real traffic, with a report of what it would have stopped |
 | Where it runs | AWS's gateway, runtime and VPC | Any cloud and provider, self-hosted, as a library or a gateway |
 
-**What it means.** AgentCore covers per-call tool permissions, session rules and egress as managed AWS services, and its policies can use identity and be analysed formally. Jackline's distinct ground is unchanged: dollar budgets reserved before every model call on nested scopes, data-flow labels, a record that can be verified without trusting the operator, shadow mode, and running outside one cloud with any provider. Its egress control comes in 0.4.0, and reading Dogwood rules is assessed in the [Dogwood interop assessment](spec/dogwood-interop.md).
+**What it means.** AgentCore covers per-call tool permissions, session rules and egress as managed AWS services, and its policies can use identity and be analysed formally. Jackline's distinct ground is unchanged: dollar budgets reserved before every model call on nested scopes, data-flow labels, a record that can be verified without trusting the operator, shadow mode, and running outside one cloud with any provider. Its egress proxy arrived in 0.4.0, and reading Dogwood rules is assessed in the [Dogwood interop assessment](spec/dogwood-interop.md).
 
 ## What changed in the spec (draft 0.2)
 
