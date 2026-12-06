@@ -305,20 +305,20 @@ fn identify(app: &App, auth: Option<&str>) -> Option<(Scope, Option<String>)> {
     // Clients may decode the user name first (curl does), and a scope can
     // contain `:`; a gateway key can't, so the key follows the last one.
     let (user, key) = text.rsplit_once(':')?;
-    if !app.key_ok(key) {
-        return None;
-    }
+    let key = app.key_for(key)?;
     let user = percent_decode(user);
     let (scope, run) = match user.split_once('+') {
         Some((s, r)) if !r.is_empty() => (s.to_string(), Some(r.to_string())),
         _ => (user, None),
     };
-    let scope = if scope.is_empty() {
-        Scope::default_scope()
+    let asked = if scope.is_empty() {
+        None
     } else {
-        Scope::parse(&scope).ok()?
+        Some(Scope::parse(&scope).ok()?)
     };
-    Some((scope, run))
+    // A key that stands for a scope sets it; the user name may only narrow it.
+    let scope = key.resolve(asked).ok()?;
+    Some((scope, run.or(key.run)))
 }
 
 fn percent_decode(s: &str) -> String {
