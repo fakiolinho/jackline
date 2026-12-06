@@ -1,0 +1,25 @@
+# The gateway the harnesses talk to. Each harness has its own key, which
+# stands for its scope, so no harness needs to send Jackline headers.
+listen = "127.0.0.1:18100"
+mode = "shadow"
+journal = "gateway.db"
+
+[upstream]
+base_url = "http://127.0.0.1:18101/v1"
+api_key_env = "PROVIDER_KEY"
+
+[anthropic]
+base_url = "http://127.0.0.1:18101/v1"
+api_key_env = "PROVIDER_KEY"
+
+[auth]
+keys = [
+  { env = "GW_KEY_CODEX", scope = "harness/codex" },
+  { env = "GW_KEY_CLAUDE", scope = "harness/claude-code" },
+  { env = "GW_KEY_OPENCODE", scope = "harness/opencode" },
+  { env = "GW_KEY_FREEHAND", scope = "harness/freehand" },
+]
+
+[prices."gpt-test"]
+input = 1.0
+output = 1.0

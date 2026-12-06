@@ -1,0 +1,48 @@
+# Harness recipes (examples/harnesses): Codex, Claude Code, OpenCode and
+# Freehand run through the gateway, each with its own key, against a
+# stand-in provider (a second gateway that answers every call itself), and
+# each one's calls must reach the gateway under its own scope. No model is
+# called. Pinned versions on pull requests; the latest ones weekly, to catch
+# a harness that changes how it calls the API.
+name: Harness recipes
+
+on:
+  pull_request:
+    paths:
+      - crates/jackline-gateway/**
+      - examples/harnesses/**
+      - .github/workflows/harnesses.yml
+  schedule:
+    - cron: "17 6 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  harnesses:
+    name: Harness recipes (${{ github.event_name == 'schedule' && 'latest' || 'pinned' }})
+    runs-on: ubuntu-24.04
+    env:
+      CODEX: ${{ github.event_name == 'schedule' && 'latest' || '0.174.0' }}
+      CLAUDE_CODE: ${{ github.event_name == 'schedule' && 'latest' || '2.1.197' }}
+      OPENCODE: ${{ github.event_name == 'schedule' && 'latest' || '1.19.6' }}
+      FREEHAND: ${{ github.event_name == 'schedule' && '' || '==0.1.3' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          version: "0.13.1" # pinned: resolving "latest" can time out
+      - name: Build the gateway
+        run: cargo build --release -p jackline-gateway
+      - name: Install the harnesses
+        run: |
+          npm install -g "@openai/codex@$CODEX" "@anthropic-ai/claude-code@$CLAUDE_CODE" "opencode-ai@$OPENCODE"
+          uv tool install --python 3.12 "freehand-ai$FREEHAND"
+      - name: Run them through the gateway
+        run: examples/harnesses/test.sh "$PWD/target/release/jackline-gateway"
