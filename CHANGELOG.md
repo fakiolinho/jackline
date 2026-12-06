@@ -6,6 +6,7 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ### Added
 
+- **Labels shared across gateways.** With budgets kept in Redis (`[budget_store] kind = "redis"`), a run's labels, endorsements and sent call ids are kept in Redis (for seven days), so `strict_history` and sticky labels hold when a run's calls go through different gateways. With `on_error = "closed"`, a call that can't read them gets a 503.
 - **Gateway: keys that stand for a scope.** `[auth] keys = [{ env, scope, run }]` gives each agent or task its own gateway key, for harnesses that can set a base URL and key but not headers. Calls with it are charged to its scope and run; `X-Jackline-Scope` (or the egress proxy's user name) may only narrow it, and a scope outside the key's gets 403 `scope_outside_key`.
 
 ## [0.4.0] - 2026-12-06

@@ -137,9 +137,10 @@ The gateway's `[egress] pq` setting guards against "harvest now, decrypt later":
 
 A hybrid group such as X25519MLKEM768 uses ML-KEM-768. CNSA 2.0 specifies ML-KEM-1024, which `evidence export` counts separately.
 
-### Labels are per gateway
+### Labels across gateways
 
-The gateway's context labels are sticky per run, so a history the agent edits can't drop them, and `strict_history` catches tool results for calls the gateway never sent. Both are kept in each gateway's journal: behind a load balancer, keep a run on one gateway, or another gateway won't see its earlier labels.
+The gateway's context labels are sticky per run, so a history the agent edits can't drop them, and `strict_history` catches tool results for calls the gateway never sent. Each gateway keeps them in its journal; gateways sharing a Redis budget store also share them, with endorsements and sent calls. With the in-memory store behind a load balancer, keep a run on one gateway, or another gateway won't see its earlier labels.
+
 ### Shell tool classes are a reading, not a sandbox
 
 For shell tools, the gateway classifies each command from its text. It refuses what it can't read (`unknown`), but a command it can read may still do more than its text shows: an `execute` command runs code the gateway never sees, and a `read_only` program can have been replaced on the machine. Treat shell classes as a guard against the obvious and a record of intent, and contain shell agents with a sandbox whose only network route is the gateway.
