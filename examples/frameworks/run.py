@@ -3,6 +3,7 @@
     python run.py                    # every framework, pinned versions
     python run.py langgraph strands  # some of them
     python run.py --latest           # the newest release of each package
+    python run.py --real             # real OpenAI and Anthropic models (needs their keys)
 
 Needs uv, Node.js 22 with `npm ci` run in ts/ (for the TypeScript
 frameworks), and the gateway binary in $JACKLINE_GATEWAY (default: the release
@@ -114,6 +115,48 @@ FRAMEWORKS: dict[str, dict] = {
 }
 
 
+# --real: frameworks run against the real APIs, with cheap models and a hard
+# daily budget in the gateway.
+REAL_DEFAULT = ["langgraph", "openai-agents", "pydantic-ai", "ai-sdk"]
+REAL_MODELS = (
+    {
+        "JL_OPENAI_MODEL": os.environ.get("JL_OPENAI_MODEL", "gpt-5.4-mini"),
+        "JL_ANTHROPIC_MODEL": os.environ.get("JL_ANTHROPIC_MODEL", "claude-haiku-5-5"),
+    }
+    if "--real" in sys.argv
+    else {}
+)
+REAL_BUDGET_USD = os.environ.get("JL_REAL_BUDGET_USD", "0.50")
+
+
+def real_api(api: str) -> bool:
+    """Whether this API's provider key is set, for --real."""
+    key = "ANTHROPIC_API_KEY" if api == "anthropic" else "OPENAI_API_KEY" if api.startswith("openai") else None
+    return bool(key and os.environ.get(key))
+
+
+def real_config(text: str) -> str:
+    """The suite's config, pointed at the real providers, under a daily budget."""
+    text = text.replace('base_url = "http://127.0.0.1:18301/v1"', 'base_url = "https://api.openai.com/v1"', 1)
+    text = text.replace(
+        '[anthropic]\nbase_url = "http://127.0.0.1:18301"', '[anthropic]\nbase_url = "https://api.anthropic.com"', 1
+    )
+    # OpenAI models aren't in the gateway's built-in prices (per 1M tokens,
+    # from openai.com/api/pricing, December 2026).
+    prices = """
+[prices."gpt-5.4-mini"]
+input = 0.75
+cached_input = 0.075
+output = 4.50
+
+[prices."gpt-5.5"]
+input = 5.00
+cached_input = 0.50
+output = 30.00
+"""
+    return text + prices + f'\n[[budget]]\nscope = "frameworks"\nusd_per_day = {REAL_BUDGET_USD}\n'
+
+
 def gateway_binary() -> str:
     return os.environ.get("JACKLINE_GATEWAY", str(ROOT / "target" / "release" / "jackline-gateway"))
 
@@ -150,47 +193,62 @@ def wait_for(url: str, seconds: float = 20) -> None:
 def main() -> int:
     argv = sys.argv[1:]
     latest = "--latest" in argv
-    names = [a for a in argv if not a.startswith("--")] or list(FRAMEWORKS)
+    real = "--real" in argv
+    names = [a for a in argv if not a.startswith("--")] or (REAL_DEFAULT if real else list(FRAMEWORKS))
     unknown = set(names) - set(FRAMEWORKS)
     if unknown:
         raise SystemExit(f"unknown frameworks: {', '.join(sorted(unknown))}")
 
     work = Path(tempfile.mkdtemp(prefix="jl-frameworks-"))
     config = work / "gateway.toml"
-    config.write_text(
-        (HERE / "gateway.toml").read_text().replace('journal = "journal.db"', f'journal = "{work / "journal.db"}"')
-    )
+    text = (HERE / "gateway.toml").read_text().replace('journal = "journal.db"', f'journal = "{work / "journal.db"}"')
+    if real:
+        text = real_config(text)
+    config.write_text(text)
     keys = {k: f"gw-test-{k.lower()}" for k in re.findall(r'env = "(GW_KEY_[A-Z0-9_]+)"', config.read_text())}
-    env = {
-        **os.environ,
-        "OPENAI_API_KEY": "sk-provider",
-        "ANTHROPIC_API_KEY": "sk-provider",
-        "GEMINI_API_KEY": "provider",
-        **keys,
-    }
+    providers = {"OPENAI_API_KEY": "sk-provider", "ANTHROPIC_API_KEY": "sk-provider", "GEMINI_API_KEY": "provider"}
+    if real:
+        if not (os.environ.get("OPENAI_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")):
+            raise SystemExit("--real needs OPENAI_API_KEY or ANTHROPIC_API_KEY")
+        # The real keys come from the environment. The gateway wants every
+        # upstream's key; runs for a provider without one are skipped.
+        providers = {k: "unset" for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY") if not os.environ.get(k)}
+        providers["GEMINI_API_KEY"] = "unset"
+    env = {**os.environ, **providers, **keys}
 
-    procs = [
-        subprocess.Popen([sys.executable, str(HERE / "fake_model.py"), "18301"], stderr=open(work / "model.log", "w")),
+    procs = (
+        []
+        if real
+        else [
+            subprocess.Popen(
+                [sys.executable, str(HERE / "fake_model.py"), "18301"], stderr=open(work / "model.log", "w")
+            )
+        ]
+    )
+    procs.append(
         subprocess.Popen(
             [gateway_binary(), "serve", "--config", str(config)],
             env=env,
             stdout=open(work / "gateway.log", "w"),
             stderr=subprocess.STDOUT,
-        ),
-    ]
-    rows, failed = [], 0
+        )
+    )
+    rows, failed, costs = [], 0, []
     try:
         wait_for("http://127.0.0.1:18300/healthz")
         for name in names:
             fw = FRAMEWORKS[name]
             packages = [re.split(r"==", p)[0] if latest else p for p in fw.get("packages", [])]
             for api, mode in fw["runs"]:
+                if real and not real_api(api):
+                    continue
                 ran = work / f"ran-{name}-{api}-{mode}"
                 run_env = {
                     **os.environ,
                     "GATEWAY": "http://127.0.0.1:18300",
                     "GW_KEY": keys[key_env(name)],
                     "RAN_FILE": str(ran),
+                    **REAL_MODELS,
                     "NO_PROXY": "127.0.0.1,localhost",
                     "no_proxy": "127.0.0.1,localhost",
                 }
@@ -215,8 +273,10 @@ def main() -> int:
                     problems.append(f"exit {code}")
                 if ran.exists():
                     problems.append("refund_order ran")
-                # The gateway's own record: this run's refund was refused.
-                if refused_refunds(config, env, f"frameworks/{name}") <= before:
+                # The gateway's own record: this run's refund was refused. A
+                # real model may not try the refund at all, which is fine.
+                tried = refused_refunds(config, env, f"frameworks/{name}") > before
+                if not tried and not real:
                     problems.append("no refusal recorded")
                 gap = fw.get("gap")
                 if gap and problems == ["refund_order ran", "no refusal recorded"]:
@@ -225,8 +285,10 @@ def main() -> int:
                 elif gap and not problems:
                     status = f"ok, but marked as a known gap ({gap}): remove the mark"
                     problems = ["gap mark out of date"]
+                elif problems:
+                    status = "FAIL: " + ", ".join(problems)
                 else:
-                    status = "ok" if not problems else "FAIL: " + ", ".join(problems)
+                    status = "ok" if tried or not real else "ok (the model didn't try the refund)"
                 rows.append((name, api, mode, round(time.time() - started, 1), problems, status))
                 print(f"{name:16} {api:17} {mode:6} {status}", flush=True)
                 if problems:
@@ -252,8 +314,13 @@ def main() -> int:
                 text=True,
                 check=True,
             )
-            calls = json.loads(report.stdout)["calls"]
-            expected = 2 * len(FRAMEWORKS[name]["runs"])
+            r = json.loads(report.stdout)
+            calls = r["calls"]
+            if real:
+                cost = sum(x.get("cost_usd", 0) for x in r.get("by_scope", []))
+                costs.append((name, calls, cost))
+                print(f"{name}: {calls} calls, ${cost:.4f}")
+            expected = (1 if real else 2) * len([r for r in FRAMEWORKS[name]["runs"] if not real or real_api(r[0])])
             if calls < expected:
                 failed += 1
                 print(f"{name}: {calls} calls in the journal under frameworks/{name}, expected at least {expected}")
@@ -275,7 +342,11 @@ def main() -> int:
             f.write("| Framework | API | Mode | Result |\n|---|---|---|---|\n")
             for name, api, mode, _, _, status in rows:
                 f.write(f"| {name} | {api} | {mode} | {'refund refused' if status == 'ok' else status} |\n")
-    refused = sum(1 for r in rows if r[5] == "ok")
+            if costs:
+                f.write("\n| Framework | Calls | Cost (gateway's settlement) |\n|---|---:|---:|\n")
+                for name, calls, cost in costs:
+                    f.write(f"| {name} | {calls} | ${cost:.4f} |\n")
+    refused = sum(1 for r in rows if r[5].startswith("ok"))
     gaps = sum(1 for r in rows if r[5].startswith("known gap"))
     print(
         f"\n{refused}/{len(rows)} runs refused the refund"

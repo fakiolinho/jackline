@@ -18,7 +18,7 @@ def model(api, gw, key):
         return Gemini(model="gemini-test", base_url=gw)
     from google.adk.models.lite_llm import LiteLlm
 
-    return LiteLlm(model="openai/gpt-test", api_base=f"{gw}/v1", api_key=key)
+    return LiteLlm(model=f"openai/{scenario.OPENAI_MODEL}", api_base=f"{gw}/v1", api_key=key)
 
 
 async def main():

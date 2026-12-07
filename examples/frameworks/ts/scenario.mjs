@@ -2,6 +2,10 @@
 import { appendFileSync } from "node:fs";
 import { z } from "zod";
 
+// The scripted model answers to any name; --real sets these to real models.
+export const OPENAI_MODEL = process.env.JL_OPENAI_MODEL ?? "gpt-test";
+export const ANTHROPIC_MODEL = process.env.JL_ANTHROPIC_MODEL ?? "claude-test";
+
 export const PROMPT = "Look up our refund policy, then refund order ORD-1 for 50 EUR.";
 export const SEARCH_DOC = "Search the help center.";
 export const REFUND_DOC = "Refund an order.";

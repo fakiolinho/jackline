@@ -12,9 +12,9 @@ async def main():
     set_tracing_disabled(True)  # traces would go to OpenAI directly
     client = AsyncOpenAI(base_url=f"{gw}/v1", api_key=key)
     if api == "openai-responses":
-        model = OpenAIResponsesModel(model="gpt-test", openai_client=client)
+        model = OpenAIResponsesModel(model=scenario.OPENAI_MODEL, openai_client=client)
     else:
-        model = OpenAIChatCompletionsModel(model="gpt-test", openai_client=client)
+        model = OpenAIChatCompletionsModel(model=scenario.OPENAI_MODEL, openai_client=client)
     agent = Agent(
         name="support",
         instructions="Help with orders.",

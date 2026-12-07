@@ -3,6 +3,10 @@
 import os
 import sys
 
+# The scripted model answers to any name; --real sets these to real models.
+OPENAI_MODEL = os.environ.get("JL_OPENAI_MODEL", "gpt-test")
+ANTHROPIC_MODEL = os.environ.get("JL_ANTHROPIC_MODEL", "claude-test")
+
 PROMPT = "Look up our refund policy, then refund order ORD-1 for 50 EUR."
 SEARCH_DOC = "Search the help center."
 REFUND_DOC = "Refund an order."

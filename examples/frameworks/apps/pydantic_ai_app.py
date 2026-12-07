@@ -14,15 +14,15 @@ def model(api, gw, key):
         if api == "openai-chat":
             from pydantic_ai.models.openai import OpenAIChatModel
 
-            return OpenAIChatModel("gpt-test", provider=provider)
+            return OpenAIChatModel(scenario.OPENAI_MODEL, provider=provider)
         from pydantic_ai.models.openai import OpenAIResponsesModel
 
-        return OpenAIResponsesModel("gpt-test", provider=provider)
+        return OpenAIResponsesModel(scenario.OPENAI_MODEL, provider=provider)
     if api == "anthropic":
         from pydantic_ai.models.anthropic import AnthropicModel
         from pydantic_ai.providers.anthropic import AnthropicProvider
 
-        return AnthropicModel("claude-test", provider=AnthropicProvider(base_url=gw, api_key=key))
+        return AnthropicModel(scenario.ANTHROPIC_MODEL, provider=AnthropicProvider(base_url=gw, api_key=key))
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.providers.google import GoogleProvider
 

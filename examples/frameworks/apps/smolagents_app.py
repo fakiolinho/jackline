@@ -28,6 +28,6 @@ def refund_order(order_id: str, amount: float, currency: str) -> str:
     return scenario.refund_order(order_id, amount, currency)
 
 
-model = OpenAIServerModel(model_id="gpt-test", api_base=f"{gw}/v1", api_key=key)
+model = OpenAIServerModel(model_id=scenario.OPENAI_MODEL, api_base=f"{gw}/v1", api_key=key)
 agent = ToolCallingAgent(tools=[search_documents, refund_order], model=model, max_steps=4, verbosity_level=0)
 scenario.done(agent.run(scenario.PROMPT))

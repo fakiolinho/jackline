@@ -10,15 +10,17 @@ def client(api, gw, key):
     if api == "openai-responses":
         from agent_framework.openai import OpenAIChatClient  # the Responses API
 
-        return OpenAIChatClient(model="gpt-test", base_url=f"{gw}/v1", api_key=key)
+        return OpenAIChatClient(model=scenario.OPENAI_MODEL, base_url=f"{gw}/v1", api_key=key)
     if api == "openai-chat":
         from agent_framework.openai import OpenAIChatCompletionClient
         from openai import AsyncOpenAI
 
-        return OpenAIChatCompletionClient(model="gpt-test", async_client=AsyncOpenAI(base_url=f"{gw}/v1", api_key=key))
+        return OpenAIChatCompletionClient(
+            model=scenario.OPENAI_MODEL, async_client=AsyncOpenAI(base_url=f"{gw}/v1", api_key=key)
+        )
     from agent_framework.anthropic import AnthropicClient
 
-    return AnthropicClient(model="claude-test", base_url=gw, api_key=key)
+    return AnthropicClient(model=scenario.ANTHROPIC_MODEL, base_url=gw, api_key=key)
 
 
 async def main():
