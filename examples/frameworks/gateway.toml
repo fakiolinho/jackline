@@ -32,6 +32,7 @@ keys = [
   { env = "GW_KEY_MASTRA", scope = "frameworks/mastra" },
   { env = "GW_KEY_LANGGRAPH_JS", scope = "frameworks/langgraph-js" },
   { env = "GW_KEY_OPENAI_AGENTS_JS", scope = "frameworks/openai-agents-js" },
+  { env = "GW_KEY_LARAVEL_AI", scope = "frameworks/laravel-ai" },
 ]
 
 # smolagents sends tool results back as plain text, so its policy reads the

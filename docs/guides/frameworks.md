@@ -1,6 +1,6 @@
 # Agent frameworks
 
-The gateway works with the common agent frameworks without changes to the agent: point the framework's model client at the gateway and give it a gateway key instead of the provider key. A CI suite proves this for each framework below, on every API it supports, streamed and not ([`examples/frameworks`](https://github.com/fakiolinho/jackline/tree/main/examples/frameworks)).
+The gateway works with the common agent frameworks without changes to the agent: point the framework's model client at the gateway and give it a gateway key instead of the provider key. A CI suite proves this for each framework below, in Python, TypeScript and PHP,, on every API it supports, streamed and not ([`examples/frameworks`](https://github.com/fakiolinho/jackline/tree/main/examples/frameworks)).
 
 ## What the suite proves
 
@@ -47,12 +47,15 @@ requires_trusted = true
 | Microsoft Agent Framework | 1.26.0 | Chat Completions, Responses, Anthropic | Refused, all 6 |
 | Claude Agent SDK | 0.2.190 | Anthropic | Refused |
 | smolagents (`ToolCallingAgent`) | 1.26.0 | Chat Completions | Refused, with `flat_history` (see below) |
+| Laravel AI SDK (`laravel/ai`) | 1.5.0, Laravel 13 | Responses (stored and stateless), Anthropic | Refused, all 6. Gemini: **not yet**, see below |
 | Vercel AI SDK | ai 7.1.1 | Chat Completions, Responses, Anthropic, Gemini | Refused, all 8 |
 | Mastra | 1.87.0 | Chat Completions, Anthropic | Refused, all 4 |
 | LangGraph.js | 1.7.7 | Chat Completions, Responses, Anthropic | Refused, all 6 |
 | OpenAI Agents SDK (JavaScript) | 0.23.1 | Responses, Chat Completions | Refused, all 4 |
 
 **smolagents** sends earlier tool calls and their results back to the model as plain text (`Calling tools: ...`, `Observation: ...`), not as structured tool messages. The gateway still checks every tool call the model makes against `allow_tools`, argument rules and shell classes, but it can't attach a label to a result it can't see. Its scope's policy sets [`flat_history = true`](gateway.md#tool-and-data-flow-policy), which makes user text after an assistant turn untrusted, and then the refund is refused. smolagents doesn't print the refusal (it can't parse it as a tool call, and retries until `max_steps`), so the suite checks every refusal in the gateway's journal, not in each app's output.
+
+The **Laravel AI SDK** calls Gemini through its Interactions API (`/v1beta/interactions`), which the gateway doesn't route yet ([#86](https://github.com/fakiolinho/jackline/issues/86)). Its OpenAI driver stores responses by default (`OPENAI_STORE=true`) and continues a run with `previous_response_id`, sending only the latest tool results. The gateway then can't tell which tool produced a result, so every result counts as `untrusted`. That's safe for `requires_trusted`, but specific labels such as `secret:customer` are lost, and the stored input isn't in the cost bound ([#87](https://github.com/fakiolinho/jackline/issues/87)). Set `OPENAI_STORE=false` until that's fixed.
 
 Agents that call models through **Amazon Bedrock** (Strands' default `BedrockModel`, LangChain's `ChatBedrockConverse`, most apps deployed on AgentCore) don't go through the gateway yet. The [egress proxy](gateway.md#egress-proxy-for-sandboxed-agents) can allow, refuse and record their connections to `bedrock-runtime`, but it can't meter them or check their tool calls. A Bedrock route is [#75](https://github.com/fakiolinho/jackline/issues/75).
 
@@ -127,6 +130,18 @@ AnthropicClient(model="claude-opus-5-5", base_url="http://127.0.0.1:8080", api_k
 ClaudeAgentOptions(env={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8080", "ANTHROPIC_API_KEY": KEY}, ...)
 ```
 
+**Laravel AI SDK.** In `.env` (the config reads these into `config/ai.php`):
+
+```bash
+OPENAI_URL=http://127.0.0.1:8080/v1
+OPENAI_API_KEY=KEY            # a gateway key, not the provider's
+OPENAI_STORE=false            # so the gateway sees the whole history (see above)
+ANTHROPIC_URL=http://127.0.0.1:8080/v1
+ANTHROPIC_API_KEY=KEY
+```
+
+A tool's name is its `name()` method if it has one, otherwise its class name (`RefundOrder`). Name the tools the way your policy does.
+
 **Vercel AI SDK and Mastra.** Mastra takes AI SDK models.
 
 ```ts
@@ -155,6 +170,7 @@ setTracingDisabled(true);
 ```bash
 cargo build --release -p jackline-gateway
 (cd examples/frameworks/ts && npm ci)
+examples/frameworks/php/setup.sh examples/frameworks/php/.app   # Laravel, needs PHP 8.3 and Composer
 python3 examples/frameworks/run.py                  # every framework
 python3 examples/frameworks/run.py langgraph crewai # some of them
 python3 examples/frameworks/run.py --latest         # newest releases

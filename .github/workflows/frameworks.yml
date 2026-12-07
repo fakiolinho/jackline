@@ -58,6 +58,7 @@ jobs:
           - mastra
           - langgraph-js
           - openai-agents-js
+          - laravel-ai
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v7
@@ -70,6 +71,20 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.1
         with:
           version: "0.13.1" # pinned: resolving "latest" can time out
+      - name: Set up PHP
+        if: matrix.framework == 'laravel-ai'
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          tools: composer
+      - name: Build the Laravel app
+        if: matrix.framework == 'laravel-ai'
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            examples/frameworks/php/setup.sh examples/frameworks/php/.app --latest
+          else
+            examples/frameworks/php/setup.sh examples/frameworks/php/.app
+          fi
       - name: Install the TypeScript frameworks
         if: endsWith(matrix.framework, '-js') || matrix.framework == 'ai-sdk' || matrix.framework == 'mastra'
         working-directory: examples/frameworks/ts
