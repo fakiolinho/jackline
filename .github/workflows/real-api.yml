@@ -1,0 +1,60 @@
+# The framework suite against the real OpenAI and Anthropic APIs, nightly:
+# the same scenario as examples/frameworks, with cheap models and a hard
+# daily budget in the gateway ($0.50). It shows how a real model reacts to a
+# refusal, which the scripted model can't. Needs the OPENAI_API_KEY and
+# ANTHROPIC_API_KEY repository secrets; without them it skips.
+name: Real APIs
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-api
+  cancel-in-progress: false
+
+jobs:
+  real:
+    name: Framework suite, real models
+    runs-on: ubuntu-24.04
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - name: Check for provider keys
+        id: keys
+        run: |
+          if [ -z "$OPENAI_API_KEY" ] && [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "No OPENAI_API_KEY or ANTHROPIC_API_KEY secret: skipping." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v7
+        if: steps.keys.outputs.run == 'true'
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.keys.outputs.run == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.keys.outputs.run == 'true'
+      - uses: actions/setup-node@v7
+        if: steps.keys.outputs.run == 'true'
+        with:
+          node-version: 22
+      - uses: astral-sh/setup-uv@v10.4.1
+        if: steps.keys.outputs.run == 'true'
+        with:
+          version: "0.13.1" # pinned: resolving "latest" can time out
+      - name: Build the gateway
+        if: steps.keys.outputs.run == 'true'
+        run: cargo build --release -p jackline-gateway
+      - name: Install the TypeScript frameworks
+        if: steps.keys.outputs.run == 'true'
+        working-directory: examples/frameworks/ts
+        run: npm ci --no-audit --no-fund
+      - name: Run the suite against the real APIs
+        if: steps.keys.outputs.run == 'true'
+        run: python3 examples/frameworks/run.py --real

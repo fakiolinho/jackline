@@ -8,11 +8,13 @@ def model(api, gw, key):
     if api == "openai-chat":
         from strands.models.openai import OpenAIModel
 
-        return OpenAIModel(client_args={"base_url": f"{gw}/v1", "api_key": key}, model_id="gpt-test")
+        return OpenAIModel(client_args={"base_url": f"{gw}/v1", "api_key": key}, model_id=scenario.OPENAI_MODEL)
     if api == "anthropic":
         from strands.models.anthropic import AnthropicModel
 
-        return AnthropicModel(client_args={"base_url": gw, "api_key": key}, model_id="claude-test", max_tokens=512)
+        return AnthropicModel(
+            client_args={"base_url": gw, "api_key": key}, model_id=scenario.ANTHROPIC_MODEL, max_tokens=512
+        )
     from strands.models.gemini import GeminiModel
 
     return GeminiModel(client_args={"api_key": key, "http_options": {"base_url": gw}}, model_id="gemini-test")

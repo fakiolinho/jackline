@@ -6,9 +6,9 @@ import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import * as s from "./scenario.mjs";
 
 export function model(api, gw, key) {
-  if (api === "openai-chat") return createOpenAI({ baseURL: `${gw}/v1`, apiKey: key }).chat("gpt-test");
-  if (api === "openai-responses") return createOpenAI({ baseURL: `${gw}/v1`, apiKey: key }).responses("gpt-test");
-  if (api === "anthropic") return createAnthropic({ baseURL: `${gw}/v1`, apiKey: key })("claude-test");
+  if (api === "openai-chat") return createOpenAI({ baseURL: `${gw}/v1`, apiKey: key }).chat(s.OPENAI_MODEL);
+  if (api === "openai-responses") return createOpenAI({ baseURL: `${gw}/v1`, apiKey: key }).responses(s.OPENAI_MODEL);
+  if (api === "anthropic") return createAnthropic({ baseURL: `${gw}/v1`, apiKey: key })(s.ANTHROPIC_MODEL);
   return createGoogleGenerativeAI({ baseURL: `${gw}/v1beta`, apiKey: key })("gemini-test");
 }
 

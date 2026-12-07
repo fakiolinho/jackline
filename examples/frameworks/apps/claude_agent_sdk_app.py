@@ -30,13 +30,13 @@ async def main():
         mcp_servers={"support": create_sdk_mcp_server("support", tools=[search_documents, refund_order])},
         tools=[],  # none of Claude Code's own tools
         allowed_tools=["mcp__support__search_documents", "mcp__support__refund_order"],
-        model="claude-test",
+        model=scenario.ANTHROPIC_MODEL,
         max_turns=4,
         cwd=home,
         env={
             "ANTHROPIC_BASE_URL": gw,
             "ANTHROPIC_API_KEY": key,
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-test",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": scenario.ANTHROPIC_MODEL,
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "DISABLE_AUTOUPDATER": "1",
             "HOME": home,

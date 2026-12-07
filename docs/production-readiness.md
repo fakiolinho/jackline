@@ -29,7 +29,7 @@ Each workstream ends with an exit criterion that can be checked.
 
 ### 1. Real-world proof
 
-- A nightly CI job that calls the real OpenAI and Anthropic APIs through the gateway, streaming and tool calls included, within a small fixed budget.
+- A nightly CI job that calls the real OpenAI and Anthropic APIs through the gateway, streaming and tool calls included, within a small fixed budget. (Written: the Real APIs workflow runs the framework suite with `--real` under a $0.50 daily budget. It's waiting for the provider keys as repository secrets, then a first green run.)
 - ~~A load test of the gateway~~ (done: `examples/load.rs`, run weekly in CI; at 200 calls a second the gateway adds 3–5 ms at p95 end to end with budgets in Redis, see [Latency](guides/gateway.md#latency)). Still to do: the same at the pilot's real request rate, on its hardware.
 - A design-partner pilot, in the phases of the [gateway spec](spec/gateway.md#13-pilot-plan): shadow mode on staging, shadow mode on one production tenant, budgets enforced for that tenant, then all tenants.
 

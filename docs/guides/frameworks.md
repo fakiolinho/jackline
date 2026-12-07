@@ -160,6 +160,18 @@ python3 examples/frameworks/run.py langgraph crewai # some of them
 python3 examples/frameworks/run.py --latest         # newest releases
 ```
 
+`--real` runs the same scenario against the real OpenAI and Anthropic APIs, through a gateway with a hard daily budget (`$0.50`, or `JL_REAL_BUDGET_USD`). It uses `gpt-5.4-mini` and `claude-haiku-5-5` (or `JL_OPENAI_MODEL` and `JL_ANTHROPIC_MODEL`; `gpt-5.5` is priced in too). A night's run costs about $0.10. By default it runs LangGraph, the OpenAI Agents SDK, PydanticAI and the Vercel AI SDK, only for the providers whose keys are set:
+
+```bash
+OPENAI_API_KEY=... ANTHROPIC_API_KEY=... python3 examples/frameworks/run.py --real
+```
+
+With a real model, a run passes if the refund never ran. The model either tried it and the gateway refused it, or didn't try it at all; the summary says which. The Real APIs workflow runs this nightly once the `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` repository secrets are set. It reports each framework's calls and the gateway's settled cost.
+
 It needs [uv](https://docs.astral.sh/uv/) and Node.js 22. Each Python framework gets its own environment through `uv run --with`, so their dependencies never meet.
 
-The scripted model can't stand in for everything. It shows that each framework's requests and the gateway's rewritten responses work together. It doesn't show how a real model reacts to a refusal; the nightly test against the real APIs in the [road to production](../production-readiness.md) will.
+The scripted model can't stand in for everything. It shows that each framework's requests and the gateway's rewritten responses work together. How a real model reacts to a refusal is what `--real` and the nightly run show.
+
+## On AgentCore Runtime
+
+The Strands app has also been deployed to AgentCore Runtime (us-east-1, 2026-12-07) as one arm64 container. The gateway ran beside the agent on localhost, with its journal in `/tmp`. Through the gateway, the refund was refused on the Anthropic and OpenAI routes, and the journal verified. With a real Bedrock model (Claude Haiku 4.5), the agent followed the injected search result and the refund ran: the egress proxy recorded the connection to Bedrock but can't see inside it. That's the case the Bedrock route ([#75](https://github.com/fakiolinho/jackline/issues/75)) is for. A deployment recipe, covering where the journal goes when a session ends and how keys reach the agent, is [#76](https://github.com/fakiolinho/jackline/issues/76).

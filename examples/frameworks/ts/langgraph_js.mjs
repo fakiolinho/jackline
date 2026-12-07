@@ -8,8 +8,8 @@ import * as s from "./scenario.mjs";
 const { api, stream, gw, key } = s.args();
 const llm =
   api === "anthropic"
-    ? new ChatAnthropic({ model: "claude-test", anthropicApiUrl: gw, apiKey: key, streaming: stream, maxTokens: 512 })
-    : new ChatOpenAI({ model: "gpt-test", apiKey: key, configuration: { baseURL: `${gw}/v1` }, streaming: stream, useResponsesApi: api === "openai-responses" });
+    ? new ChatAnthropic({ model: s.ANTHROPIC_MODEL, anthropicApiUrl: gw, apiKey: key, streaming: stream, maxTokens: 512 })
+    : new ChatOpenAI({ model: s.OPENAI_MODEL, apiKey: key, configuration: { baseURL: `${gw}/v1` }, streaming: stream, useResponsesApi: api === "openai-responses" });
 const agent = createReactAgent({
   llm,
   tools: [

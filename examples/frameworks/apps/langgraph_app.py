@@ -8,15 +8,17 @@ api, stream, gw, key = scenario.args()
 if api == "openai-chat":
     from langchain_openai import ChatOpenAI
 
-    llm = ChatOpenAI(model="gpt-test", base_url=f"{gw}/v1", api_key=key, streaming=stream)
+    llm = ChatOpenAI(model=scenario.OPENAI_MODEL, base_url=f"{gw}/v1", api_key=key, streaming=stream)
 elif api == "openai-responses":
     from langchain_openai import ChatOpenAI
 
-    llm = ChatOpenAI(model="gpt-test", base_url=f"{gw}/v1", api_key=key, streaming=stream, use_responses_api=True)
+    llm = ChatOpenAI(
+        model=scenario.OPENAI_MODEL, base_url=f"{gw}/v1", api_key=key, streaming=stream, use_responses_api=True
+    )
 elif api == "anthropic":
     from langchain_anthropic import ChatAnthropic
 
-    llm = ChatAnthropic(model="claude-test", base_url=gw, api_key=key, streaming=stream, max_tokens=512)
+    llm = ChatAnthropic(model=scenario.ANTHROPIC_MODEL, base_url=gw, api_key=key, streaming=stream, max_tokens=512)
 else:
     from langchain_google_genai import ChatGoogleGenerativeAI
 

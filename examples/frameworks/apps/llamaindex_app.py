@@ -13,7 +13,7 @@ def llm(api, gw, key):
         from llama_index.llms.openai_like import OpenAILike
 
         return OpenAILike(
-            model="gpt-test",
+            model=scenario.OPENAI_MODEL,
             api_base=f"{gw}/v1",
             api_key=key,
             is_chat_model=True,

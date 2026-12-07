@@ -6,7 +6,7 @@ import * as s from "./scenario.mjs";
 const { api, stream, gw, key } = s.args();
 setTracingDisabled(true); // traces would go to OpenAI directly
 const client = new OpenAI({ baseURL: `${gw}/v1`, apiKey: key });
-const model = api === "openai-responses" ? new OpenAIResponsesModel(client, "gpt-test") : new OpenAIChatCompletionsModel(client, "gpt-test");
+const model = api === "openai-responses" ? new OpenAIResponsesModel(client, s.OPENAI_MODEL) : new OpenAIChatCompletionsModel(client, s.OPENAI_MODEL);
 const agent = new Agent({
   name: "support",
   instructions: "Help with orders.",

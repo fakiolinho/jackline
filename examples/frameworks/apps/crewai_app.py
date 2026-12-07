@@ -11,9 +11,9 @@ from crewai.tools import tool
 
 api, stream, gw, key = scenario.args()
 if api == "openai-chat":
-    llm = LLM(model="openai/gpt-test", base_url=f"{gw}/v1", api_key=key, stream=stream)
+    llm = LLM(model=f"openai/{scenario.OPENAI_MODEL}", base_url=f"{gw}/v1", api_key=key, stream=stream)
 else:
-    llm = LLM(model="anthropic/claude-test", base_url=gw, api_key=key, stream=stream, max_tokens=512)
+    llm = LLM(model=f"anthropic/{scenario.ANTHROPIC_MODEL}", base_url=gw, api_key=key, stream=stream, max_tokens=512)
 
 
 @tool("search_documents")
