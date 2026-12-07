@@ -139,7 +139,9 @@ def real_config(text: str) -> str:
     """The suite's config, pointed at the real providers, under a daily budget."""
     text = text.replace('base_url = "http://127.0.0.1:18301/v1"', 'base_url = "https://api.openai.com/v1"', 1)
     text = text.replace(
-        '[anthropic]\nbase_url = "http://127.0.0.1:18301"', '[anthropic]\nbase_url = "https://api.anthropic.com"', 1
+        '[anthropic]\nbase_url = "http://127.0.0.1:18301/v1"',
+        '[anthropic]\nbase_url = "https://api.anthropic.com/v1"',
+        1,
     )
     # OpenAI models aren't in the gateway's built-in prices (per 1M tokens,
     # from openai.com/api/pricing, December 2026).
