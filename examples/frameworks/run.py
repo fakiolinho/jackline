@@ -61,7 +61,7 @@ FRAMEWORKS: dict[str, dict] = {
         ],
     },
     "crewai": {
-        "packages": ["crewai==1.15.50"],
+        "packages": ["crewai[anthropic]==1.15.50"],
         "runs": [(api, "json") for api in ("openai-chat", "anthropic")],
     },
     "llamaindex": {

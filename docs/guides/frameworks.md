@@ -41,7 +41,7 @@ requires_trusted = true
 | Strands Agents | 1.69.0 | Chat Completions, Anthropic, Gemini | Refused, all 3 |
 | Strands on AgentCore Runtime (`BedrockAgentCoreApp`, run locally) | bedrock-agentcore 1.30.0 | Chat Completions, Anthropic | Refused, all 2 |
 | PydanticAI | 2.79.0 | Chat Completions, Responses, Anthropic, Gemini | Refused, all 8 |
-| CrewAI | 1.15.50 | Chat Completions, Anthropic (through LiteLLM) | Refused, all 2 |
+| CrewAI | 1.15.50 | Chat Completions, Anthropic (its `anthropic` extra) | Refused, all 2 |
 | LlamaIndex (`FunctionAgent`) | llama-index-core 0.14.26 | Chat Completions, Anthropic | Refused, all 4 |
 | Google ADK | 2.16.0 | Gemini, Chat Completions (through LiteLLM) | Refused, all 3 |
 | Microsoft Agent Framework | 1.26.0 | Chat Completions, Responses, Anthropic | Refused, all 6 |
