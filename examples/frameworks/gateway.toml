@@ -37,9 +37,13 @@ keys = [
 # The scenario: search results are untrusted, and a refund needs a trusted
 # context, so the second tool call is always refused.
 [policy.support]
-allow_tools = ["search_documents", "refund_order",
-               # the Claude Agent SDK names MCP tools mcp__<server>__<tool>
-               "mcp__support__search_documents", "mcp__support__refund_order"]
+allow_tools = [
+  "search_documents",
+  "refund_order",
+  # the Claude Agent SDK names MCP tools mcp__<server>__<tool>
+  "mcp__support__search_documents",
+  "mcp__support__refund_order",
+]
 
 [policy.support.tool.search_documents]
 output_label = "untrusted"
