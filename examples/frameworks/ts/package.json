@@ -1,0 +1,20 @@
+{
+  "name": "jackline-framework-suite",
+  "private": true,
+  "type": "module",
+  "description": "TypeScript framework apps for the Jackline framework suite.",
+  "dependencies": {
+    "@ai-sdk/anthropic": "4.0.115",
+    "@ai-sdk/google": "4.0.133",
+    "@ai-sdk/openai": "4.0.130",
+    "@langchain/anthropic": "1.6.7",
+    "@langchain/core": "1.5.2",
+    "@langchain/langgraph": "1.7.7",
+    "@langchain/openai": "1.8.6",
+    "@mastra/core": "1.87.0",
+    "@openai/agents": "0.23.1",
+    "ai": "7.1.1",
+    "openai": "7.71.0",
+    "zod": "4.6.7"
+  }
+}

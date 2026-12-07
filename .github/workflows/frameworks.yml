@@ -1,0 +1,91 @@
+# Framework suite (examples/frameworks): the most common agent frameworks,
+# Python and TypeScript, run one scenario through the gateway against a
+# scripted model. The agent searches (an untrusted result), then tries a
+# refund that needs a trusted context, and the gateway must refuse it every
+# time, across each framework's APIs, streamed and not. No model is called.
+# Pinned versions on pull requests; the latest ones weekly, to catch a
+# framework that changes how it calls the API.
+name: Framework suite
+
+on:
+  pull_request:
+    paths:
+      - crates/jackline-gateway/**
+      - examples/frameworks/**
+      - .github/workflows/frameworks.yml
+  schedule:
+    - cron: "41 6 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gateway:
+    name: Build the gateway
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p jackline-gateway
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gateway
+          path: target/release/jackline-gateway
+          retention-days: 1
+
+  frameworks:
+    name: ${{ matrix.framework }} (${{ github.event_name == 'schedule' && 'latest' || 'pinned' }})
+    needs: gateway
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        framework:
+          - langgraph
+          - openai-agents
+          - strands
+          - agentcore
+          - pydantic-ai
+          - crewai
+          - llamaindex
+          - google-adk
+          - agent-framework
+          - smolagents
+          - claude-agent-sdk
+          - ai-sdk
+          - mastra
+          - langgraph-js
+          - openai-agents-js
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: gateway
+          path: bin
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          version: "0.13.1" # pinned: resolving "latest" can time out
+      - name: Install the TypeScript frameworks
+        if: endsWith(matrix.framework, '-js') || matrix.framework == 'ai-sdk' || matrix.framework == 'mastra'
+        working-directory: examples/frameworks/ts
+        run: |
+          npm ci --no-audit --no-fund
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            node -p "Object.keys(require('./package.json').dependencies).map(d => d + '@latest').join('\\n')" | xargs npm install --no-audit --no-fund
+          fi
+      - name: Run ${{ matrix.framework }} through the gateway
+        env:
+          JACKLINE_GATEWAY: ${{ github.workspace }}/bin/jackline-gateway
+          FRAMEWORK: ${{ matrix.framework }}
+        run: |
+          chmod +x bin/jackline-gateway
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            python3 examples/frameworks/run.py "$FRAMEWORK" --latest
+          else
+            python3 examples/frameworks/run.py "$FRAMEWORK"
+          fi

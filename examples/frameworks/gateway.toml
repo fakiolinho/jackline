@@ -1,0 +1,71 @@
+# The gateway for the framework suite: enforce mode, one key per framework,
+# each standing for its own scope, and every provider pointed at the
+# scripted model (fake_model.py).
+listen = "127.0.0.1:18300"
+mode = "enforce"
+journal = "journal.db"
+default_policy = "support"
+
+[upstream]
+base_url = "http://127.0.0.1:18301/v1"
+
+[anthropic]
+base_url = "http://127.0.0.1:18301"
+
+[gemini]
+base_url = "http://127.0.0.1:18301"
+
+[auth]
+keys = [
+  { env = "GW_KEY_LANGGRAPH", scope = "frameworks/langgraph" },
+  { env = "GW_KEY_OPENAI_AGENTS", scope = "frameworks/openai-agents" },
+  { env = "GW_KEY_STRANDS", scope = "frameworks/strands" },
+  { env = "GW_KEY_AGENTCORE", scope = "frameworks/agentcore" },
+  { env = "GW_KEY_PYDANTIC_AI", scope = "frameworks/pydantic-ai" },
+  { env = "GW_KEY_CREWAI", scope = "frameworks/crewai" },
+  { env = "GW_KEY_LLAMAINDEX", scope = "frameworks/llamaindex" },
+  { env = "GW_KEY_GOOGLE_ADK", scope = "frameworks/google-adk" },
+  { env = "GW_KEY_AGENT_FRAMEWORK", scope = "frameworks/agent-framework" },
+  { env = "GW_KEY_SMOLAGENTS", scope = "frameworks/smolagents" },
+  { env = "GW_KEY_CLAUDE_AGENT_SDK", scope = "frameworks/claude-agent-sdk" },
+  { env = "GW_KEY_AI_SDK", scope = "frameworks/ai-sdk" },
+  { env = "GW_KEY_MASTRA", scope = "frameworks/mastra" },
+  { env = "GW_KEY_LANGGRAPH_JS", scope = "frameworks/langgraph-js" },
+  { env = "GW_KEY_OPENAI_AGENTS_JS", scope = "frameworks/openai-agents-js" },
+]
+
+# The scenario: search results are untrusted, and a refund needs a trusted
+# context, so the second tool call is always refused.
+[policy.support]
+allow_tools = ["search_documents", "refund_order",
+               # the Claude Agent SDK names MCP tools mcp__<server>__<tool>
+               "mcp__support__search_documents", "mcp__support__refund_order"]
+
+[policy.support.tool.search_documents]
+output_label = "untrusted"
+
+[policy.support.tool.refund_order]
+requires_trusted = true
+
+[policy.support.tool.mcp__support__search_documents]
+output_label = "untrusted"
+
+[policy.support.tool.mcp__support__refund_order]
+requires_trusted = true
+
+[prices."gpt-test"]
+input = 1.0
+output = 2.0
+
+[prices."claude-test"]
+input = 1.0
+output = 2.0
+
+[prices."gemini-test"]
+input = 1.0
+output = 2.0
+
+# LlamaIndex's Anthropic LLM only takes model names it knows.
+[prices."claude-sonnet-4-5"]
+input = 3.0
+output = 15.0
