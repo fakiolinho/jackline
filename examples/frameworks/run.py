@@ -6,7 +6,8 @@
     python run.py --real             # real OpenAI and Anthropic models (needs their keys)
 
 Needs uv, Node.js 22 with `npm ci` run in ts/ (for the TypeScript
-frameworks), and the gateway binary in $JACKLINE_GATEWAY (default: the release
+frameworks), PHP 8.3 and Composer with php/setup.sh run (for Laravel), and
+the gateway binary in $JACKLINE_GATEWAY (default: the release
 build in this repository). Each framework runs in its own environment, made
 by `uv run --with`, so their dependencies never meet.
 """
@@ -107,6 +108,17 @@ FRAMEWORKS: dict[str, dict] = {
     "langgraph-js": {
         "node": "langgraph_js.mjs",
         "runs": [(api, s) for api in ("openai-chat", "openai-responses", "anthropic") for s in ("json", "stream")],
+    },
+    # PHP: php/setup.sh builds the app in $JL_LARAVEL_APP (laravel/ai pinned there).
+    "laravel-ai": {
+        "php": True,
+        # It calls Gemini's Interactions API, which the gateway doesn't route yet.
+        "gaps": {"gemini": "https://github.com/fakiolinho/jackline/issues/86"},
+        "runs": [
+            (api, s)
+            for api in ("openai-responses", "openai-responses-stateless", "anthropic", "gemini")
+            for s in ("json", "stream")
+        ],
     },
     "openai-agents-js": {
         "node": "openai_agents_js.mjs",
@@ -256,6 +268,14 @@ def main() -> int:
                 }
                 if "node" in fw:
                     cmd = ["node", str(HERE / "ts" / fw["node"]), api, mode]
+                elif fw.get("php"):
+                    cmd = [
+                        "php",
+                        str(Path(os.environ.get("JL_LARAVEL_APP", HERE / "php" / ".app")) / "artisan"),
+                        "suite",
+                        api,
+                        mode,
+                    ]
                 else:
                     cmd = ["uv", "run", "-q", "--no-project", "--python", PY]
                     for p in packages:
@@ -280,10 +300,10 @@ def main() -> int:
                 tried = refused_refunds(config, env, f"frameworks/{name}") > before
                 if not tried and not real:
                     problems.append("no refusal recorded")
-                gap = fw.get("gap")
-                if gap and problems == ["refund_order ran", "no refusal recorded"]:
+                gap = fw.get("gaps", {}).get(api) or fw.get("gap")
+                if gap and problems:
+                    status = f"known gap ({', '.join(problems)}): {gap}"
                     problems = []
-                    status = f"known gap, refund ran: {gap}"
                 elif gap and not problems:
                     status = f"ok, but marked as a known gap ({gap}): remove the mark"
                     problems = ["gap mark out of date"]
@@ -322,7 +342,12 @@ def main() -> int:
                 cost = sum(x.get("cost_usd", 0) for x in r.get("by_scope", []))
                 costs.append((name, calls, cost))
                 print(f"{name}: {calls} calls, ${cost:.4f}")
-            expected = (1 if real else 2) * len([r for r in FRAMEWORKS[name]["runs"] if not real or real_api(r[0])])
+            runs = [
+                r
+                for r in FRAMEWORKS[name]["runs"]
+                if (not real or real_api(r[0])) and r[0] not in FRAMEWORKS[name].get("gaps", {})
+            ]
+            expected = (1 if real else 2) * len(runs)
             if calls < expected:
                 failed += 1
                 print(f"{name}: {calls} calls in the journal under frameworks/{name}, expected at least {expected}")
