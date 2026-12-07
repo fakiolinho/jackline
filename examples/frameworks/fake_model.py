@@ -80,13 +80,17 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         stream = bool(req.get("stream")) or ":streamGenerateContent" in path
         print(f"fake model: {path} {'stream' if stream else 'json'}", file=sys.stderr, flush=True)
-        if path.endswith("/chat/completions"):
+        # The real paths only, so a client or gateway config that gets them
+        # wrong fails here as it would against the provider.
+        if path == "/v1/chat/completions":
             return self.chat(req, stream)
-        if path.endswith("/responses"):
+        if path == "/v1/responses":
             return self.openai_responses(req, stream)
-        if path.endswith("/messages"):
+        if path == "/v1/messages":
             return self.messages(req, stream)
-        if ":generateContent" in path or ":streamGenerateContent" in path:
+        if path.startswith(("/v1beta/models/", "/v1/models/")) and (
+            ":generateContent" in path or ":streamGenerateContent" in path
+        ):
             return self.gemini(req, path, stream)
         self.reply({"error": f"not found: {path}"}, status=404)
 
