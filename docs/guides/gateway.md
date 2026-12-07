@@ -340,6 +340,18 @@ Endorsements are per run, so send `X-Jackline-Run`.
 strict_history = true
 ```
 
+**Flattened histories.** Some clients don't send tool results back as tool messages. smolagents, for one, rewrites each earlier call as assistant text (`Calling tools: ...`) and each result as a user message (`Observation: ...`). The gateway still checks every tool call the model makes, but with no structured tool result it can't attach a label. For such a client, set `flat_history = true` on its policy: in any request where a user turn follows an assistant turn, the context counts as `untrusted`, with the source `history` in the journal. A first request is never affected, but an ordinary multi-turn chat is, so use it only for policies whose clients flatten their history (a `scope_policy` per app does that). The [framework guide](frameworks.md) lists which frameworks send structured results.
+
+```toml
+[[scope_policy]]
+scope = "agents/smolagents"
+policy = "flat"
+
+[policy.flat]
+allow_tools = ["search_documents", "refund_order"]
+flat_history = true
+```
+
 Both are kept in the gateway's journal, like endorsements. With `[budget_store] kind = "redis"`, gateways also share them, with endorsements and the tool calls each gateway sent, through the same Redis (kept for a week), so a run can move between gateways. If Redis can't be reached, `on_error` decides as for budgets: `closed` refuses the call, `open` falls back to this gateway's journal. With the in-memory store, keep a run on one gateway.
 
 **Blocking.** The gateway never holds back text, only the events that make up a tool call, and only until the call is complete. In `enforce`, a blocked call is replaced by text the model and the client can read: the `refusal_text`, with `{tool}` and `{reason}` filled in.

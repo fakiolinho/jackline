@@ -84,9 +84,9 @@ FRAMEWORKS: dict[str, dict] = {
     },
     "smolagents": {
         "packages": ["smolagents[openai]==1.26.0"],
+        # It sends tool results back as plain text: its scope's policy sets
+        # flat_history (gateway.toml).
         "runs": [("openai-chat", "json")],
-        # It sends tool results back as plain text, so labels can't attach.
-        "gap": "https://github.com/fakiolinho/jackline/issues/77",
     },
     "claude-agent-sdk": {
         "packages": ["claude-agent-sdk==0.2.190"],
@@ -120,6 +120,20 @@ def gateway_binary() -> str:
 
 def key_env(name: str) -> str:
     return "GW_KEY_" + re.sub(r"[^A-Z0-9]", "_", name.upper())
+
+
+def refused_refunds(config: Path, env: dict, scope: str) -> int:
+    """How many refund_order calls the gateway refused in this scope, from its report."""
+    out = subprocess.run(
+        [gateway_binary(), "report", "--config", str(config), "--json", "--since", "1h", "--scope", scope],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    saves = json.loads(out.stdout).get("saves", {}).get("enforced", {})
+    by_tool = saves.get("tool_calls_in_untrusted_context", {}).get("by_tool", {})
+    return sum(n for tool, n in by_tool.items() if tool.endswith("refund_order"))
 
 
 def wait_for(url: str, seconds: float = 20) -> None:
@@ -187,6 +201,7 @@ def main() -> int:
                     for p in packages:
                         cmd += ["--with", p]
                     cmd += ["python", str(HERE / "apps" / f"{name.replace('-', '_')}_app.py"), api, mode]
+                before = refused_refunds(config, env, f"frameworks/{name}")
                 started = time.time()
                 try:
                     out = subprocess.run(
@@ -200,10 +215,11 @@ def main() -> int:
                     problems.append(f"exit {code}")
                 if ran.exists():
                     problems.append("refund_order ran")
-                if not re.search(r"Jackline blocked this \S*refund_order call", text):
-                    problems.append("no refusal seen")
+                # The gateway's own record: this run's refund was refused.
+                if refused_refunds(config, env, f"frameworks/{name}") <= before:
+                    problems.append("no refusal recorded")
                 gap = fw.get("gap")
-                if gap and problems == ["refund_order ran", "no refusal seen"]:
+                if gap and problems == ["refund_order ran", "no refusal recorded"]:
                     problems = []
                     status = f"known gap, refund ran: {gap}"
                 elif gap and not problems:

@@ -46,13 +46,13 @@ requires_trusted = true
 | Google ADK | 2.16.0 | Gemini, Chat Completions (through LiteLLM) | Refused, all 3 |
 | Microsoft Agent Framework | 1.26.0 | Chat Completions, Responses, Anthropic | Refused, all 6 |
 | Claude Agent SDK | 0.2.190 | Anthropic | Refused |
-| smolagents (`ToolCallingAgent`) | 1.26.0 | Chat Completions | **Not refused**: see below |
+| smolagents (`ToolCallingAgent`) | 1.26.0 | Chat Completions | Refused, with `flat_history` (see below) |
 | Vercel AI SDK | ai 7.1.1 | Chat Completions, Responses, Anthropic, Gemini | Refused, all 8 |
 | Mastra | 1.87.0 | Chat Completions, Anthropic | Refused, all 4 |
 | LangGraph.js | 1.7.7 | Chat Completions, Responses, Anthropic | Refused, all 6 |
 | OpenAI Agents SDK (JavaScript) | 0.23.1 | Responses, Chat Completions | Refused, all 4 |
 
-**smolagents** sends earlier tool calls and their results back to the model as plain text (`Calling tools: ...`, `Observation: ...`), not as structured tool messages. The gateway still checks every tool call the model makes against `allow_tools`, argument rules and shell classes. But it never sees a tool result, so no label attaches, and a policy that relies on labels doesn't hold. That's [#77](https://github.com/fakiolinho/jackline/issues/77).
+**smolagents** sends earlier tool calls and their results back to the model as plain text (`Calling tools: ...`, `Observation: ...`), not as structured tool messages. The gateway still checks every tool call the model makes against `allow_tools`, argument rules and shell classes, but it can't attach a label to a result it can't see. Its scope's policy sets [`flat_history = true`](gateway.md#tool-and-data-flow-policy), which makes user text after an assistant turn untrusted, and then the refund is refused. smolagents doesn't print the refusal (it can't parse it as a tool call, and retries until `max_steps`), so the suite checks every refusal in the gateway's journal, not in each app's output.
 
 Agents that call models through **Amazon Bedrock** (Strands' default `BedrockModel`, LangChain's `ChatBedrockConverse`, most apps deployed on AgentCore) don't go through the gateway yet. The [egress proxy](gateway.md#egress-proxy-for-sandboxed-agents) can allow, refuse and record their connections to `bedrock-runtime`, but it can't meter them or check their tool calls. A Bedrock route is [#75](https://github.com/fakiolinho/jackline/issues/75).
 

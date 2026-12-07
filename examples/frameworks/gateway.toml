@@ -34,6 +34,22 @@ keys = [
   { env = "GW_KEY_OPENAI_AGENTS_JS", scope = "frameworks/openai-agents-js" },
 ]
 
+# smolagents sends tool results back as plain text, so its policy reads the
+# history as flattened: user text after an assistant turn is untrusted.
+[[scope_policy]]
+scope = "frameworks/smolagents"
+policy = "flat"
+
+[policy.flat]
+allow_tools = ["search_documents", "refund_order"]
+flat_history = true
+
+[policy.flat.tool.search_documents]
+output_label = "untrusted"
+
+[policy.flat.tool.refund_order]
+requires_trusted = true
+
 # The scenario: search results are untrusted, and a refund needs a trusted
 # context, so the second tool call is always refused.
 [policy.support]
