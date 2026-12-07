@@ -109,6 +109,7 @@ nav:
       - Gateway (preview): guides/gateway.md
       - Minimal harnesses: guides/minimal-harnesses.md
       - Harness recipes: guides/harnesses.md
+      - Agent frameworks: guides/frameworks.md
   - Reference:
       - Python API: reference/python-api.md
       - CLI: reference/cli.md

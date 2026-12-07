@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **A framework suite, checked in CI.** Fifteen agent frameworks, in Python and TypeScript, run one scenario through the gateway against a scripted model: LangGraph, the OpenAI Agents SDK (Python and JavaScript), Strands Agents, Strands on AgentCore Runtime, PydanticAI, CrewAI, LlamaIndex, Google ADK, Microsoft Agent Framework, smolagents, the Claude Agent SDK, the Vercel AI SDK, Mastra and LangGraph.js. The agent reads an untrusted search result, then tries a refund that needs a trusted context. The gateway refused it in 63 of 64 runs (every API each framework supports, streamed and not). The exception is smolagents, which sends tool results back as plain text ([#77](https://github.com/fakiolinho/jackline/issues/77)). A new guide lists each framework's result and the lines that point it at the gateway.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added
