@@ -2,6 +2,20 @@
   "name": "jackline",
   "version": "0.5.0",
   "description": "A safety line for AI agents: budgets, permissions, data-flow policy and a replayable journal.",
+  "keywords": [
+    "ai",
+    "agents",
+    "ai-agents",
+    "guardrails",
+    "safety",
+    "budget",
+    "permissions",
+    "policy",
+    "mcp",
+    "llm",
+    "napi",
+    "rust"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
