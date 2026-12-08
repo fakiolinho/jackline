@@ -1,6 +1,6 @@
 {
   "name": "jackline",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "A safety line for AI agents: budgets, permissions, data-flow policy and a replayable journal.",
   "keywords": [
     "ai",

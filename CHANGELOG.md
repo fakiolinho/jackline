@@ -4,8 +4,11 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-08
+
 ### Added
 
+- **An npm README and keywords.** The `jackline` package on npm ships a short README (install, the TypeScript quickstart, supported platforms, and links to the docs and the repository) and a keywords list.
 - **The Laravel AI SDK in the framework suite.** `laravel/ai` 1.5.0 on Laravel 13, pointed at the gateway with `OPENAI_URL` and `ANTHROPIC_URL`: the refund is refused on OpenAI's Responses API (stored and stateless) and Anthropic, streamed and not. Its Gemini driver uses the Interactions API, which the gateway doesn't route yet ([#86](https://github.com/fakiolinho/jackline/issues/86)). Its default stored responses lose labels ([#87](https://github.com/fakiolinho/jackline/issues/87)), so the guide recommends `OPENAI_STORE=false`.
 - **The framework suite against real models.** `run.py --real` runs it against the real OpenAI and Anthropic APIs, with cheap models and a hard daily budget in the gateway, and reports each framework's settled cost. A nightly Real APIs workflow runs it once the provider keys are repository secrets ([#84](https://github.com/fakiolinho/jackline/issues/84)).
 - **Gateway: `flat_history` for clients that send tool results as text.** smolagents, among others, sends earlier tool calls and results back as plain assistant and user text, so no label could attach. A policy with `flat_history = true` treats user text after an assistant turn as untrusted (source `history` in the journal), and the framework suite's smolagents run now refuses the refund ([#77](https://github.com/fakiolinho/jackline/issues/77)).
