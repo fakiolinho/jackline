@@ -12,7 +12,7 @@ members = [
 exclude = ["name-reservation", "fuzz"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/fakiolinho/jackline"
@@ -23,10 +23,10 @@ categories = ["development-tools"]
 # Internal crates. Their version must equal [workspace.package] version above;
 # bump both together (see RELEASING.md).
 [workspace.dependencies]
-jackline-budget = { version = "=0.5.0", path = "crates/jackline-budget" }
-jackline-core = { version = "=0.5.0", path = "crates/jackline-core" }
-jackline-journal = { version = "=0.5.0", path = "crates/jackline-journal" }
-jackline-policy = { version = "=0.5.0", path = "crates/jackline-policy" }
+jackline-budget = { version = "=0.5.1", path = "crates/jackline-budget" }
+jackline-core = { version = "=0.5.1", path = "crates/jackline-core" }
+jackline-journal = { version = "=0.5.1", path = "crates/jackline-journal" }
+jackline-policy = { version = "=0.5.1", path = "crates/jackline-policy" }
 
 [workspace.lints.clippy]
 # The kernel's error types carry the full refusal (rule, labels, sources) so it

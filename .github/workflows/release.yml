@@ -453,14 +453,19 @@ jobs:
         run: |
           tag=latest
           if [ "$PRERELEASE" = "true" ]; then tag=next; fi
+          failed=
           for tgz in dist/jackline-[a-z]*.tgz dist/jackline-[0-9]*.tgz; do
             name=$(basename "$tgz" "-$VERSION.tgz")
             if npm view "$name@$VERSION" version > /dev/null 2>&1; then
               echo "$name@$VERSION is already published"
               continue
             fi
-            npm publish "$tgz" --provenance --access public --tag "$tag"
+            npm publish "$tgz" --provenance --access public --tag "$tag" || failed="$failed $name"
           done
+          if [ -n "$failed" ]; then
+            echo "::error::npm publish failed:$failed"
+            exit 1
+          fi
 
   # Skipped until the owner adds a trusted publisher on pypi.org and sets the
   # repository variable PYPI_PUBLISH to "true" (see RELEASING.md).
