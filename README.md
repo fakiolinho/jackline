@@ -104,7 +104,7 @@ Run `python examples/m3_injection_demo.py` to watch a fully compromised model tr
 ### Agent loops, CLI and docs for coding agents (M5)
 
 - **`run.agent(model, prompt, tools=[...])`** runs a tool-using loop. Every call the model proposes carries the label of everything the model has read, so a model that read an attacker's email can't trigger a tool your policy reserves for trusted decisions. Refusals reach the model in fixed words that never repeat the attacker's text.
-- **A CLI:** `jackline runs`, `show`, `explain RUN root#3` (why a call was allowed or refused, with its data sources), `replay` and `verify` (replay recorded runs in CI), and `check` (lint agent code for non-deterministic or unmediated calls).
+- **A CLI:** `jackline runs`, `show`, `explain RUN root#3` (why a call was allowed or refused, with its data sources), `replay` and `verify` (replay recorded runs in CI), `check` (lint agent code for non-deterministic or unmediated calls), and `policy simulate` (re-evaluate a candidate policy over a journal, prototype).
 - **[llms.txt](llms.txt)** is a compact reference for coding agents, and [docs/AGENTS.template.md](docs/AGENTS.template.md) can be copied into projects that use Jackline.
 - **CI** runs every test and demo on Linux and macOS, and builds wheels for Linux, macOS and Windows on version tags.
 
