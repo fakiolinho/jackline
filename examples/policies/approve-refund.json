@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {
+      "rule": "requires_trusted",
+      "tools": ["issue_refund"],
+      "args": null,
+      "otherwise": "approve"
+    }
+  ]
+}
