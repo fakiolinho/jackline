@@ -102,6 +102,7 @@ nav:
       - MCP tools: guides/mcp.md
       - Sub-agents: guides/sub-agents.md
       - Policy recipes: guides/policy-recipes.md
+      - Policy simulation: guides/policy-simulation.md
       - Testing with replay: guides/testing-with-replay.md
       - Crash recovery and pausing: guides/crash-recovery.md
       - Jackline in CI: guides/ci.md

@@ -5,6 +5,7 @@
     jackline explain RUN CALL        why a call was allowed or refused (CALL like root#3)
     jackline replay module:agent RUN replay a run offline; exit 1 on divergence
     jackline verify module:agent     replay every finished run; for CI
+    jackline policy simulate         re-evaluate a candidate policy over recorded calls
     jackline check PATH...           best-effort lint for agent code
 
 Every command takes ``--journal`` (default ``jackline.db``) and ``--json``.
@@ -205,6 +206,28 @@ def cmd_explain(args: argparse.Namespace) -> int:
                 print(f"  {_describe(e)}")
 
     _emit(related, args.json, render)
+    return 0
+
+
+def cmd_policy_simulate(args: argparse.Namespace) -> int:
+    from .policy import Policy
+    from .simulate import format_report, simulate
+
+    try:
+        policy = Policy.load(args.policy)
+    except ImportError:
+        raise _UsageError("reading a YAML policy needs PyYAML: pip install pyyaml, or pass a .json policy") from None
+    except OSError as exc:
+        raise _UsageError(f"can't read policy `{args.policy}`: {exc}") from None
+    except Exception as exc:
+        raise _UsageError(f"invalid policy `{args.policy}`: {exc}") from None
+
+    try:
+        out = simulate(policy, args.journal, _parse_since(args.since))
+    except ValueError as exc:
+        raise _UsageError(str(exc)) from None
+
+    _emit(out, args.json, lambda o: print(format_report(o)))
     return 0
 
 
@@ -500,6 +523,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("saves", help="what the guardrails stopped: refused calls, denials, duplicates prevented")
     p.add_argument("--since", help="only runs started in the last 7d, 24h, 30m, ...")
     p.set_defaults(fn=cmd_saves)
+    p = sub.add_parser("policy", help="inspect and simulate policies")
+    policy_sub = p.add_subparsers(dest="policy_command", required=True)
+    ps = policy_sub.add_parser("simulate", help="re-evaluate a candidate policy over recorded calls")
+    ps.add_argument("--policy", required=True, help="candidate policy (YAML or JSON)")
+    ps.add_argument("--since", help="only runs started in the last 7d, 24h, 30m, ...")
+    ps.set_defaults(fn=cmd_policy_simulate)
     p = sub.add_parser("check", help="lint agent code for non-determinism and unmediated calls")
     p.add_argument("paths", nargs="+")
     p.set_defaults(fn=cmd_check)

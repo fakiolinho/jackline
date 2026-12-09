@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **Policy simulation (prototype).** `jackline policy simulate --policy FILE` re-evaluates a candidate policy over the calls a journal recorded, without a model or tool call. It reports allow/approval/refuse counts, runs blocked or sent to a human, the top reasons, and whether the recorded policy reproduces its own decisions. Exact for `requires_trusted` without `args` and `approve_if_untrusted`; argument-level rules are reported as skipped because journal format 1 does not record per-argument labels for calls that ran. `examples/policy_simulate_demo.py` records ten runs and simulates a strict and a tuned policy.
+
 ## [0.5.1] - 2026-12-08
 
 ### Added
