@@ -32,8 +32,11 @@ pub struct Start {
     pub price_key: Option<String>,
     pub stream: bool,
     pub mode: String,
+    /// The gateway key's stable id (`None` for anonymous/legacy rows).
+    pub key_id: Option<String>,
     /// `ok`, `would_refuse_budget`, `would_refuse_rate`, `would_refuse_unknown_price`,
-    /// `refused_budget`, `refused_rate`, `refused_unknown_price` or `unmetered`.
+    /// `refused_budget`, `refused_rate`, `refused_unknown_price`, the tripwire
+    /// verdicts, or `unmetered`.
     pub verdict: String,
     /// The limit that was hit, or other notes, as JSON.
     pub detail: Option<String>,
@@ -79,7 +82,13 @@ pub struct Finish {
 /// Columns added after `FORMAT` was fixed. They are hashed only when set, so
 /// rows written before them keep their hashes, and setting or clearing one
 /// later still breaks the chain.
-const LATER_COLUMNS: [&str; 4] = ["upstream_host", "tls_version", "tls_group", "egress"];
+const LATER_COLUMNS: [&str; 5] = [
+    "upstream_host",
+    "tls_version",
+    "tls_group",
+    "egress",
+    "key_id",
+];
 
 /// A call the gateway stopped in the middle of, closed at the next start.
 #[derive(Debug, Clone)]
@@ -91,10 +100,26 @@ pub struct Interrupted {
 
 pub struct Journal {
     conn: Mutex<Connection>,
-    /// The journal has `LATER_COLUMNS` (one opened read-only may not).
-    egress_columns: bool,
+    /// Which of `LATER_COLUMNS` this journal has (a read-only older one may
+    /// lack some or all of them).
+    later_columns: Vec<&'static str>,
     /// Signs run heads (`JACKLINE_JOURNAL_KEY`), so truncation is detected.
     key: Option<[u8; 32]>,
+}
+
+/// The gateway freeze state, persisted in the journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Frozen {
+    pub at_ms: u64,
+    pub reason: String,
+}
+
+/// One suspended gateway key, persisted in the journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Suspension {
+    pub key_id: String,
+    pub at_ms: u64,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +134,8 @@ pub struct Row {
     pub model: Option<String>,
     pub mode: String,
     pub verdict: String,
+    /// The stable id of the gateway key that made the call.
+    pub key_id: Option<String>,
     pub reserved_micros: u64,
     pub cost_micros: Option<u64>,
     pub estimated: bool,
@@ -181,8 +208,12 @@ impl Journal {
             anyhow::bail!("no journal at {}", path.display());
         }
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let later = existing_columns(&conn)?;
         Ok(Journal {
-            egress_columns: missing_columns(&conn)?.is_empty(),
+            later_columns: LATER_COLUMNS
+                .into_iter()
+                .filter(|c| later.iter().any(|h| h == c))
+                .collect(),
             conn: Mutex::new(conn),
             key: jackline_core::seal::key_from_env(),
         })
@@ -268,7 +299,17 @@ impl Journal {
                 label       TEXT    NOT NULL,
                 PRIMARY KEY (run_id, source, label)
              );
-             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS suspensions (
+                key_id      TEXT    PRIMARY KEY,
+                at_ms       INTEGER NOT NULL,
+                reason      TEXT    NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS gateway_controls (
+                name        TEXT    PRIMARY KEY,
+                at_ms       INTEGER NOT NULL,
+                reason      TEXT    NOT NULL
+             );",
         )?;
         conn.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('format', ?1)",
@@ -287,7 +328,7 @@ impl Journal {
             conn.execute(&format!("ALTER TABLE calls ADD COLUMN {column} TEXT"), [])?;
         }
         Ok(Journal {
-            egress_columns: true,
+            later_columns: LATER_COLUMNS.to_vec(),
             conn: Mutex::new(conn),
             key,
         })
@@ -304,8 +345,8 @@ impl Journal {
         conn.execute(
             "INSERT INTO calls (run_id, seq, started_ms, scope, endpoint, model, price_key, stream,
                 mode, verdict, detail, reserved_micros, input_bound, output_cap, request_hash, overhead_us,
-                payload_mode)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                payload_mode, key_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 s.run_id,
                 seq,
@@ -324,6 +365,7 @@ impl Journal {
                 s.request_hash,
                 s.overhead_us as i64,
                 s.payload_mode,
+                s.key_id,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -436,17 +478,23 @@ impl Journal {
     pub fn rows_between(&self, from_ms: u64, to_ms: u64) -> Result<Vec<Row>> {
         let to_ms = to_ms.min(i64::MAX as u64);
         let conn = self.conn.lock().expect("journal lock");
-        let egress = if self.egress_columns {
-            LATER_COLUMNS.join(", ")
-        } else {
-            "NULL, NULL, NULL, NULL".to_string()
-        };
+        let later = LATER_COLUMNS
+            .iter()
+            .map(|c| {
+                if self.later_columns.contains(c) {
+                    *c
+                } else {
+                    "NULL"
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut stmt = conn.prepare(&format!(
             "SELECT id, run_id, seq, started_ms, finished_ms, scope, endpoint, model, mode, verdict,
                 reserved_micros, cost_micros, estimated, input_tokens, cached_tokens, output_tokens,
                 status, overhead_us, ttfb_ms, tool_verdict, detail, tool_detail,
                 (SELECT COALESCE(SUM(redactions), 0) FROM payloads p WHERE p.call_id = calls.id),
-                {egress}, hash
+                {later}, hash
              FROM calls WHERE started_ms >= ?1 AND started_ms < ?2 ORDER BY id"
         ))?;
         let rows = stmt.query_map(params![from_ms as i64, to_ms as i64], |r| {
@@ -478,7 +526,75 @@ impl Journal {
                 tls_version: r.get(24)?,
                 tls_group: r.get(25)?,
                 egress: r.get(26)?,
-                hash: r.get(27)?,
+                key_id: r.get(27)?,
+                hash: r.get(28)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Freeze the gateway (persisted across restarts).
+    pub fn freeze(&self, at_ms: u64, reason: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute(
+            "INSERT INTO gateway_controls (name, at_ms, reason) VALUES ('frozen', ?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET at_ms = excluded.at_ms, reason = excluded.reason",
+            params![at_ms as i64, reason],
+        )?;
+        Ok(())
+    }
+
+    /// Lift the gateway freeze.
+    pub fn unfreeze(&self) -> Result<()> {
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute("DELETE FROM gateway_controls WHERE name = 'frozen'", [])?;
+        Ok(())
+    }
+
+    /// The current freeze, if the gateway is frozen.
+    pub fn frozen(&self) -> Result<Option<Frozen>> {
+        let conn = self.conn.lock().expect("journal lock");
+        Ok(conn
+            .query_row(
+                "SELECT at_ms, reason FROM gateway_controls WHERE name = 'frozen'",
+                [],
+                |r| {
+                    Ok(Frozen {
+                        at_ms: r.get::<_, i64>(0)? as u64,
+                        reason: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Suspend one gateway key (persisted across restarts).
+    pub fn suspend(&self, key_id: &str, at_ms: u64, reason: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute(
+            "INSERT INTO suspensions (key_id, at_ms, reason) VALUES (?1, ?2, ?3)
+             ON CONFLICT (key_id) DO UPDATE SET at_ms = excluded.at_ms, reason = excluded.reason",
+            params![key_id, at_ms as i64, reason],
+        )?;
+        Ok(())
+    }
+
+    /// Resume a suspended key; returns whether it was suspended.
+    pub fn resume(&self, key_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("journal lock");
+        Ok(conn.execute("DELETE FROM suspensions WHERE key_id = ?1", params![key_id])? > 0)
+    }
+
+    /// Every suspended key, ordered by key id.
+    pub fn suspensions(&self) -> Result<Vec<Suspension>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt =
+            conn.prepare("SELECT key_id, at_ms, reason FROM suspensions ORDER BY key_id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Suspension {
+                key_id: r.get(0)?,
+                at_ms: r.get::<_, i64>(1)? as u64,
+                reason: r.get(2)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -991,12 +1107,18 @@ fn record_erasure(
     Ok(())
 }
 
-/// Which of `LATER_COLUMNS` the calls table lacks.
-fn missing_columns(conn: &Connection) -> Result<Vec<&'static str>> {
+/// The columns of the calls table.
+fn existing_columns(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('calls')")?;
-    let have: Vec<String> = stmt
+    let have = stmt
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    Ok(have)
+}
+
+/// Which of `LATER_COLUMNS` the calls table lacks.
+fn missing_columns(conn: &Connection) -> Result<Vec<&'static str>> {
+    let have = existing_columns(conn)?;
     Ok(LATER_COLUMNS
         .into_iter()
         .filter(|c| !have.iter().any(|h| h == c))
@@ -1048,6 +1170,7 @@ mod tests {
             price_key: Some("gpt-5.5".into()),
             stream: true,
             mode: "shadow".into(),
+            key_id: None,
             verdict: "ok".into(),
             detail: None,
             reserved_micros: 500,

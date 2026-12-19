@@ -112,6 +112,73 @@ enum Command {
         #[arg(long, default_value = "jackline.toml")]
         config: PathBuf,
     },
+    /// Emergency kill switch: freeze the gateway or suspend one agent key.
+    Kill {
+        #[command(subcommand)]
+        command: KillCommand,
+        /// The running gateway's base URL.
+        #[arg(long, global = true, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Environment variable holding the admin key.
+        #[arg(long, global = true, default_value = "JACKLINE_ADMIN_KEY")]
+        admin_key_env: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum KillCommand {
+    /// Freeze every model call and proxy connection immediately.
+    Freeze {
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Lift the gateway freeze.
+    Unfreeze,
+    /// Suspend one agent key immediately.
+    #[command(alias = "revoke")]
+    Suspend {
+        key_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Resume a suspended key.
+    Resume { key_id: String },
+    /// Show the freeze, suspensions and configured key ids.
+    Status,
+}
+
+fn admin_call(
+    url: &str,
+    admin_key_env: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<()> {
+    let key = std::env::var(admin_key_env)
+        .map_err(|_| anyhow::anyhow!("the admin key isn't set: export {admin_key_env}"))?;
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        let client = reqwest::Client::new();
+        let mut req = client
+            .request(method, format!("{}{}", url.trim_end_matches('/'), path))
+            .bearer_auth(key.trim());
+        if let Some(body) = body {
+            req = req
+                .header("content-type", "application/json")
+                .body(body.to_string());
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            anyhow::bail!("admin API returned {status}: {text}");
+        }
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) => println!("{}", serde_json::to_string_pretty(&v)?),
+            Err(_) => print!("{text}"),
+        }
+        anyhow::Ok(())
+    })
 }
 
 #[derive(Subcommand)]
@@ -301,6 +368,46 @@ fn main() -> Result<()> {
             })?;
             println!("pruned {payloads} payloads and {calls} calls");
             Ok(())
+        }
+        Command::Kill {
+            command,
+            url,
+            admin_key_env,
+        } => {
+            let (method, path, body) = match command {
+                KillCommand::Freeze { reason } => (
+                    reqwest::Method::POST,
+                    "/jackline/v1/admin/freeze".to_string(),
+                    Some(match reason {
+                        Some(reason) => serde_json::json!({"reason": reason}),
+                        None => serde_json::json!({}),
+                    }),
+                ),
+                KillCommand::Unfreeze => (
+                    reqwest::Method::POST,
+                    "/jackline/v1/admin/unfreeze".to_string(),
+                    None,
+                ),
+                KillCommand::Suspend { key_id, reason } => (
+                    reqwest::Method::POST,
+                    format!("/jackline/v1/admin/keys/{key_id}/suspend"),
+                    Some(match reason {
+                        Some(reason) => serde_json::json!({"reason": reason}),
+                        None => serde_json::json!({}),
+                    }),
+                ),
+                KillCommand::Resume { key_id } => (
+                    reqwest::Method::POST,
+                    format!("/jackline/v1/admin/keys/{key_id}/resume"),
+                    None,
+                ),
+                KillCommand::Status => (
+                    reqwest::Method::GET,
+                    "/jackline/v1/admin/status".to_string(),
+                    None,
+                ),
+            };
+            admin_call(&url, &admin_key_env, method, &path, body)
         }
         Command::Describe {
             config,

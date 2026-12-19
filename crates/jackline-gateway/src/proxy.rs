@@ -293,7 +293,7 @@ fn split_host_port(target: &str, default: u16) -> anyhow::Result<(String, u16)> 
 }
 
 /// The scope and run from `Basic` credentials, if the key is a gateway key.
-fn identify(app: &App, auth: Option<&str>) -> Option<(Scope, Option<String>)> {
+fn identify(app: &App, auth: Option<&str>) -> Option<(Scope, Option<String>, String)> {
     use base64::Engine;
     let encoded = auth?
         .strip_prefix("Basic ")
@@ -318,7 +318,7 @@ fn identify(app: &App, auth: Option<&str>) -> Option<(Scope, Option<String>)> {
     };
     // A key that stands for a scope sets it; the user name may only narrow it.
     let scope = key.resolve(asked).ok()?;
-    Some((scope, run.or(key.run)))
+    Some((scope, run.or(key.run), key.key_id))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -366,7 +366,7 @@ async fn handle(
             return Ok(());
         }
     };
-    let Some((scope, run)) = identify(&app, req.auth.as_deref()) else {
+    let Some((scope, run, key_id)) = identify(&app, req.auth.as_deref()) else {
         app.metrics.count("proxy_unauthorized");
         reply(
             &mut client,
@@ -377,6 +377,35 @@ async fn handle(
         .await;
         return Ok(());
     };
+    // The kill switch and suspended keys stop egress too.
+    if let Some(frozen) = app.controls.frozen() {
+        app.metrics.count("proxy_gateway_frozen");
+        reply(
+            &mut client,
+            "403 Forbidden",
+            "",
+            &format!(
+                "Jackline proxy: the gateway is frozen ({})\n",
+                frozen.reason
+            ),
+        )
+        .await;
+        return Ok(());
+    }
+    if let Some(suspended) = app.controls.suspension(&key_id) {
+        app.metrics.count("proxy_key_suspended");
+        reply(
+            &mut client,
+            "403 Forbidden",
+            "",
+            &format!(
+                "Jackline proxy: this gateway key is suspended ({})\n",
+                suspended.reason
+            ),
+        )
+        .await;
+        return Ok(());
+    }
     let shadow = app.config.mode == Mode::Shadow;
     let started = now_ms();
     let run_id = run.unwrap_or_else(|| app.new_run_id());
@@ -465,6 +494,7 @@ async fn handle(
         started_ms: started,
         scope: scope.as_string(),
         endpoint: "connect".into(),
+        key_id: Some(key_id.clone()),
         model: None,
         price_key: None,
         stream: false,

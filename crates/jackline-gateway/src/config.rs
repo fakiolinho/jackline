@@ -81,6 +81,10 @@ struct RawConfig {
     proxy: crate::proxy::ProxyConfig,
     #[serde(default)]
     refusals: RefusalsConfig,
+    #[serde(default)]
+    admin: AdminConfig,
+    #[serde(default)]
+    tripwires: RawTripwires,
 }
 
 /// The `[refusals]` section: how a refused call reaches the client.
@@ -109,6 +113,111 @@ pub struct MeterConfig {
     /// Off by default: shadow mode promises an unchanged response.
     #[serde(default)]
     pub headers: bool,
+}
+
+/// The `[admin]` section: authentication for the controls API.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    /// The environment variable holding the admin key. Without it the
+    /// controls API is disabled; the gateway still runs.
+    #[serde(default = "default_admin_key_env")]
+    pub key_env: String,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        AdminConfig {
+            key_env: default_admin_key_env(),
+        }
+    }
+}
+
+fn default_admin_key_env() -> String {
+    "JACKLINE_ADMIN_KEY".into()
+}
+
+/// The `[tripwires]` section: inline limits that suspend a key.
+#[derive(Debug, Clone)]
+pub struct TripwiresConfig {
+    /// Suspend a key whose settled spend in the window exceeds this rate,
+    /// in micro-dollars per minute.
+    pub burn_rate_micros_per_minute: Option<u64>,
+    /// The rolling window for the burn rate, in seconds.
+    pub window_seconds: u64,
+    /// Models a key may call: exact names, or prefixes ending in `*`.
+    /// Empty means every model is allowed.
+    pub allowed_models: Vec<String>,
+}
+
+impl Default for TripwiresConfig {
+    fn default() -> Self {
+        TripwiresConfig {
+            burn_rate_micros_per_minute: None,
+            window_seconds: 60,
+            allowed_models: Vec::new(),
+        }
+    }
+}
+
+impl TripwiresConfig {
+    pub fn window_ms(&self) -> u64 {
+        self.window_seconds.saturating_mul(1000)
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.burn_rate_micros_per_minute.is_some() || !self.allowed_models.is_empty()
+    }
+
+    /// Whether `model` is allowed. An allowlist rejects a missing model.
+    pub fn model_allowed(&self, model: Option<&str>) -> bool {
+        if self.allowed_models.is_empty() {
+            return true;
+        }
+        let Some(model) = model else {
+            return false;
+        };
+        self.allowed_models
+            .iter()
+            .any(|pattern| match pattern.strip_suffix('*') {
+                Some(prefix) => model.starts_with(prefix),
+                None => model == pattern,
+            })
+    }
+
+    /// Whether settled spend in the window exceeds the configured rate.
+    pub fn burn_exceeded(&self, spend_micros: u64) -> bool {
+        let Some(rate) = self.burn_rate_micros_per_minute else {
+            return false;
+        };
+        // The allowance for this window: rate per minute * window / minute.
+        let allowed = rate as u128 * self.window_seconds as u128 / 60;
+        spend_micros as u128 > allowed
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTripwires {
+    burn_rate_usd_per_minute: Option<f64>,
+    #[serde(default = "default_tripwire_window")]
+    window_seconds: u64,
+    #[serde(default)]
+    allowed_models: Vec<String>,
+}
+
+impl Default for RawTripwires {
+    fn default() -> Self {
+        RawTripwires {
+            burn_rate_usd_per_minute: None,
+            window_seconds: default_tripwire_window(),
+            allowed_models: Vec::new(),
+        }
+    }
+}
+
+fn default_tripwire_window() -> u64 {
+    60
 }
 
 fn default_listen() -> SocketAddr {
@@ -383,6 +492,8 @@ pub struct Config {
     pub meter: MeterConfig,
     pub proxy: crate::proxy::ProxyConfig,
     pub refusals: RefusalsConfig,
+    pub admin: AdminConfig,
+    pub tripwires: TripwiresConfig,
 }
 
 fn micros(usd: f64, what: &str) -> Result<u64> {
@@ -487,6 +598,19 @@ impl Config {
                 }
             }
         }
+        if raw.tripwires.window_seconds == 0 {
+            bail!("tripwires.window_seconds must be at least 1");
+        }
+        let burn_rate_micros_per_minute = raw
+            .tripwires
+            .burn_rate_usd_per_minute
+            .map(|v| micros(v, "burn_rate_usd_per_minute"))
+            .transpose()?;
+        for pattern in &raw.tripwires.allowed_models {
+            if pattern.is_empty() || (pattern.contains('*') && !pattern.ends_with('*')) {
+                bail!("tripwires.allowed_models entry {pattern:?} must be a model name or a prefix ending in *");
+            }
+        }
         Ok(Config {
             listen: raw.listen,
             mode: raw.mode,
@@ -520,6 +644,12 @@ impl Config {
             meter: raw.meter,
             proxy: raw.proxy,
             refusals: raw.refusals,
+            admin: raw.admin,
+            tripwires: TripwiresConfig {
+                burn_rate_micros_per_minute,
+                window_seconds: raw.tripwires.window_seconds,
+                allowed_models: raw.tripwires.allowed_models,
+            },
         })
     }
 }
@@ -656,5 +786,34 @@ mod tests {
     fn a_budget_needs_a_limit() {
         let bad = EXAMPLE.replace("usd_per_day = 2\n        calls_per_minute = 60", "");
         assert!(Config::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn parses_tripwires_and_admin() {
+        let c = Config::parse(&format!(
+            "{EXAMPLE}\n[admin]\nkey_env = \"MY_ADMIN\"\n[tripwires]\nburn_rate_usd_per_minute = 0.5\nwindow_seconds = 30\nallowed_models = [\"gpt-test\", \"claude-*\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(c.admin.key_env, "MY_ADMIN");
+        assert_eq!(c.tripwires.burn_rate_micros_per_minute, Some(500_000));
+        assert_eq!(c.tripwires.window_seconds, 30);
+        assert!(c.tripwires.model_allowed(Some("gpt-test")));
+        assert!(c.tripwires.model_allowed(Some("claude-opus-5-5")));
+        assert!(!c.tripwires.model_allowed(Some("gpt-other")));
+        assert!(!c.tripwires.model_allowed(None));
+        // $0.50/min over 30s allows $0.25.
+        assert!(!c.tripwires.burn_exceeded(250_000));
+        assert!(c.tripwires.burn_exceeded(250_001));
+
+        let empty = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(empty.admin.key_env, "JACKLINE_ADMIN_KEY");
+        assert_eq!(empty.tripwires.window_seconds, 60);
+        assert!(empty.tripwires.model_allowed(None));
+        assert!(!empty.tripwires.enabled());
+        assert!(Config::parse(&format!(
+            "{EXAMPLE}\n[tripwires]\nallowed_models = [\"gpt-*x\"]\n"
+        ))
+        .is_err());
+        assert!(Config::parse(&format!("{EXAMPLE}\n[tripwires]\nwindow_seconds = 0\n")).is_err());
     }
 }

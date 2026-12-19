@@ -54,6 +54,7 @@ async fn web() -> SocketAddr {
 struct Env {
     proxy: SocketAddr,
     journal: std::path::PathBuf,
+    app: std::sync::Arc<App>,
 }
 
 async fn setup(name: &str, mode: &str, proxy: &str, hosts: &str) -> Env {
@@ -80,8 +81,12 @@ async fn setup(name: &str, mode: &str, proxy: &str, hosts: &str) -> Env {
         .unwrap();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = l.local_addr().unwrap();
-    tokio::spawn(jackline_gateway::proxy::run(app, l));
-    Env { proxy, journal }
+    tokio::spawn(jackline_gateway::proxy::run(app.clone(), l));
+    Env {
+        proxy,
+        journal,
+        app,
+    }
 }
 
 fn basic(user: &str, key: &str) -> String {
@@ -336,6 +341,7 @@ async fn a_keyed_scope_holds_in_the_proxy_too() {
     let env = Env {
         proxy: l.local_addr().unwrap(),
         journal,
+        app: app.clone(),
     };
     tokio::spawn(jackline_gateway::proxy::run(app, l));
     // No scope in the user name: the key's scope and run.
@@ -354,4 +360,34 @@ async fn a_keyed_scope_holds_in_the_proxy_too() {
         (r.scope.as_str(), r.run_id.as_str()),
         ("agents/task:a", "run-a")
     );
+}
+
+#[tokio::test]
+async fn the_kill_switch_and_suspended_keys_stop_egress_too() {
+    let target = echo().await;
+    let env = setup(
+        "kill",
+        "enforce",
+        "allow_private = true",
+        r#""127.0.0.1:*""#,
+    )
+    .await;
+    let auth = Some(basic("agents%2Ftask%3A1", KEY));
+    let (status, _) = connect(&env, &target.to_string(), auth.clone()).await;
+    assert!(status.contains("200"), "{status}");
+
+    env.app
+        .freeze_gateway("incident", jackline_gateway::server::now_ms())
+        .unwrap();
+    let (status, _) = connect(&env, &target.to_string(), auth.clone()).await;
+    assert!(status.contains("403"), "frozen gateway: {status}");
+    env.app.unfreeze_gateway().unwrap();
+
+    let status = env.app.status_json();
+    let id = status["keys"][0]["key_id"].as_str().unwrap().to_string();
+    env.app
+        .suspend_key(&id, "stolen laptop", jackline_gateway::server::now_ms())
+        .unwrap();
+    let (status, _) = connect(&env, &target.to_string(), auth).await;
+    assert!(status.contains("403"), "suspended key: {status}");
 }
