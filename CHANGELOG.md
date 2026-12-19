@@ -8,6 +8,8 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 - **Gateway: tripwires and an emergency kill switch.** `[tripwires]` auto-suspends a gateway key in enforce mode when it calls a model outside `allowed_models` or its settled spend in a rolling window crosses `burn_rate_usd_per_minute` (scaled to the window); shadow mode records `would_refuse_unapproved_model` / `would_refuse_burn_rate` instead. `[admin] key_env` enables `GET /jackline/v1/admin/status` and `POST /jackline/v1/admin/{freeze,unfreeze}` plus `/keys/{id}/{suspend,resume}`, authenticated with the admin key; `jackline-gateway kill freeze|unfreeze|suspend|resume|status` drives the same API from the CLI. Freeze and suspensions persist in the journal across restarts, stop model calls and egress-proxy connections, are journaled with the key id, and appear in `report` and `/metrics`.
 
+- **Gateway: optional upstream brake hooks.** `[brakes.openai]` sets an OpenAI organization or project hard spend limit (and per-gateway-key project limits) via the Admin API; `[brakes.anthropic]` deactivates Anthropic API keys (and per-gateway-key keys) with `status = "inactive"` via the Admin API. Gateway freeze trips every configured target, suspending one key trips only its mappings, automatic tripwire suspensions trip mappings in the background, and unfreeze/resume restores the saved previous limit/status (or deletes a limit that didn't exist). Admin keys stay in environment variables, prior state and holds persist in the journal's `upstream_brakes` table, and upstream failures never block local freeze/suspend; results show in the admin response, `status.brakes`, logs and metrics. Tested against fake admin APIs.
+
 ## [0.5.1] - 2026-12-08
 
 ### Added

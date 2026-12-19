@@ -85,6 +85,8 @@ struct RawConfig {
     admin: AdminConfig,
     #[serde(default)]
     tripwires: RawTripwires,
+    #[serde(default)]
+    brakes: crate::brake::BrakesConfig,
 }
 
 /// The `[refusals]` section: how a refused call reaches the client.
@@ -494,6 +496,7 @@ pub struct Config {
     pub refusals: RefusalsConfig,
     pub admin: AdminConfig,
     pub tripwires: TripwiresConfig,
+    pub brakes: crate::brake::BrakesConfig,
 }
 
 fn micros(usd: f64, what: &str) -> Result<u64> {
@@ -598,6 +601,7 @@ impl Config {
                 }
             }
         }
+        raw.brakes.validate()?;
         if raw.tripwires.window_seconds == 0 {
             bail!("tripwires.window_seconds must be at least 1");
         }
@@ -650,6 +654,7 @@ impl Config {
                 window_seconds: raw.tripwires.window_seconds,
                 allowed_models: raw.tripwires.allowed_models,
             },
+            brakes: raw.brakes,
         })
     }
 }

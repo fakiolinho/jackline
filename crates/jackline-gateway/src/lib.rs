@@ -2,6 +2,7 @@
 //! front of model providers, so any agent can use them by changing a base URL.
 //! See `docs/spec/gateway.md`.
 
+pub mod brake;
 pub mod budget;
 pub mod budget_redis;
 pub mod config;
