@@ -68,6 +68,14 @@ pub struct App {
     admin_key: Option<blake3::Hash>,
     /// The freeze, suspensions and recent spend of each gateway key.
     pub(crate) controls: ControlState,
+    /// Optional provider-side brake hooks, with their admin keys loaded.
+    pub(crate) brakes: Option<crate::brake::UpstreamBrakes>,
+    /// The HTTP client for upstream brake calls.
+    pub(crate) brake_client: reqwest::Client,
+    /// Serializes upstream brake changes and restores.
+    pub(crate) brake_lock: tokio::sync::Mutex<()>,
+    /// The last upstream brake outcomes, for the admin status API.
+    pub(crate) brake_results: Mutex<Vec<crate::brake::BrakeOutcome>>,
     run_counter: AtomicU64,
     redactor: Redactor,
 }
@@ -343,6 +351,14 @@ impl App {
         };
         let client = build(config.egress.pq == PqMode::Enforce && config.mode == Mode::Enforce)?;
         let shadow_client = build(false)?;
+        let brakes = crate::brake::UpstreamBrakes::load(&config.brakes)?;
+        let brake_client = upstream_client(
+            Duration::from_secs(30),
+            egress.clone(),
+            false,
+            config.egress.ca_file.as_deref(),
+        )?
+        .build()?;
         Ok(Arc::new(App {
             metrics: Metrics::default(),
             egress,
@@ -357,6 +373,10 @@ impl App {
             known_keys,
             admin_key,
             controls,
+            brakes,
+            brake_client,
+            brake_lock: tokio::sync::Mutex::new(()),
+            brake_results: Mutex::new(Vec::new()),
             run_counter: AtomicU64::new(0),
             redactor: Redactor::new(&config.redaction)?,
             config,
@@ -514,7 +534,13 @@ impl App {
     }
 
     /// Record settled spend and trip the burn-rate wire when enforce is on.
-    pub(crate) fn note_key_spend(&self, key_id: &str, at_ms: u64, micros: u64, enforce: bool) {
+    pub(crate) fn note_key_spend(
+        self: &Arc<Self>,
+        key_id: &str,
+        at_ms: u64,
+        micros: u64,
+        enforce: bool,
+    ) {
         let tw = &self.config.tripwires;
         if !tw.enabled() {
             return;
@@ -537,6 +563,7 @@ impl App {
                         self.metrics.count("tripwire_burn_rate");
                     }
                 }
+                self.spawn_key_brakes(key_id, at_ms);
             }
         }
     }
@@ -560,12 +587,36 @@ impl App {
                 })
             })
             .collect();
+        let brake_state = match self.brakes {
+            Some(_) => {
+                let active = self.journal.brakes().unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "reading the upstream brake state failed");
+                    Vec::new()
+                });
+                let recent = self
+                    .brake_results
+                    .lock()
+                    .expect("brake results lock")
+                    .clone();
+                json!({
+                    "configured": true,
+                    "active": active,
+                    "last_results": recent,
+                })
+            }
+            None => json!({
+                "configured": false,
+                "active": [],
+                "last_results": [],
+            }),
+        };
         json!({
             "frozen": frozen.is_some(),
             "frozen_at_ms": frozen.as_ref().map(|f| f.at_ms),
             "frozen_reason": frozen.as_ref().map(|f| f.reason.clone()),
             "suspended": suspended,
             "keys": keys,
+            "brakes": brake_state,
         })
     }
 
@@ -765,10 +816,14 @@ async fn admin_freeze(State(app): State<Arc<App>>, req: Request) -> Response {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match app.freeze_gateway(&reason, now_ms()) {
+    let now = now_ms();
+    match app.freeze_gateway(&reason, now) {
         Ok(_) => {
             app.metrics.count("admin_freeze");
-            axum::Json(app.status_json()).into_response()
+            let outcomes = app.trip_freeze_brakes(now).await;
+            let mut status = app.status_json();
+            status["brake_results"] = json!(outcomes);
+            axum::Json(status).into_response()
         }
         Err(e) => api_error(
             Endpoint::Other,
@@ -788,7 +843,10 @@ async fn admin_unfreeze(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
     match app.unfreeze_gateway() {
         Ok(_) => {
             app.metrics.count("admin_unfreeze");
-            axum::Json(app.status_json()).into_response()
+            let outcomes = app.restore_freeze_brakes().await;
+            let mut status = app.status_json();
+            status["brake_results"] = json!(outcomes);
+            axum::Json(status).into_response()
         }
         Err(e) => api_error(
             Endpoint::Other,
@@ -824,10 +882,14 @@ async fn admin_suspend(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match app.suspend_key(&id, &reason, now_ms()) {
+    let now = now_ms();
+    match app.suspend_key(&id, &reason, now) {
         Ok(_) => {
             app.metrics.count("admin_suspend");
-            axum::Json(app.status_json()).into_response()
+            let outcomes = app.trip_key_brakes(&id, now).await;
+            let mut status = app.status_json();
+            status["brake_results"] = json!(outcomes);
+            axum::Json(status).into_response()
         }
         Err(e) => api_error(
             Endpoint::Other,
@@ -851,7 +913,10 @@ async fn admin_resume(
     match app.resume_key(&id) {
         Ok(_) => {
             app.metrics.count("admin_resume");
-            axum::Json(app.status_json()).into_response()
+            let outcomes = app.restore_key_brakes(&id).await;
+            let mut status = app.status_json();
+            status["brake_results"] = json!(outcomes);
+            axum::Json(status).into_response()
         }
         Err(e) => api_error(
             Endpoint::Other,
@@ -1404,6 +1469,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             if let Err(e) = app.suspend_key(&key_id, &reason, started_ms) {
                 tracing::error!(error = %e, key_id, "auto-suspending the key failed to persist");
             }
+            app.spawn_key_brakes(&key_id, started_ms);
             app.metrics.count("tripwire_unapproved_model");
             let refusal = api_error(
                 endpoint,
@@ -1451,6 +1517,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 if let Err(e) = app.suspend_key(&key_id, &reason, started_ms) {
                     tracing::error!(error = %e, key_id, "auto-suspending the key failed to persist");
                 }
+                app.spawn_key_brakes(&key_id, started_ms);
                 app.metrics.count("tripwire_burn_rate");
                 let refusal = api_error(
                     endpoint,

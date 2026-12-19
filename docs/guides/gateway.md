@@ -303,6 +303,43 @@ curl -s -X POST http://127.0.0.1:8080/jackline/v1/admin/keys/<KEY_ID>/suspend \
 
 `unfreeze` is `POST /jackline/v1/admin/unfreeze`; resuming a key is `POST /jackline/v1/admin/keys/<KEY_ID>/resume`. `status` returns the freeze, every suspension and the configured keys with their scopes and state. Refused model calls are journaled with the verdict and reason, `report` counts them, and `/metrics` counts each verdict. Suspensions and the freeze are stored in the journal's control tables, not in the call hash chain.
 
+### Upstream brake hooks (optional)
+
+For defense in depth, the kill switch can also trip provider-side brakes, so an agent that somehow bypasses the gateway is stopped at the provider too. The admin keys come from environment variables and never appear in the config or journal.
+
+```toml
+[brakes.openai]
+admin_key_env = "OPENAI_ADMIN_KEY"
+project_id = "proj_..."          # or: organization = true
+threshold_cents = 1              # $0.01 hard limit while frozen (the API minimum)
+timeout_seconds = 5
+
+# Optional: limit a project when one gateway key is suspended.
+[[brakes.openai.keys]]
+gateway_key_id = "<key id>"     # shown by `kill status`
+project_id = "proj_agent_a"
+
+[brakes.anthropic]
+admin_key_env = "ANTHROPIC_ADMIN_KEY"
+api_version = "2026-10-21"
+api_key_id = "apikey_..."       # deactivated while frozen
+timeout_seconds = 5
+
+# Optional: deactivate an upstream key when one gateway key is suspended.
+[[brakes.anthropic.keys]]
+gateway_key_id = "<key id>"
+api_key_id = "apikey_agent_a"
+```
+
+- **Freeze** trips every configured OpenAI target (the org or project limit, plus every per-key project) and deactivates every configured Anthropic API key.
+- **Suspend one gateway key** trips only the targets mapped to that key's `gateway_key_id`.
+- **Unfreeze or resume** restores what was changed. Before tripping, the gateway reads the current OpenAI spend limit and Anthropic key status and saves them in the journal's `upstream_brakes` table: an existing limit or `active` status is restored, and a spend limit that didn't exist is deleted. If a resource is already at or below the brake (or a key is already inactive/archived), nothing is changed for it.
+- **Local controls never wait on upstreams.** The freeze or suspension takes effect before the brake call; a failed upstream call is reported in the response's `brake_results`, the admin `status`'s `brakes.last_results`, logs and metrics, and does not block local enforcement. Calling `freeze`, `unfreeze`, `suspend` or `resume` again retries the relevant upstream calls. Mapped brakes for automatic tripwire suspensions run in the background after the local suspension.
+- If reading the provider's current setting failed, the brake is still applied (fail-safe on the provider side), but the gateway has no previous value to restore; `unfreeze`/`resume` then reports an error asking you to restore the provider setting manually and clears the local brake state.
+- A brake target can be held by more than one reason (a gateway freeze and a suspended key). The upstream resource is restored only when the last hold is released.
+
+The connectors call OpenAI's Admin API spend-limit endpoints (`GET`/`POST`/`DELETE /v1/organization/spend_limit` or `/v1/organization/projects/{project_id}/spend_limit`) and Anthropic's Admin API (`GET`/`POST /v1/organizations/api_keys/{api_key_id}` with `{"status": "inactive"}` or the previous status), using `Authorization: Bearer` with the configured admin keys. They are tested against fake admin APIs; check them against live provider accounts with the [road to production](../production-readiness.md) smoke test before relying on them.
+
 ## Using it from Laravel (laravel/ai)
 
 laravel/ai works through the gateway unchanged: streaming, tool calls and refusals were tested with laravel/ai 1.4.1. Three things to know:

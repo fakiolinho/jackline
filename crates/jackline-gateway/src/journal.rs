@@ -122,6 +122,18 @@ pub struct Suspension {
     pub reason: String,
 }
 
+/// An active upstream brake, persisted so a restart can still restore it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BrakeRow {
+    pub provider: String,
+    pub target: String,
+    /// Snapshot needed to restore the provider-side setting; `None` if unknown.
+    pub previous: Option<serde_json::Value>,
+    /// Why the brake is active: `freeze` or `key:<key_id>`.
+    pub sources: Vec<String>,
+    pub applied_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Row {
     pub id: i64,
@@ -309,6 +321,14 @@ impl Journal {
                 name        TEXT    PRIMARY KEY,
                 at_ms       INTEGER NOT NULL,
                 reason      TEXT    NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS upstream_brakes (
+                provider    TEXT    NOT NULL,
+                target      TEXT    NOT NULL,
+                previous    TEXT    NOT NULL,
+                sources     TEXT    NOT NULL,
+                applied_ms  INTEGER NOT NULL,
+                PRIMARY KEY (provider, target)
              );",
         )?;
         conn.execute(
@@ -595,6 +615,82 @@ impl Journal {
                 key_id: r.get(0)?,
                 at_ms: r.get::<_, i64>(1)? as u64,
                 reason: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One active upstream brake.
+    pub fn brake(&self, provider: &str, target: &str) -> Result<Option<BrakeRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let row = conn
+            .query_row(
+                "SELECT previous, sources, applied_ms FROM upstream_brakes
+                 WHERE provider = ?1 AND target = ?2",
+                params![provider, target],
+                |r| {
+                    let previous: String = r.get(0)?;
+                    let sources: String = r.get(1)?;
+                    Ok(BrakeRow {
+                        provider: provider.to_string(),
+                        target: target.to_string(),
+                        previous: serde_json::from_str(&previous).ok().flatten(),
+                        sources: serde_json::from_str(&sources).unwrap_or_default(),
+                        applied_ms: r.get::<_, i64>(2)? as u64,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Insert or update an active upstream brake.
+    pub fn save_brake(&self, row: &BrakeRow) -> Result<()> {
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute(
+            "INSERT INTO upstream_brakes (provider, target, previous, sources, applied_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (provider, target) DO UPDATE SET
+                previous = excluded.previous,
+                sources = excluded.sources,
+                applied_ms = excluded.applied_ms",
+            params![
+                row.provider,
+                row.target,
+                serde_json::to_string(&row.previous)?,
+                serde_json::to_string(&row.sources)?,
+                row.applied_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove an upstream brake's state after it has been restored.
+    pub fn delete_brake(&self, provider: &str, target: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute(
+            "DELETE FROM upstream_brakes WHERE provider = ?1 AND target = ?2",
+            params![provider, target],
+        )?;
+        Ok(())
+    }
+
+    /// Every active upstream brake, ordered by provider and target.
+    pub fn brakes(&self) -> Result<Vec<BrakeRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT provider, target, previous, sources, applied_ms
+             FROM upstream_brakes ORDER BY provider, target",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let previous: String = r.get(2)?;
+            let sources: String = r.get(3)?;
+            Ok(BrakeRow {
+                provider: r.get(0)?,
+                target: r.get(1)?,
+                previous: serde_json::from_str(&previous).ok().flatten(),
+                sources: serde_json::from_str(&sources).unwrap_or_default(),
+                applied_ms: r.get::<_, i64>(4)? as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
