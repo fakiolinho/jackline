@@ -112,6 +112,10 @@ TypeScript: the same runtime on the same kernel, through a native addon ([`types
 
 Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py`, `python examples/m3_injection_demo.py` and `python examples/m4_crash_resume_demo.py` (no API key needed).
 
+### Personal agents (Poppy)
+
+- **Poppy adapter:** `jl.poppy` maps a company's Poppy `poppy.json` scopes and `scope_hints` (`changes`, `personal_data`) to Jackline tools, labels, policies and approvals. Company output is untrusted and tagged with its domain; `web.disabled` and other channel rules are checked before tools are registered. See the [Poppy guide](docs/guides/poppy.md) and `python examples/poppy_personal_agent_demo.py`.
+
 ### Gateway (M6, preview)
 
 `jackline-gateway` runs the kernel as an HTTP server in front of the model provider, so an agent in any language uses Jackline by changing one base URL. It covers OpenAI's Responses, Chat Completions and embeddings APIs, Anthropic's Messages API and Google's Gemini API, streaming included. It adds:
