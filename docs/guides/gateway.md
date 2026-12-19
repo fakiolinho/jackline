@@ -254,6 +254,55 @@ In `enforce`, a call that would break a limit gets the provider's error format (
 
 The body's `error.jackline` names the scope, the rule, the limit and the run. The gateway never sends `Retry-After` with a refusal, so clients don't retry it.
 
+## Tripwires and the emergency kill switch
+
+Two inline checks can suspend a gateway key automatically, and an admin API (with CLI commands) can freeze the gateway or suspend one key immediately. Everything runs in the request path, with no external service to poll.
+
+```toml
+[admin]
+key_env = "JACKLINE_ADMIN_KEY"    # enables the controls API; unset means disabled
+
+[tripwires]
+allowed_models = ["gpt-5.5", "gpt-5.5-*", "claude-*"]  # exact names or prefixes ending in *
+burn_rate_usd_per_minute = 2.0
+window_seconds = 60               # rolling window for the burn rate (default 60)
+```
+
+It uses each gateway key's stable id: the first 16 hex characters of its BLAKE3 hash, shown by the status endpoint and recorded as `key_id` on its journal rows. Keys from `[auth] keys` and from `keys_env` each get their own id.
+
+- **Unapproved model.** On a metered call, if `allowed_models` is set and the requested model matches no entry (or is missing), the key is suspended in enforce mode and the call gets **403** `jackline_model_not_allowed` before its budget is reserved or the provider is called. In shadow mode the call is forwarded, journaled as `would_refuse_unapproved_model`, and the key is not suspended.
+- **Burn rate.** Settled call costs are kept per key in a rolling window of `window_seconds`. When the spend in the window exceeds `burn_rate_usd_per_minute` scaled to that window (at the default 60 seconds, the rate itself), enforce mode suspends the key immediately after the call settles; the next call gets **403** `jackline_key_suspended`. If the window is already over the limit when a call arrives, enforce mode suspends the key and refuses that call with **429** `jackline_burn_rate_exceeded`. Shadow mode journals the next call as `would_refuse_burn_rate` and never suspends. The window is rebuilt from the journal at startup.
+- **Kill switch.** `freeze` refuses every model call (and every egress-proxy connection) with **403** `jackline_gateway_frozen` until it is lifted. `suspend` refuses one key with **403** `jackline_key_suspended` while other keys keep working. Both are persisted in the gateway's journal, so a restart doesn't undo them, and they apply even when the gateway or request is in shadow mode. They are per gateway process: with several gateways behind a load balancer, call the admin API on each one.
+
+`JACKLINE_ADMIN_KEY` authenticates the admin API. Without it the admin routes answer **503** `admin_disabled`. Agent gateway keys can't call them.
+
+```bash
+export JACKLINE_ADMIN_KEY=admin-secret
+
+jackline-gateway kill --url http://127.0.0.1:8080 status
+jackline-gateway kill --url http://127.0.0.1:8080 freeze --reason "incident 42"
+jackline-gateway kill --url http://127.0.0.1:8080 unfreeze
+jackline-gateway kill --url http://127.0.0.1:8080 suspend <KEY_ID> --reason "stolen laptop"
+jackline-gateway kill --url http://127.0.0.1:8080 resume <KEY_ID>
+```
+
+The same controls over HTTP:
+
+```bash
+curl -s http://127.0.0.1:8080/jackline/v1/admin/status \
+  -H "Authorization: Bearer $JACKLINE_ADMIN_KEY"
+
+curl -s -X POST http://127.0.0.1:8080/jackline/v1/admin/freeze \
+  -H "Authorization: Bearer $JACKLINE_ADMIN_KEY" \
+  -H 'content-type: application/json' -d '{"reason": "incident 42"}'
+
+curl -s -X POST http://127.0.0.1:8080/jackline/v1/admin/keys/<KEY_ID>/suspend \
+  -H "Authorization: Bearer $JACKLINE_ADMIN_KEY" \
+  -H 'content-type: application/json' -d '{"reason": "stolen laptop"}'
+```
+
+`unfreeze` is `POST /jackline/v1/admin/unfreeze`; resuming a key is `POST /jackline/v1/admin/keys/<KEY_ID>/resume`. `status` returns the freeze, every suspension and the configured keys with their scopes and state. Refused model calls are journaled with the verdict and reason, `report` counts them, and `/metrics` counts each verdict. Suspensions and the freeze are stored in the journal's control tables, not in the call hash chain.
+
 ## Using it from Laravel (laravel/ai)
 
 laravel/ai works through the gateway unchanged: streaming, tool calls and refusals were tested with laravel/ai 1.4.1. Three things to know:

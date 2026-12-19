@@ -581,6 +581,7 @@ async fn a_gateway_that_crashed_mid_call_settles_its_redis_reservation_on_restar
         .unwrap();
     app.journal
         .start(&jackline_gateway::journal::Start {
+            key_id: None,
             run_id: "r".into(),
             started_ms: now,
             scope: "p".into(),

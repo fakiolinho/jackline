@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -18,9 +18,10 @@ use serde_json::{json, Value};
 use crate::budget::{BudgetStore, Budgets, Exceeded, Reservation};
 use crate::budget_redis::RedisBudgets;
 use crate::config::{Config, Mode, OnJournalError, PayloadMode, StoreKind};
+use crate::control::{ControlState, KeyInfo};
 use crate::egress::{Egress, EgressLayer, PqMode, Tls};
 use crate::estimate::{self, Endpoint, StreamWatcher};
-use crate::journal::{Finish, Journal, Start};
+use crate::journal::{Finish, Frozen, Journal, Start, Suspension};
 use crate::metrics::Metrics;
 use crate::redact::Redactor;
 use crate::scope::Scope;
@@ -61,13 +62,25 @@ pub struct App {
     gemini_key: Option<String>,
     /// Each gateway key's hash, and the scope and run it stands for.
     gateway_keys: HashMap<blake3::Hash, KeyScope>,
+    /// The configured keys, without their secrets, for the admin status API.
+    known_keys: Vec<KeyInfo>,
+    /// The admin key's hash, when the controls API is configured.
+    admin_key: Option<blake3::Hash>,
+    /// The freeze, suspensions and recent spend of each gateway key.
+    pub(crate) controls: ControlState,
     run_counter: AtomicU64,
     redactor: Redactor,
+}
+
+fn key_id_for(hash: &blake3::Hash) -> String {
+    hash.to_hex()[..16].to_string()
 }
 
 /// What a gateway key stands for: nothing (any scope), or a scope and run.
 #[derive(Debug, Clone, Default)]
 pub struct KeyScope {
+    /// A stable public fingerprint of the key, for controls and the journal.
+    pub key_id: String,
     pub scope: Option<Scope>,
     pub run: Option<String>,
 }
@@ -118,7 +131,14 @@ impl App {
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
             {
-                keys.insert(blake3::hash(k.as_bytes()), KeyScope::default());
+                let hash = blake3::hash(k.as_bytes());
+                keys.insert(
+                    hash,
+                    KeyScope {
+                        key_id: key_id_for(&hash),
+                        ..KeyScope::default()
+                    },
+                );
             }
             for sk in &config.auth.keys {
                 let key = std::env::var(&sk.env).map_err(|_| {
@@ -128,9 +148,11 @@ impl App {
                         sk.env
                     )
                 })?;
+                let hash = blake3::hash(key.trim().as_bytes());
                 keys.insert(
-                    blake3::hash(key.trim().as_bytes()),
+                    hash,
                     KeyScope {
+                        key_id: key_id_for(&hash),
                         scope: Some(Scope::parse(&sk.scope)?),
                         run: sk.run.clone(),
                     },
@@ -150,7 +172,12 @@ impl App {
             })?),
             None => None,
         };
-        Self::build(config, upstream_key, anthropic_key, gateway_keys).await
+        let admin_key = std::env::var(&config.admin.key_env)
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .map(|k| blake3::hash(k.as_bytes()));
+        Self::build(config, upstream_key, anthropic_key, gateway_keys, admin_key).await
     }
 
     /// Like `new`, with the provider key and the gateway keys passed in.
@@ -162,13 +189,54 @@ impl App {
     ) -> anyhow::Result<Arc<Self>> {
         let keys = gateway_keys
             .iter()
-            .map(|k| (blake3::hash(k.as_bytes()), KeyScope::default()))
+            .map(|k| {
+                let hash = blake3::hash(k.as_bytes());
+                (
+                    hash,
+                    KeyScope {
+                        key_id: key_id_for(&hash),
+                        ..KeyScope::default()
+                    },
+                )
+            })
             .collect();
         Self::build(
             config,
             upstream_key.to_string(),
             anthropic_key.map(str::to_string),
             keys,
+            None,
+        )
+        .await
+    }
+
+    /// Like `with_keys`, with an admin key for the controls API.
+    pub async fn with_keys_and_admin(
+        config: Config,
+        upstream_key: &str,
+        anthropic_key: Option<&str>,
+        gateway_keys: &[&str],
+        admin_key: &str,
+    ) -> anyhow::Result<Arc<Self>> {
+        let keys = gateway_keys
+            .iter()
+            .map(|k| {
+                let hash = blake3::hash(k.as_bytes());
+                (
+                    hash,
+                    KeyScope {
+                        key_id: key_id_for(&hash),
+                        ..KeyScope::default()
+                    },
+                )
+            })
+            .collect();
+        Self::build(
+            config,
+            upstream_key.to_string(),
+            anthropic_key.map(str::to_string),
+            keys,
+            Some(blake3::hash(admin_key.as_bytes())),
         )
         .await
     }
@@ -178,6 +246,7 @@ impl App {
         upstream_key: String,
         anthropic_key: Option<String>,
         gateway_keys: HashMap<blake3::Hash, KeyScope>,
+        admin_key: Option<blake3::Hash>,
     ) -> anyhow::Result<Arc<Self>> {
         // Load the tokenizers in the background, so the first call that
         // needs one doesn't wait half a second for it.
@@ -234,6 +303,32 @@ impl App {
                 BudgetStore::Redis(redis)
             }
         };
+        let controls = ControlState::load(&journal, now, config.tripwires.window_ms())?;
+        let known_keys: Vec<KeyInfo> = if config.auth.disabled {
+            vec![KeyInfo {
+                key_id: "anonymous".into(),
+                scope: None,
+                run: None,
+                suspended: false,
+                reason: None,
+                suspended_at_ms: None,
+            }]
+        } else {
+            let mut keys: Vec<KeyInfo> = gateway_keys
+                .values()
+                .map(|k| KeyInfo {
+                    key_id: k.key_id.clone(),
+                    scope: k.scope.as_ref().map(Scope::as_string),
+                    run: k.run.clone(),
+                    suspended: false,
+                    reason: None,
+                    suspended_at_ms: None,
+                })
+                .collect();
+            keys.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+            keys.dedup_by(|a, b| a.key_id == b.key_id);
+            keys
+        };
         // Refusing changes traffic, so shadow mode (the config's, or a
         // request's `X-Jackline-Mode: shadow`) only records would-refuse.
         let egress = Arc::new(Egress::new());
@@ -259,6 +354,9 @@ impl App {
             anthropic_key,
             gemini_key,
             gateway_keys,
+            known_keys,
+            admin_key,
+            controls,
             run_counter: AtomicU64::new(0),
             redactor: Redactor::new(&config.redaction)?,
             config,
@@ -318,7 +416,10 @@ impl App {
     /// What `token` stands for, if it's a gateway key.
     pub(crate) fn key_for(&self, token: &str) -> Option<KeyScope> {
         if self.config.auth.disabled {
-            return Some(KeyScope::default());
+            return Some(KeyScope {
+                key_id: "anonymous".into(),
+                ..KeyScope::default()
+            });
         }
         self.gateway_keys
             .get(&blake3::hash(token.trim().as_bytes()))
@@ -331,17 +432,174 @@ impl App {
         upstream_key: &str,
         keys: &[(&str, Option<&str>, Option<&str>)],
     ) -> anyhow::Result<Arc<Self>> {
+        Self::with_scoped_keys_and_admin(config, upstream_key, keys, None).await
+    }
+
+    /// Like `with_scoped_keys`, with an optional admin key for the controls API.
+    pub async fn with_scoped_keys_and_admin(
+        config: Config,
+        upstream_key: &str,
+        keys: &[(&str, Option<&str>, Option<&str>)],
+        admin_key: Option<&str>,
+    ) -> anyhow::Result<Arc<Self>> {
         let mut map = HashMap::new();
         for (k, scope, run) in keys {
+            let hash = blake3::hash(k.as_bytes());
             map.insert(
-                blake3::hash(k.as_bytes()),
+                hash,
                 KeyScope {
+                    key_id: key_id_for(&hash),
                     scope: scope.map(Scope::parse).transpose()?,
                     run: run.map(str::to_string),
                 },
             );
         }
-        Self::build(config, upstream_key.to_string(), None, map).await
+        let admin = admin_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(|k| blake3::hash(k.as_bytes()));
+        Self::build(config, upstream_key.to_string(), None, map, admin).await
+    }
+
+    /// Freeze the gateway and persist it in the journal.
+    pub fn freeze_gateway(&self, reason: &str, at_ms: u64) -> anyhow::Result<Frozen> {
+        let frozen = Frozen {
+            at_ms,
+            reason: reason.to_string(),
+        };
+        self.controls.set_frozen(Some(frozen.clone()));
+        if let Err(e) = self.journal.freeze(at_ms, reason) {
+            tracing::error!(error = %e, "persisting the gateway freeze failed");
+            return Err(e);
+        }
+        Ok(frozen)
+    }
+
+    /// Lift the gateway freeze.
+    pub fn unfreeze_gateway(&self) -> anyhow::Result<()> {
+        self.controls.set_frozen(None);
+        if let Err(e) = self.journal.unfreeze() {
+            tracing::error!(error = %e, "persisting the unfreeze failed");
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Suspend one key and persist it in the journal.
+    pub fn suspend_key(
+        &self,
+        key_id: &str,
+        reason: &str,
+        at_ms: u64,
+    ) -> anyhow::Result<Suspension> {
+        let suspension = Suspension {
+            key_id: key_id.to_string(),
+            at_ms,
+            reason: reason.to_string(),
+        };
+        self.controls
+            .set_suspension(key_id, Some(suspension.clone()));
+        if let Err(e) = self.journal.suspend(key_id, at_ms, reason) {
+            tracing::error!(error = %e, key_id, "persisting the key suspension failed");
+            return Err(e);
+        }
+        Ok(suspension)
+    }
+
+    /// Resume one suspended key.
+    pub fn resume_key(&self, key_id: &str) -> anyhow::Result<bool> {
+        let removed = self.controls.set_suspension(key_id, None).is_some();
+        let persisted = self.journal.resume(key_id)?;
+        Ok(removed || persisted)
+    }
+
+    /// Record settled spend and trip the burn-rate wire when enforce is on.
+    pub(crate) fn note_key_spend(&self, key_id: &str, at_ms: u64, micros: u64, enforce: bool) {
+        let tw = &self.config.tripwires;
+        if !tw.enabled() {
+            return;
+        }
+        self.controls
+            .record_spend(key_id, at_ms, micros, tw.window_ms());
+        if !enforce {
+            return;
+        }
+        if let Some(rate) = tw.burn_rate_micros_per_minute {
+            let total = self.controls.burn_total(key_id, at_ms, tw.window_ms());
+            if tw.burn_exceeded(total) && self.controls.suspension(key_id).is_none() {
+                let reason = burn_reason(total, rate, tw.window_seconds);
+                match self.suspend_key(key_id, &reason, at_ms) {
+                    Ok(_) => {
+                        self.metrics.count("tripwire_burn_rate");
+                    }
+                    Err(_) => {
+                        // The in-memory suspension still applies.
+                        self.metrics.count("tripwire_burn_rate");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The admin status: freeze, suspensions, and the configured keys.
+    pub fn status_json(&self) -> Value {
+        let frozen = self.controls.frozen();
+        let suspended = self.controls.suspensions();
+        let keys: Vec<Value> = self
+            .known_keys
+            .iter()
+            .map(|k| {
+                let s = self.controls.suspension(&k.key_id);
+                json!({
+                    "key_id": k.key_id,
+                    "scope": k.scope,
+                    "run": k.run,
+                    "suspended": s.is_some(),
+                    "reason": s.as_ref().map(|x| x.reason.clone()),
+                    "suspended_at_ms": s.as_ref().map(|x| x.at_ms),
+                })
+            })
+            .collect();
+        json!({
+            "frozen": frozen.is_some(),
+            "frozen_at_ms": frozen.as_ref().map(|f| f.at_ms),
+            "frozen_reason": frozen.as_ref().map(|f| f.reason.clone()),
+            "suspended": suspended,
+            "keys": keys,
+        })
+    }
+
+    fn admin_authorized(&self, headers: &HeaderMap) -> Result<(), Response> {
+        let Some(expected) = self.admin_key else {
+            return Err(api_error(
+                Endpoint::Other,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "jackline_admin_disabled",
+                "admin_disabled",
+                "Jackline gateway: the admin API is disabled; set the admin key environment variable.",
+                Value::Null,
+            ));
+        };
+        let direct = headers
+            .get("x-jackline-admin-key")
+            .and_then(|v| v.to_str().ok());
+        let bearer = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        let token = direct.or(bearer).map(str::trim);
+        if token.is_some_and(|t| blake3::hash(t.as_bytes()) == expected) {
+            Ok(())
+        } else {
+            Err(api_error(
+                Endpoint::Other,
+                StatusCode::UNAUTHORIZED,
+                "invalid_request_error",
+                "admin_unauthorized",
+                "Jackline gateway: missing or wrong admin key.",
+                Value::Null,
+            ))
+        }
     }
 
     fn authorized(&self, headers: &HeaderMap) -> bool {
@@ -352,7 +610,10 @@ impl App {
     /// key isn't a gateway key.
     fn key_scope(&self, headers: &HeaderMap) -> Option<KeyScope> {
         if self.config.auth.disabled {
-            return Some(KeyScope::default());
+            return Some(KeyScope {
+                key_id: "anonymous".into(),
+                ..KeyScope::default()
+            });
         }
         // OpenAI SDKs send `Authorization: Bearer`, Anthropic's send `x-api-key`.
         let bearer = headers
@@ -402,8 +663,205 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/metrics", get(metrics))
         .route("/jackline/v1/endorse", axum::routing::post(endorse))
         .route("/jackline/v1/budget", get(budget_left))
+        .route("/jackline/v1/admin/status", get(admin_status))
+        .route(
+            "/jackline/v1/admin/freeze",
+            axum::routing::post(admin_freeze),
+        )
+        .route(
+            "/jackline/v1/admin/unfreeze",
+            axum::routing::post(admin_unfreeze),
+        )
+        .route(
+            "/jackline/v1/admin/keys/{id}/suspend",
+            axum::routing::post(admin_suspend),
+        )
+        .route(
+            "/jackline/v1/admin/keys/{id}/resume",
+            axum::routing::post(admin_resume),
+        )
         .fallback(proxy)
         .with_state(app)
+}
+
+fn burn_reason(total_micros: u64, rate_micros_per_minute: u64, window_seconds: u64) -> String {
+    format!(
+        "burn rate exceeded: ${:.4} in the last {window_seconds}s (limit ${:.4}/min)",
+        total_micros as f64 / 1e6,
+        rate_micros_per_minute as f64 / 1e6
+    )
+}
+
+async fn admin_reason(req: Request, default: &str) -> Result<String, Response> {
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return Err(api_error(
+                Endpoint::Other,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_reason",
+                "Jackline gateway: the admin request body is too large.",
+                Value::Null,
+            ))
+        }
+    };
+    if body.is_empty() {
+        return Ok(default.to_string());
+    }
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(api_error(
+                Endpoint::Other,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_reason",
+                "Jackline gateway: send JSON like {\"reason\": \"...\"}.",
+                Value::Null,
+            ))
+        }
+    };
+    let reason = match v.get("reason") {
+        None | Some(Value::Null) => default.to_string(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(_) => {
+            return Err(api_error(
+                Endpoint::Other,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_reason",
+                "Jackline gateway: reason must be a string.",
+                Value::Null,
+            ))
+        }
+    };
+    if reason.is_empty() || reason.len() > 512 {
+        return Err(api_error(
+            Endpoint::Other,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_reason",
+            "Jackline gateway: reason must be 1 to 512 characters.",
+            Value::Null,
+        ));
+    }
+    Ok(reason)
+}
+
+async fn admin_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = app.admin_authorized(&headers) {
+        return resp;
+    }
+    axum::Json(app.status_json()).into_response()
+}
+
+async fn admin_freeze(State(app): State<Arc<App>>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    if let Err(resp) = app.admin_authorized(&headers) {
+        return resp;
+    }
+    let reason = match admin_reason(req, "emergency kill switch").await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match app.freeze_gateway(&reason, now_ms()) {
+        Ok(_) => {
+            app.metrics.count("admin_freeze");
+            axum::Json(app.status_json()).into_response()
+        }
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: the gateway is frozen, but persisting it failed: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_unfreeze(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = app.admin_authorized(&headers) {
+        return resp;
+    }
+    match app.unfreeze_gateway() {
+        Ok(_) => {
+            app.metrics.count("admin_unfreeze");
+            axum::Json(app.status_json()).into_response()
+        }
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_suspend(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    if let Err(resp) = app.admin_authorized(&headers) {
+        return resp;
+    }
+    if !app.known_keys.iter().any(|k| k.key_id == id) {
+        return api_error(
+            Endpoint::Other,
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "unknown_key",
+            &format!("Jackline gateway: no gateway key has id {id}."),
+            Value::Null,
+        );
+    }
+    let reason = match admin_reason(req, "suspended by admin").await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match app.suspend_key(&id, &reason, now_ms()) {
+        Ok(_) => {
+            app.metrics.count("admin_suspend");
+            axum::Json(app.status_json()).into_response()
+        }
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_resume(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = app.admin_authorized(&headers) {
+        return resp;
+    }
+    match app.resume_key(&id) {
+        Ok(_) => {
+            app.metrics.count("admin_resume");
+            axum::Json(app.status_json()).into_response()
+        }
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
 }
 
 /// `POST /jackline/v1/endorse` with `{"run_id": "...", "call_ids": [...]}`:
@@ -875,8 +1333,150 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     };
     let price_key = model.as_deref().and_then(|m| app.config.prices.key_for(m));
     let metered = endpoint != Endpoint::Other && json_body.is_some();
+    let key_id = key.key_id.clone();
+
+    // The kill switch and tripwires run inline, before the budget store or
+    // the provider is contacted.
+    let mut hard_refusal: Option<(String, Response)> = None;
+    let mut shadow_tripwire: Option<String> = None;
+    if let Some(frozen) = app.controls.frozen() {
+        detail.insert(
+            "gateway_frozen".into(),
+            json!({"at_ms": frozen.at_ms, "reason": frozen.reason}),
+        );
+        let refusal = api_error(
+            endpoint,
+            StatusCode::FORBIDDEN,
+            "jackline_gateway_frozen",
+            "gateway_frozen",
+            &format!(
+                "Jackline gateway: the gateway is frozen ({}), so the call wasn't forwarded.",
+                frozen.reason
+            ),
+            json!({
+                "run_id": run_id,
+                "key_id": key_id,
+                "reason": frozen.reason,
+                "frozen_at_ms": frozen.at_ms,
+            }),
+        );
+        hard_refusal = Some(("refused_gateway_frozen".into(), refusal));
+    } else if let Some(suspended) = app.controls.suspension(&key_id) {
+        detail.insert(
+            "key_suspended".into(),
+            json!({
+                "key_id": suspended.key_id,
+                "at_ms": suspended.at_ms,
+                "reason": suspended.reason,
+            }),
+        );
+        let refusal = api_error(
+            endpoint,
+            StatusCode::FORBIDDEN,
+            "jackline_key_suspended",
+            "key_suspended",
+            &format!(
+                "Jackline gateway: this gateway key is suspended ({}), so the call wasn't forwarded.",
+                suspended.reason
+            ),
+            json!({
+                "run_id": run_id,
+                "key_id": suspended.key_id,
+                "reason": suspended.reason,
+                "suspended_at_ms": suspended.at_ms,
+            }),
+        );
+        hard_refusal = Some(("refused_key_suspended".into(), refusal));
+    } else if metered && !app.config.tripwires.model_allowed(model.as_deref()) {
+        let model_name = model.clone().unwrap_or_else(|| "(none)".into());
+        let reason = format!("unapproved model: {model_name}");
+        detail.insert(
+            "tripwire".into(),
+            json!({
+                "rule": "unapproved_model",
+                "reason": reason,
+                "model": model.clone(),
+                "key_id": key_id,
+                "suspended": mode == Mode::Enforce,
+            }),
+        );
+        if mode == Mode::Enforce {
+            if let Err(e) = app.suspend_key(&key_id, &reason, started_ms) {
+                tracing::error!(error = %e, key_id, "auto-suspending the key failed to persist");
+            }
+            app.metrics.count("tripwire_unapproved_model");
+            let refusal = api_error(
+                endpoint,
+                StatusCode::FORBIDDEN,
+                "jackline_model_not_allowed",
+                "model_not_allowed",
+                &format!(
+                    "Jackline gateway: {} is not an approved model for this key; the key is suspended.",
+                    model_name
+                ),
+                json!({
+                    "run_id": run_id,
+                    "key_id": key_id,
+                    "model": model.clone(),
+                    "reason": reason,
+                }),
+            );
+            hard_refusal = Some(("refused_unapproved_model".into(), refusal));
+        } else {
+            shadow_tripwire = Some("would_refuse_unapproved_model".into());
+        }
+    } else if metered && app.config.tripwires.burn_rate_micros_per_minute.is_some() {
+        let window_ms = app.config.tripwires.window_ms();
+        let total = app.controls.burn_total(&key_id, started_ms, window_ms);
+        if app.config.tripwires.burn_exceeded(total) {
+            let rate = app
+                .config
+                .tripwires
+                .burn_rate_micros_per_minute
+                .unwrap_or_default();
+            let reason = burn_reason(total, rate, app.config.tripwires.window_seconds);
+            detail.insert(
+                "tripwire".into(),
+                json!({
+                    "rule": "burn_rate",
+                    "reason": reason,
+                    "window_seconds": app.config.tripwires.window_seconds,
+                    "spend_micros": total,
+                    "limit_micros_per_minute": rate,
+                    "key_id": key_id,
+                    "suspended": mode == Mode::Enforce,
+                }),
+            );
+            if mode == Mode::Enforce {
+                if let Err(e) = app.suspend_key(&key_id, &reason, started_ms) {
+                    tracing::error!(error = %e, key_id, "auto-suspending the key failed to persist");
+                }
+                app.metrics.count("tripwire_burn_rate");
+                let refusal = api_error(
+                    endpoint,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "jackline_burn_rate_exceeded",
+                    "burn_rate_exceeded",
+                    &format!("Jackline gateway: {reason}; the key is suspended."),
+                    json!({
+                        "run_id": run_id,
+                        "key_id": key_id,
+                        "spend_micros": total,
+                        "limit_micros_per_minute": rate,
+                        "window_seconds": app.config.tripwires.window_seconds,
+                    }),
+                );
+                hard_refusal = Some(("refused_burn_rate".into(), refusal));
+            } else {
+                shadow_tripwire = Some("would_refuse_burn_rate".into());
+            }
+        }
+    }
     // `seconds` limits: when this run started, and whether it's past one.
-    let run_start = if metered && !app.budgets.rules().time_limits(&scope).is_empty() {
+    let run_start = if hard_refusal.is_none()
+        && metered
+        && !app.budgets.rules().time_limits(&scope).is_empty()
+    {
         match app.budgets.run_started(&run_id, started_ms).await {
             Ok(s) => Some(s),
             Err(e) => {
@@ -899,16 +1499,26 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         None
     };
     let late = run_start.and_then(|s| app.budgets.deadline(&scope, s, started_ms));
-    let bound = match (&price_key, metered) {
-        (Some(k), true) => app
-            .config
-            .prices
-            .book
-            .bound(k, input_bound, output_cap, false),
-        _ => None,
+    let bound = if hard_refusal.is_some() {
+        None
+    } else {
+        match (&price_key, metered) {
+            (Some(k), true) => app
+                .config
+                .prices
+                .book
+                .bound(k, input_bound, output_cap, false),
+            _ => None,
+        }
     };
 
-    let (verdict, reservation, refusal): (String, Reservation, Option<Response>) = if !metered {
+    let (mut verdict, reservation, refusal): (String, Reservation, Option<Response>) = if let Some(
+        (v, refusal),
+    ) =
+        hard_refusal
+    {
+        (v, Reservation::default(), Some(refusal))
+    } else if !metered {
         let (r, _) = match app.reserve(endpoint, &scope, 0, started_ms, true).await {
             Ok(v) => v,
             Err(resp) => return resp,
@@ -1041,6 +1651,11 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         );
         ("refused_unknown_price".into(), r, Some(refusal))
     };
+    if let Some(v) = shadow_tripwire {
+        if verdict == "ok" {
+            verdict = v;
+        }
+    }
     app.metrics.count(&verdict);
 
     // Tool and data-flow policy (W4).
@@ -1160,6 +1775,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         started_ms,
         scope: scope.as_string(),
         endpoint: endpoint.as_str().into(),
+        key_id: Some(key_id.clone()),
         model: model.clone(),
         price_key: price_key.clone(),
         stream,
@@ -1211,6 +1827,8 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         policy: policy.map(|p| (p, labels)),
         gate: None,
         reservation,
+        key_id,
+        enforce: mode == Mode::Enforce,
         endpoint,
         price_key,
         metered,
@@ -1524,6 +2142,9 @@ struct Call {
     run_id: String,
     row_id: Option<i64>,
     reservation: Reservation,
+    key_id: String,
+    /// The effective mode of this call: only enforce may auto-suspend.
+    enforce: bool,
     endpoint: Endpoint,
     price_key: Option<String>,
     metered: bool,
@@ -1642,10 +2263,13 @@ impl Call {
             return;
         }
         self.done = true;
+        let finished_ms = now_ms();
         self.app
             .budgets
             .settle(&self.reservation, cost.unwrap_or(0));
         self.app.metrics.add_cost(cost.unwrap_or(0), estimated);
+        self.app
+            .note_key_spend(&self.key_id, finished_ms, cost.unwrap_or(0), self.enforce);
         if let Some(t) = self.ttfb {
             self.app.metrics.observe_ttfb(t);
         }
@@ -1654,7 +2278,7 @@ impl Call {
             self.app.store_payload(id, "response", &self.capture);
         }
         let f = Finish {
-            finished_ms: now_ms(),
+            finished_ms,
             status: self.status,
             cost_micros: cost,
             estimated,

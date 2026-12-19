@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **Gateway: tripwires and an emergency kill switch.** `[tripwires]` auto-suspends a gateway key in enforce mode when it calls a model outside `allowed_models` or its settled spend in a rolling window crosses `burn_rate_usd_per_minute` (scaled to the window); shadow mode records `would_refuse_unapproved_model` / `would_refuse_burn_rate` instead. `[admin] key_env` enables `GET /jackline/v1/admin/status` and `POST /jackline/v1/admin/{freeze,unfreeze}` plus `/keys/{id}/{suspend,resume}`, authenticated with the admin key; `jackline-gateway kill freeze|unfreeze|suspend|resume|status` drives the same API from the CLI. Freeze and suspensions persist in the journal across restarts, stop model calls and egress-proxy connections, are journaled with the key id, and appear in `report` and `/metrics`.
+
 ## [0.5.1] - 2026-12-08
 
 ### Added

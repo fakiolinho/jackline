@@ -66,6 +66,10 @@ struct Tally {
     not_pq_egress: u64,
     /// Agent connections the egress proxy refused, by host.
     proxy_blocked: BTreeMap<String, u64>,
+    unapproved_model_calls: u64,
+    burn_rate_refusals: u64,
+    suspended_key_calls: u64,
+    gateway_frozen_calls: u64,
 }
 
 impl Tally {
@@ -88,6 +92,10 @@ impl Tally {
             },
             "calls_over_non_post_quantum_tls": self.not_pq_egress,
             "connections_outside_allow_hosts": self.proxy_blocked,
+            "unapproved_model_calls": self.unapproved_model_calls,
+            "burn_rate_refusals": self.burn_rate_refusals,
+            "suspended_key_calls": self.suspended_key_calls,
+            "gateway_frozen_calls": self.gateway_frozen_calls,
         })
     }
 
@@ -96,6 +104,10 @@ impl Tally {
             && self.tool.is_empty()
             && self.proxy_blocked.is_empty()
             && self.flow.is_empty()
+            && self.unapproved_model_calls == 0
+            && self.burn_rate_refusals == 0
+            && self.suspended_key_calls == 0
+            && self.gateway_frozen_calls == 0
     }
 }
 
@@ -140,6 +152,42 @@ fn saves(rows: &[&Row]) -> Value {
             }
             Some("rate") => tally.rate_limited += 1,
             Some("unknown_price") => tally.unknown_price += 1,
+            Some("unapproved_model") => {
+                tally.unapproved_model_calls += 1;
+                incidents.push(json!({
+                    "at_ms": r.started_ms, "run_id": r.run_id, "scope": r.scope, "shadow": shadow,
+                    "kind": "unapproved_model",
+                    "what": detail.pointer("/tripwire/reason").and_then(Value::as_str)
+                        .unwrap_or("an unapproved model"),
+                }));
+            }
+            Some("burn_rate") => {
+                tally.burn_rate_refusals += 1;
+                incidents.push(json!({
+                    "at_ms": r.started_ms, "run_id": r.run_id, "scope": r.scope, "shadow": shadow,
+                    "kind": "burn_rate",
+                    "what": detail.pointer("/tripwire/reason").and_then(Value::as_str)
+                        .unwrap_or("burn rate above the configured limit"),
+                }));
+            }
+            Some("key_suspended") => {
+                tally.suspended_key_calls += 1;
+                incidents.push(json!({
+                    "at_ms": r.started_ms, "run_id": r.run_id, "scope": r.scope, "shadow": shadow,
+                    "kind": "suspended_key",
+                    "what": detail.pointer("/key_suspended/reason").and_then(Value::as_str)
+                        .unwrap_or("key is suspended"),
+                }));
+            }
+            Some("gateway_frozen") => {
+                tally.gateway_frozen_calls += 1;
+                incidents.push(json!({
+                    "at_ms": r.started_ms, "run_id": r.run_id, "scope": r.scope, "shadow": shadow,
+                    "kind": "gateway_frozen",
+                    "what": detail.pointer("/gateway_frozen/reason").and_then(Value::as_str)
+                        .unwrap_or("gateway is frozen"),
+                }));
+            }
             _ => {}
         }
         // The egress proxy: connections refused (or that would be, in shadow).
@@ -415,6 +463,30 @@ fn render_tally(out: &mut String, t: &Value, would: bool) {
         out.push_str(&format!(
             "  {r} calls {} by rate limits\n",
             verb("stopped", "would have been stopped")
+        ));
+    }
+    if let Some(n) = t["unapproved_model_calls"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!(
+            "  {n} model calls {} because the model isn't approved\n",
+            verb("refused", "would have been refused")
+        ));
+    }
+    if let Some(n) = t["burn_rate_refusals"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!(
+            "  {n} calls {} by the burn-rate tripwire\n",
+            verb("stopped", "would have been stopped")
+        ));
+    }
+    if let Some(n) = t["suspended_key_calls"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!(
+            "  {n} calls {} because the key was suspended\n",
+            verb("refused", "would have been refused")
+        ));
+    }
+    if let Some(n) = t["gateway_frozen_calls"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!(
+            "  {n} calls {} while the gateway was frozen\n",
+            verb("refused", "would have been refused")
         ));
     }
     let flow = &t["tool_calls_in_untrusted_context"]["by_rule"];
