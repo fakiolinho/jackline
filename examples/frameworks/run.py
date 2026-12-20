@@ -161,6 +161,11 @@ def real_config(text: str) -> str:
         '[anthropic]\nbase_url = "https://api.anthropic.com/v1"',
         1,
     )
+    # A real model may issue many tool calls in one response, so a 3-model-call
+    # cap can be satisfied without a fourth call. Use one call for the real
+    # budget-stop check so the next response (even to summarize tool results)
+    # is refused deterministically.
+    text = text.replace('scope = "budget/*"\nsteps = 3', 'scope = "budget/*"\nsteps = 1')
     # OpenAI models aren't in the gateway's built-in prices (per 1M tokens,
     # from openai.com/api/pricing, December 2026).
     prices = """
