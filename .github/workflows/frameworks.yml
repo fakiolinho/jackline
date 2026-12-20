@@ -63,14 +63,14 @@ jobs:
           - laravel-ai
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: gateway
           path: bin
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - uses: astral-sh/setup-uv@v10.4.1
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "0.13.1" # pinned: resolving "latest" can time out
       - name: Set up PHP
@@ -120,11 +120,11 @@ jobs:
           - agency-swarm
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: gateway
           path: bin
-      - uses: astral-sh/setup-uv@v10.4.1
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "0.13.1"
       - name: Run ${{ matrix.swarm }} through the gateway
@@ -141,11 +141,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: gateway
           path: bin
-      - uses: astral-sh/setup-uv@v10.4.1
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "0.13.1" # pinned: resolving "latest" can time out
       - name: Set up PHP for the Laravel starter
