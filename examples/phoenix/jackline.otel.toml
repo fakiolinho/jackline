@@ -1,8 +1,8 @@
 # Add this section to your jackline.toml to send Jackline events to Phoenix.
+# preset = "phoenix" resolves the local endpoint, protobuf format, logs=false
+# and project routing; override endpoint/project_name if needed.
 [otel]
-endpoint = "http://127.0.0.1:6006"
+preset = "phoenix"
 project_name = "my-agent"
 service_name = "jackline-gateway"
-format = "protobuf"       # default; Phoenix accepts application/x-protobuf
-logs = false              # Phoenix ingests /v1/traces; skip /v1/logs
 timeout_seconds = 5

@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use crate::config::{OtelConfig, OtelFormat};
+use crate::config::{OtelConfig, OtelFormat, OtelPreset};
 use crate::otlp_proto;
 
 pub struct OtelExporter {
@@ -22,6 +22,9 @@ pub struct OtelExporter {
     format: OtelFormat,
     logs: bool,
     headers: Vec<(String, String)>,
+    resource_attrs: Vec<(String, String)>,
+    langfuse_attrs: bool,
+    opik_attrs: bool,
     client: reqwest::Client,
     timeout: Duration,
 }
@@ -52,43 +55,241 @@ pub struct CallTelemetry<'a> {
     pub tool_detail: Option<&'a str>,
 }
 
-pub fn exporter_from_config(config: &OtelConfig) -> Result<Option<Arc<OtelExporter>>> {
-    let Some(mut endpoint) = config.resolved_endpoint() else {
-        return Ok(None);
-    };
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn set_header(headers: &mut Vec<(String, String)>, key: &str, value: String) {
+    if let Some(existing) = headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+    {
+        existing.1 = value;
+    } else {
+        headers.push((key.to_string(), value));
+    }
+}
+
+fn normalize_endpoint(mut endpoint: String) -> String {
     for suffix in ["/v1/traces", "/v1/logs"] {
         if let Some(base) = endpoint.strip_suffix(suffix) {
             endpoint = base.to_string();
         }
     }
+    endpoint.trim_end_matches('/').to_string()
+}
+
+pub fn exporter_from_config(config: &OtelConfig) -> Result<Option<Arc<OtelExporter>>> {
+    let preset = config.preset;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut resource_attrs: Vec<(String, String)> = Vec::new();
+    let mut langfuse_attrs = false;
+    let mut opik_attrs = false;
+    let mut logs_default = true;
+    let mut project = config.project_name.clone();
+    let mut endpoint = config
+        .endpoint
+        .clone()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| env_nonempty(&config.endpoint_env))
+        .or_else(|| env_nonempty("OTEL_EXPORTER_OTLP_ENDPOINT"));
+
+    match preset {
+        OtelPreset::Generic => {
+            if endpoint.is_none() {
+                endpoint = env_nonempty("PHOENIX_COLLECTOR_ENDPOINT");
+            }
+            if project.is_none() {
+                project = env_nonempty("PHOENIX_PROJECT")
+                    .or_else(|| env_nonempty("PHOENIX_PROJECT_NAME"));
+            }
+        }
+        OtelPreset::Phoenix => {
+            if endpoint.is_none() {
+                endpoint = env_nonempty("PHOENIX_COLLECTOR_ENDPOINT")
+                    .or_else(|| Some("http://127.0.0.1:6006".to_string()));
+            }
+            if project.is_none() {
+                project = env_nonempty("PHOENIX_PROJECT")
+                    .or_else(|| env_nonempty("PHOENIX_PROJECT_NAME"));
+            }
+            logs_default = false;
+        }
+        OtelPreset::Langfuse => {
+            if endpoint.is_none() {
+                let host = env_nonempty("LANGFUSE_HOST")
+                    .or_else(|| env_nonempty("LANGFUSE_BASEURL"))
+                    .unwrap_or_else(|| "https://cloud.langfuse.com".into());
+                endpoint = Some(format!("{}/api/public/otel", host.trim_end_matches('/')));
+            }
+            if let Some(key) =
+                env_nonempty("LANGFUSE_SECRET_KEY").or_else(|| env_nonempty("LANGFUSE_API_KEY"))
+            {
+                set_header(&mut headers, "authorization", format!("Bearer {key}"));
+            }
+            if let Some(project_id) = env_nonempty("LANGFUSE_PROJECT_ID") {
+                set_header(&mut headers, "langfuse-project-id", project_id);
+            }
+            set_header(&mut headers, "x-langfuse-ingestion-version", "4".into());
+            logs_default = false;
+            langfuse_attrs = true;
+        }
+        OtelPreset::Langsmith => {
+            if endpoint.is_none() {
+                let base = env_nonempty("LANGSMITH_ENDPOINT")
+                    .or_else(|| env_nonempty("LANGCHAIN_ENDPOINT"))
+                    .unwrap_or_else(|| "https://api.smith.langchain.com".into());
+                endpoint = Some(format!("{}/otel", base.trim_end_matches('/')));
+            }
+            if let Some(key) =
+                env_nonempty("LANGSMITH_API_KEY").or_else(|| env_nonempty("LANGCHAIN_API_KEY"))
+            {
+                set_header(&mut headers, "x-api-key", key);
+            }
+            match (env_nonempty("LANGSMITH_AGENT_ID"), env_nonempty("LANGSMITH_AGENT_ENVIRONMENT")) {
+                (Some(id), Some(environment)) => {
+                    set_header(&mut headers, "Langsmith-Agent-Id", id);
+                    set_header(&mut headers, "Langsmith-Agent-Environment", environment);
+                }
+                (None, None) => {
+                    if project.is_none() {
+                        project = env_nonempty("LANGSMITH_PROJECT").or_else(|| env_nonempty("LANGCHAIN_PROJECT"));
+                    }
+                    set_header(
+                        &mut headers,
+                        "Langsmith-Project",
+                        project.clone().unwrap_or_else(|| "jackline".into()),
+                    );
+                }
+                _ => bail!(
+                    "otel preset langsmith needs both LANGSMITH_AGENT_ID and LANGSMITH_AGENT_ENVIRONMENT, or neither"
+                ),
+            }
+            logs_default = false;
+        }
+        OtelPreset::Opik => {
+            if endpoint.is_none() {
+                let base = env_nonempty("OPIK_URL_OVERRIDE")
+                    .unwrap_or_else(|| "https://www.comet.com/opik/api/v1/private/otel".into());
+                let base = if base.contains("/api/v1/private/otel") {
+                    base
+                } else {
+                    format!("{}/api/v1/private/otel", base.trim_end_matches('/'))
+                };
+                endpoint = Some(base);
+            }
+            if project.is_none() {
+                project = env_nonempty("OPIK_PROJECT_NAME");
+            }
+            let project_name = project.clone().unwrap_or_else(|| "jackline".into());
+            set_header(&mut headers, "projectName", project_name.clone());
+            if let Some(workspace) =
+                env_nonempty("OPIK_WORKSPACE").or_else(|| env_nonempty("COMET_WORKSPACE"))
+            {
+                set_header(&mut headers, "Comet-Workspace", workspace);
+            }
+            if let Some(key) =
+                env_nonempty("OPIK_API_KEY").or_else(|| env_nonempty("COMET_API_KEY"))
+            {
+                // Opik expects the API key directly, without a Bearer prefix.
+                set_header(&mut headers, "authorization", key);
+            }
+            resource_attrs.push(("opik.project_name".into(), project_name));
+            logs_default = false;
+            opik_attrs = true;
+        }
+        OtelPreset::Braintrust => {
+            if endpoint.is_none() {
+                let base = env_nonempty("BRAINTRUST_API_URL")
+                    .unwrap_or_else(|| "https://api.braintrust.dev".into());
+                endpoint = Some(format!("{}/otel", base.trim_end_matches('/')));
+            }
+            if let Some(key) = env_nonempty("BRAINTRUST_API_KEY") {
+                set_header(&mut headers, "authorization", format!("Bearer {key}"));
+            }
+            let parent = env_nonempty("BRAINTRUST_PARENT").unwrap_or_else(|| {
+                format!(
+                    "project_name:{}",
+                    project.clone().unwrap_or_else(|| "jackline".into())
+                )
+            });
+            set_header(&mut headers, "x-bt-parent", parent);
+            logs_default = true;
+        }
+        OtelPreset::Weave => {
+            if endpoint.is_none() {
+                let base = env_nonempty("WANDB_BASE_URL")
+                    .unwrap_or_else(|| "https://trace.wandb.ai".into());
+                endpoint = Some(format!("{}/otel", base.trim_end_matches('/')));
+            }
+            if let Some(key) = env_nonempty("WANDB_API_KEY") {
+                set_header(&mut headers, "wandb-api-key", key);
+            }
+            let (entity, project_name) = match project.clone() {
+                Some(p) if p.contains('/') => {
+                    let (e, pj) = p.split_once('/').unwrap();
+                    (Some(e.to_string()), pj.to_string())
+                }
+                Some(p) => (env_nonempty("WANDB_ENTITY"), p),
+                None => (
+                    env_nonempty("WANDB_ENTITY"),
+                    env_nonempty("WANDB_PROJECT").unwrap_or_else(|| "jackline".into()),
+                ),
+            };
+            let Some(entity) = entity.filter(|e| !e.is_empty()) else {
+                bail!("otel preset weave needs WANDB_ENTITY, or project_name = \"entity/project\"");
+            };
+            resource_attrs.push(("wandb.entity".into(), entity));
+            resource_attrs.push(("wandb.project".into(), project_name));
+            logs_default = false;
+        }
+        OtelPreset::Langwatch => {
+            if endpoint.is_none() {
+                endpoint = Some("https://app.langwatch.ai/api/otel".into());
+            }
+            if let Some(key) = env_nonempty("LANGWATCH_API_KEY") {
+                set_header(&mut headers, "authorization", format!("Bearer {key}"));
+            }
+            logs_default = false;
+        }
+    }
+
+    let Some(endpoint) = endpoint.map(normalize_endpoint) else {
+        return Ok(None);
+    };
     if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
         bail!("otel endpoint must start with http:// or https://");
     }
     if config.timeout_seconds == 0 {
         bail!("otel.timeout_seconds must be at least 1");
     }
+    if let Ok(raw) = std::env::var("OTEL_EXPORTER_OTLP_HEADERS") {
+        for part in raw.split(',') {
+            if let Some((k, v)) = part.split_once('=') {
+                let k = k.trim();
+                if !k.is_empty() {
+                    set_header(&mut headers, k, v.trim().to_string());
+                }
+            }
+        }
+    }
     let timeout = Duration::from_secs(config.timeout_seconds);
     let client = reqwest::Client::builder().timeout(timeout).build()?;
-    let headers = std::env::var("OTEL_EXPORTER_OTLP_HEADERS")
-        .ok()
-        .map(|raw| {
-            raw.split(',')
-                .filter_map(|part| {
-                    let (k, v) = part.split_once('=')?;
-                    let k = k.trim();
-                    let v = v.trim();
-                    (!k.is_empty()).then(|| (k.to_string(), v.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let project_name = project.unwrap_or_else(|| "jackline".into());
     Ok(Some(Arc::new(OtelExporter {
-        endpoint: endpoint.trim_end_matches('/').to_string(),
+        endpoint,
         service_name: config.resolved_service_name(),
-        project_name: config.resolved_project_name(),
+        project_name,
         format: config.format,
-        logs: config.logs,
+        logs: config.logs.unwrap_or(logs_default),
         headers,
+        resource_attrs,
+        langfuse_attrs,
+        opik_attrs,
         client,
         timeout,
     })))
@@ -195,6 +396,26 @@ impl OtelExporter {
             ),
             ("jackline.export_version", json!("1")),
         ];
+        span_attrs.push(("gen_ai.operation.name", json!("chat")));
+        span_attrs.push(("gen_ai.system", json!(llm_system(call.endpoint))));
+        span_attrs.push(("gen_ai.conversation.id", json!(call.run_id)));
+        span_attrs.push(("gen_ai.usage.input_tokens", json!(prompt_tokens as i64)));
+        span_attrs.push((
+            "gen_ai.usage.output_tokens",
+            json!(completion_tokens as i64),
+        ));
+        if let Some(v) = call.model {
+            span_attrs.push(("gen_ai.request.model", json!(v)));
+        }
+        if self.langfuse_attrs {
+            span_attrs.push(("langfuse.observation.type", json!("generation")));
+            span_attrs.push(("langfuse.session.id", json!(call.run_id)));
+            span_attrs.push(("langfuse.user.id", json!(call.scope)));
+            span_attrs.push(("langfuse.trace.name", json!("jackline run")));
+        }
+        if self.opik_attrs {
+            span_attrs.push(("opik.span_type", json!("llm")));
+        }
         if let Some(v) = call.key_id {
             span_attrs.push(("jackline.key_id", json!(v)));
         }
@@ -355,6 +576,18 @@ impl OtelExporter {
                 ),
             ];
             t_attrs.extend(f_attrs);
+            t_attrs.push(("gen_ai.operation.name", json!("execute_tool")));
+            t_attrs.push(("gen_ai.tool.name", json!(tool)));
+            t_attrs.push(("gen_ai.tool.call.id", json!(call_id)));
+            t_attrs.push(("gen_ai.conversation.id", json!(call.run_id)));
+            if self.langfuse_attrs {
+                t_attrs.push(("langfuse.observation.type", json!("tool")));
+                t_attrs.push(("langfuse.session.id", json!(call.run_id)));
+                t_attrs.push(("langfuse.user.id", json!(call.scope)));
+            }
+            if self.opik_attrs {
+                t_attrs.push(("opik.span_type", json!("tool")));
+            }
             let tool_status =
                 if blocked || matches!(approval_status, Some("denied" | "timed_out" | "error")) {
                     2
@@ -401,11 +634,15 @@ impl OtelExporter {
         });
         let mut spans = vec![model_span];
         spans.extend(tool_spans);
-        let resource_attrs = attrs(vec![
+        let mut resource_pairs = vec![
             ("service.name", json!(self.service_name)),
             ("service.version", json!(env!("CARGO_PKG_VERSION"))),
             ("openinference.project.name", json!(self.project_name)),
-        ]);
+        ];
+        for (k, v) in &self.resource_attrs {
+            resource_pairs.push((k.as_str(), json!(v)));
+        }
+        let resource_attrs = attrs(resource_pairs);
         let traces = json!({
             "resourceSpans": [{
                 "resource": {"attributes": resource_attrs},

@@ -472,6 +472,11 @@ fn default_aws_session_token_env() -> String {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtelConfig {
+    /// Built-in wiring for a known backend. `generic` (the default) only
+    /// uses the endpoint, headers and project settings given here or in the
+    /// standard OTEL_* environment variables.
+    #[serde(default)]
+    pub preset: OtelPreset,
     /// Base OTLP/HTTP endpoint, like `http://127.0.0.1:4318`. `/v1/traces`
     /// and `/v1/logs` are appended. When unset, `endpoint_env` is read.
     #[serde(default)]
@@ -488,9 +493,11 @@ pub struct OtelConfig {
     /// Phoenix accepts) or `json`.
     #[serde(default)]
     pub format: OtelFormat,
-    /// Export structured log records to `/v1/logs` as well as spans.
-    #[serde(default = "default_otel_logs")]
-    pub logs: bool,
+    /// Export structured log records to `/v1/logs` as well as spans. The
+    /// default is true for generic/Braintrust and false for trace-only
+    /// backends (Phoenix, Langfuse, LangSmith, Opik, Weave, LangWatch).
+    #[serde(default)]
+    pub logs: Option<bool>,
     /// Phoenix/OpenInference project name (`openinference.project.name`).
     /// Falls back to PHOENIX_PROJECT, PHOENIX_PROJECT_NAME, then `jackline`.
     #[serde(default)]
@@ -501,25 +508,36 @@ pub struct OtelConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+pub enum OtelPreset {
+    #[default]
+    Generic,
+    Phoenix,
+    Langfuse,
+    Langsmith,
+    Opik,
+    Braintrust,
+    Weave,
+    Langwatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum OtelFormat {
     #[default]
     Protobuf,
     Json,
 }
 
-fn default_otel_logs() -> bool {
-    true
-}
-
 impl Default for OtelConfig {
     fn default() -> Self {
         OtelConfig {
+            preset: OtelPreset::Generic,
             endpoint: None,
             endpoint_env: default_otel_endpoint_env(),
             service_name: None,
             service_name_env: default_otel_service_env(),
             format: OtelFormat::default(),
-            logs: true,
+            logs: None,
             project_name: None,
             timeout_seconds: default_otel_timeout(),
         }
@@ -968,6 +986,50 @@ mod tests {
         );
         assert_eq!(c.approvals.timeout_seconds, 30);
         assert!(c.approvals.webhook_url.is_some());
+    }
+
+    #[test]
+    fn parses_otel_presets_and_format() {
+        for name in [
+            "phoenix",
+            "langfuse",
+            "langsmith",
+            "opik",
+            "braintrust",
+            "weave",
+            "langwatch",
+            "generic",
+        ] {
+            let c = Config::parse(&format!(
+                r#"
+                journal = "j.db"
+                [upstream]
+                base_url = "https://api.openai.com/v1"
+                [otel]
+                preset = "{name}"
+                project_name = "my-agent"
+                logs = false
+                format = "json"
+                "#
+            ))
+            .unwrap();
+            assert_eq!(c.otel.project_name.as_deref(), Some("my-agent"));
+            assert_eq!(c.otel.logs, Some(false));
+            assert_eq!(c.otel.format, OtelFormat::Json);
+        }
+        let c = Config::parse(
+            r#"
+            journal = "j.db"
+            [upstream]
+            base_url = "https://api.openai.com/v1"
+            [otel]
+            preset = "phoenix"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.otel.preset, OtelPreset::Phoenix);
+        assert_eq!(c.otel.format, OtelFormat::Protobuf);
+        assert_eq!(c.otel.logs, None);
     }
 
     #[test]

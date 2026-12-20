@@ -371,7 +371,7 @@ The connectors call OpenAI's Admin API spend-limit endpoints (`GET`/`POST`/`DELE
 
 ## Using it from Laravel (laravel/ai)
 
-laravel/ai works through the gateway unchanged: streaming, tool calls and refusals were tested with laravel/ai 1.4.1. Three things to know:
+See the dedicated [Laravel guide](laravel.md) for a complete setup (fresh or existing Laravel app, middleware, refusals, approvals, observability and tests). laravel/ai works through the gateway unchanged: streaming, tool calls and refusals were tested with laravel/ai 1.5.0. Three things to know:
 
 1. **Base URL and key.** Set the provider's `url` to the gateway (`OPENAI_URL=http://jackline:8080/v1`) and its `key` to a gateway key.
 2. **Headers per turn.** Set the scope and run headers with a global HTTP middleware, limited to the gateway's host. laravel/ai keeps a provider object after first use, so changing `ai.providers.openai.headers` between turns has no effect.
@@ -768,6 +768,8 @@ The spec's target, under 5 ms added at p95, holds in memory and is at the edge w
 
 ## Observability: OpenTelemetry and the run log reader
 
+For a platform-by-platform setup guide (Phoenix, Langfuse, LangSmith, Opik, Braintrust, Weave, LangWatch, Grafana/Jaeger/Honeycomb/Datadog and generic OTLP), see [Observability platforms and tracing](observability.md).
+
 Two views answer "what happened in this run, what did Jackline stop, and where did the latency go?": OTLP export for your existing observability stack, and a self-contained log reader in the gateway CLI.
 
 ### OpenTelemetry export
@@ -784,7 +786,7 @@ logs = true                            # set false for Phoenix, which ingests /v
 timeout_seconds = 5
 ```
 
-If `endpoint` is omitted, `OTEL_EXPORTER_OTLP_ENDPOINT` (and then `PHOENIX_COLLECTOR_ENDPOINT`) is read. `OTEL_EXPORTER_OTLP_HEADERS` adds headers as comma-separated `key=value` pairs (Phoenix also supports `x-project-name` there). Calls in the same run share one OTel `traceId` and `session.id`, so they line up as one trace/session in Phoenix, Tempo, Jaeger, Honeycomb, Grafana or any OTLP collector. Each span `model <endpoint>` is an OpenInference `LLM` span carrying `openinference.span.kind = "LLM"`, `llm.system`, `llm.model_name`, `llm.token_count.prompt/completion/total`, `llm.token_count.prompt_details.cache_read`, `llm.cost.total`, `session.id`, `user.id` (the scope), and `metadata`. It also carries:
+Set `preset = "phoenix" | "langfuse" | "langsmith" | "opik" | "braintrust" | "weave" | "langwatch"` to fill in a vendor's endpoint, auth headers and project routing from its environment variables; see [Observability platforms](observability.md#built-in-presets). If `endpoint` is omitted, `OTEL_EXPORTER_OTLP_ENDPOINT` (and then `PHOENIX_COLLECTOR_ENDPOINT`) is read. `OTEL_EXPORTER_OTLP_HEADERS` adds headers as comma-separated `key=value` pairs (Phoenix also supports `x-project-name` there). Calls in the same run share one OTel `traceId` and `session.id`, so they line up as one trace/session in Phoenix, Tempo, Jaeger, Honeycomb, Grafana or any OTLP collector. Each span `model <endpoint>` is an OpenInference `LLM` span carrying `openinference.span.kind = "LLM"`, `llm.system`, `llm.model_name`, `llm.token_count.prompt/completion/total`, `llm.token_count.prompt_details.cache_read`, `llm.cost.total`, `session.id`, `user.id` (the scope), and `metadata`. It also carries:
 
 - `jackline.run_id`, `jackline.scope`, `jackline.key_id`, `jackline.endpoint`, `jackline.model`, `jackline.stream`, `jackline.mode`;
 - `jackline.verdict` (`ok`, `refused_budget`, `would_block_tool`, ...), `jackline.http_status`, `jackline.tool_verdict`;

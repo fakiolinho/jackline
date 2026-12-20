@@ -106,6 +106,7 @@ nav:
       - Sub-agents: guides/sub-agents.md
       - Policy recipes: guides/policy-recipes.md
       - Writing gateway policies: guides/policy.md
+      - Observability and tracing: guides/observability.md
       - Testing with replay: guides/testing-with-replay.md
       - Crash recovery and pausing: guides/crash-recovery.md
       - Jackline in CI: guides/ci.md
@@ -115,6 +116,7 @@ nav:
       - Minimal harnesses: guides/minimal-harnesses.md
       - Harness recipes: guides/harnesses.md
       - Agent frameworks: guides/frameworks.md
+      - Laravel: guides/laravel.md
   - Reference:
       - Python API: reference/python-api.md
       - CLI: reference/cli.md

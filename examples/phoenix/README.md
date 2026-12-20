@@ -11,13 +11,11 @@ Add this to your gateway config (or merge it into `jackline.toml`):
 
 ```toml
 [otel]
-endpoint = "http://127.0.0.1:6006"
+preset = "phoenix"          # defaults to http://127.0.0.1:6006, protobuf, logs = false
 project_name = "my-agent"
-service_name = "jackline-gateway"
-logs = false              # Phoenix ingests traces; skip /v1/logs
 ```
 
-`format` defaults to `protobuf`, which Phoenix requires. Alternatively set `PHOENIX_COLLECTOR_ENDPOINT=http://127.0.0.1:6006` and `PHOENIX_PROJECT=my-agent` in the gateway environment.
+Or set `PHOENIX_COLLECTOR_ENDPOINT=http://127.0.0.1:6006` and `PHOENIX_PROJECT=my-agent` and keep only `preset = "phoenix"`. `format` defaults to `protobuf`, which Phoenix requires; `logs` defaults to false for Phoenix.
 
 Each Jackline run appears in Phoenix as one trace (`session.id` = run ID):
 

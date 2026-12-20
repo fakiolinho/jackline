@@ -119,6 +119,11 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.1
         with:
           version: "0.13.1" # pinned: resolving "latest" can time out
+      - name: Set up PHP for the Laravel starter
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          tools: composer
       - name: Standalone proof report
         env:
           JACKLINE_GATEWAY: ${{ github.workspace }}/bin/jackline-gateway
@@ -133,3 +138,7 @@ jobs:
         env:
           JACKLINE_GATEWAY: ${{ github.workspace }}/bin/jackline-gateway
         run: examples/quickstarts/strands/run.sh
+      - name: One-command Laravel starter
+        env:
+          JACKLINE_GATEWAY: ${{ github.workspace }}/bin/jackline-gateway
+        run: examples/quickstarts/laravel/run.sh
