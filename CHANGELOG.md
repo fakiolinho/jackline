@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **Gateway: conversation traces.** `jackline-gateway trace --run RUN [--json]` reconstructs a run's dialogue from stored full request and response payloads: system/user/assistant/tool messages, new context per turn, tool calls and results, policy findings, approvals and responses. Parses JSON and streamed Responses, Chat Completions, Messages, Gemini and Bedrock transcripts; reports missing payloads in hashed/none modes and sets `context_changed` when a client edits earlier history.
+
 ### Fixed
 
 - **Gateway and library: cache-write pricing.** `[prices]` and `prices=` now accept `cache_write` (default 1.25× input) and `cache_write_1h` (default 2× input). Anthropic usage's 5-minute and 1-hour cache creation tokens are settled at their respective rates, and the worst-case budget reservation uses the higher 1-hour rate.

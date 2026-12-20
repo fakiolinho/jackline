@@ -28,3 +28,4 @@ pub mod server;
 pub mod shell;
 pub mod sigv4;
 pub mod toolgate;
+pub mod trace;

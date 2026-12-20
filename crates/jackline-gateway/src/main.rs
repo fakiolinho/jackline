@@ -57,6 +57,19 @@ enum Command {
         #[command(subcommand)]
         command: EvidenceCommand,
     },
+    /// Reconstruct a run's conversation from stored full request/response payloads.
+    Trace {
+        /// The journal file (default: the one in the config).
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        /// The run to reconstruct.
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// A short note on a scope's limits and policy, for the model's system prompt.
     Describe {
         #[arg(long, default_value = "jackline.toml")]
@@ -310,6 +323,22 @@ fn main() -> Result<()> {
                 (true, false) => println!("{}", serde_json::to_string_pretty(&r)?),
                 (false, true) => print!("{}", report::render_saves(&r)),
                 (false, false) => print!("{}", report::render_text(&r)),
+            }
+            Ok(())
+        }
+        Command::Trace {
+            journal,
+            config,
+            run,
+            json,
+        } => {
+            let path = journal_path(journal, &config)?;
+            let j = Journal::open_read_only(&path)?;
+            let t = jackline_gateway::trace::build(&j, &run)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&t)?);
+            } else {
+                print!("{}", jackline_gateway::trace::render(&t));
             }
             Ok(())
         }
