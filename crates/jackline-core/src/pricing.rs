@@ -18,10 +18,22 @@ pub const PRICE_TABLE_VERSION: &str = "anthropic-2026-11-03";
 pub struct Price {
     pub input: u64,
     pub output: u64,
+    /// Cache writes with the default 5-minute TTL.
     pub cache_write: u64,
+    /// Cache writes with the 1-hour TTL. Defaults to 2x the input price for
+    /// older journal entries that did not record it.
+    #[serde(default)]
+    pub cache_write_1h: Option<u64>,
     pub cache_read: u64,
     /// Above this many input tokens, the whole request is billed at the long-context rates.
     pub long_context: Option<LongContext>,
+}
+
+impl Price {
+    pub fn cache_write_1h(&self) -> u64 {
+        self.cache_write_1h
+            .unwrap_or_else(|| self.input.saturating_mul(2))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +52,7 @@ const fn std_price(input: u64, output: u64, cache_read: Option<u64>) -> Price {
         input,
         output,
         cache_write: input / 4 * 5,
+        cache_write_1h: Some(input.saturating_mul(2)),
         cache_read: match cache_read {
             Some(r) => r,
             None => input / 10,
@@ -87,6 +100,7 @@ fn max_price(a: Price, b: Price) -> Price {
         input: a.input.max(b.input),
         output: a.output.max(b.output),
         cache_write: a.cache_write.max(b.cache_write),
+        cache_write_1h: Some(a.cache_write_1h().max(b.cache_write_1h())),
         cache_read: a.cache_read.max(b.cache_read),
         long_context: a.long_context.or(b.long_context),
     }
@@ -133,10 +147,11 @@ impl PriceBook {
             p = max_price(p, fallback_ceiling());
         }
         let (input_rate, output_rate) = match p.long_context {
-            Some(lc) if input_tokens > lc.above_input_tokens => {
-                (lc.input.max(p.cache_write), lc.output)
-            }
-            _ => (p.cache_write.max(p.input), p.output),
+            Some(lc) if input_tokens > lc.above_input_tokens => (
+                lc.input.max(p.cache_write).max(p.cache_write_1h()),
+                lc.output,
+            ),
+            _ => (p.cache_write.max(p.cache_write_1h()).max(p.input), p.output),
         };
         Some(cost(&[
             (input_tokens, input_rate),
@@ -147,7 +162,7 @@ impl PriceBook {
     /// Actual cost in micro-dollars from reported usage.
     pub fn actual(&self, model: &str, usage: &Usage) -> Option<u64> {
         let p = self.price(model)?;
-        let total_input = usage.input_tokens + usage.cache_write_tokens + usage.cache_read_tokens;
+        let total_input = usage.total_input();
         let (input_rate, output_rate) = match p.long_context {
             Some(lc) if total_input > lc.above_input_tokens => (lc.input, lc.output),
             _ => (p.input, p.output),
@@ -155,6 +170,7 @@ impl PriceBook {
         Some(cost(&[
             (usage.input_tokens, input_rate),
             (usage.cache_write_tokens, p.cache_write),
+            (usage.cache_write_1h_tokens, p.cache_write_1h()),
             (usage.cache_read_tokens, p.cache_read),
             (usage.output_tokens, output_rate),
         ]))
@@ -169,12 +185,17 @@ pub struct Usage {
     #[serde(default)]
     pub cache_write_tokens: u64,
     #[serde(default)]
+    pub cache_write_1h_tokens: u64,
+    #[serde(default)]
     pub cache_read_tokens: u64,
 }
 
 impl Usage {
     pub fn total_input(&self) -> u64 {
-        self.input_tokens + self.cache_write_tokens + self.cache_read_tokens
+        self.input_tokens
+            + self.cache_write_tokens
+            + self.cache_write_1h_tokens
+            + self.cache_read_tokens
     }
 }
 
@@ -192,12 +213,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(book.actual("claude-opus-5-5", &usage), Some(24 * M));
-        // Bound prices input at the cache-write rate ($5) = $25.
-        assert_eq!(book.bound("claude-opus-5-5", M, M, false), Some(25 * M));
-        // With fallbacks the ceiling is $5/$25 per MTok: input $6.25 (cache write), output $25.
+        // Bound prices input at the most expensive cache-write rate: $8 (1h) = $28.
+        assert_eq!(book.bound("claude-opus-5-5", M, M, false), Some(28 * M));
+        // With fallbacks the ceiling is $5/$25 per MTok: input at the $10 (1h) cache rate, output $25.
         assert_eq!(
             book.bound("claude-opus-5-5", M, M, true),
-            Some(6_250_000 + 25 * M)
+            Some(10 * M + 25 * M)
         );
     }
 
@@ -213,7 +234,8 @@ mod tests {
             for (i, o) in [(10, 10), (99_999, 500), (150_000, 4_000)] {
                 let usage = Usage {
                     input_tokens: i / 2,
-                    cache_write_tokens: i / 4,
+                    cache_write_tokens: i / 8,
+                    cache_write_1h_tokens: i / 8,
                     cache_read_tokens: i / 4,
                     output_tokens: o,
                 };
@@ -241,6 +263,28 @@ mod tests {
         };
         assert_eq!(book.actual("claude-haiku-5-5", &small), Some(10_000)); // $0.01
         assert_eq!(book.actual("claude-haiku-5-5", &large), Some(50_001)); // ~$0.05
+    }
+
+    #[test]
+    fn cache_writes_use_their_ttl_rates() {
+        let book = PriceBook::default();
+        let usage = Usage {
+            input_tokens: M,
+            cache_write_tokens: M,
+            cache_write_1h_tokens: M,
+            cache_read_tokens: M,
+            output_tokens: 0,
+        };
+        // opus 5.5: input $4, 5m write $5, 1h write $8, read $0.20.
+        assert_eq!(book.actual("claude-opus-5-5", &usage), Some(17_200_000));
+        assert!(
+            book.actual("claude-opus-5-5", &usage).unwrap()
+                <= book.bound("claude-opus-5-5", 4 * M, 0, false).unwrap()
+        );
+        // Older journal entries without cache_write_1h default to 2x input ($8).
+        let mut old = std_price(4 * M, 20 * M, None);
+        old.cache_write_1h = None;
+        assert_eq!(old.cache_write_1h(), 8 * M);
     }
 
     #[test]

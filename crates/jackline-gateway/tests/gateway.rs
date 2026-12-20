@@ -163,10 +163,25 @@ async fn fake_messages(State(log): State<Log>, req: Request) -> Response {
         headers,
         body: body.clone(),
     });
-    let start_usage = json!({"input_tokens": 600, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 400, "output_tokens": 1});
+    let cache_test = body.pointer("/messages/0/content").and_then(Value::as_str) == Some("cache");
+    let start_usage = if cache_test {
+        json!({
+            "input_tokens": 100,
+            "cache_creation_input_tokens": 60,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 40,
+                "ephemeral_1h_input_tokens": 20,
+            },
+            "cache_read_input_tokens": 20,
+            "output_tokens": 1,
+        })
+    } else {
+        json!({"input_tokens": 600, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 400, "output_tokens": 1})
+    };
+    let output_tokens = if cache_test { 5 } else { 50 };
     if body["stream"] != json!(true) {
         let mut usage = start_usage.clone();
-        usage["output_tokens"] = json!(50);
+        usage["output_tokens"] = json!(output_tokens);
         return axum::Json(json!({"type": "message", "content": [], "usage": usage}))
             .into_response();
     }
@@ -176,7 +191,7 @@ async fn fake_messages(State(log): State<Log>, req: Request) -> Response {
             json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}}),
         ),
         anthropic_event(
-            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 50}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": output_tokens}}),
         ),
         anthropic_event(json!({"type": "message_stop"})),
     ];
@@ -679,6 +694,58 @@ async fn chat_streams_in_shadow_are_unchanged_and_estimated_without_usage() {
         rows[0].reserved_micros >= 2 * 100 * 10,
         "two choices, each up to the cap"
     );
+}
+
+#[tokio::test]
+async fn anthropic_cache_writes_settle_at_5m_and_1h_rates() {
+    // Built-in prices: input $4, 5m write $5, 1h write $8, read $0.20, output $20.
+    let env = setup("cache-builtin", "shadow", "").await;
+    let body = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 100,
+        "stream": true,
+        "messages": [{"role": "user", "content": "cache"}],
+    });
+    let r = env
+        .post_to("/v1/messages", body, "cache:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    drain(r).await;
+    let rows = wait_for_finished(&env, 1).await;
+    // 100 input * 4 + 40 5m writes * 5 + 20 1h writes * 8 + 20 reads * 0.2 + 5 output * 20.
+    assert_eq!(rows[0].cost_micros, Some(400 + 200 + 160 + 4 + 100));
+
+    // A [prices] override, with explicit cache write prices.
+    let env = setup_with(
+        "cache-override",
+        "shadow",
+        r#"[prices."cache-test"]
+        input = 1.0
+        cached_input = 0.1
+        cache_write = 2.0
+        cache_write_1h = 4.0
+        output = 1.0
+        "#,
+    )
+    .await;
+    let body = json!({
+        "model": "cache-test",
+        "max_tokens": 100,
+        "stream": true,
+        "messages": [{"role": "user", "content": "cache"}],
+    });
+    let r = env
+        .post_to("/v1/messages", body, "cache:2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    drain(r).await;
+    let rows = wait_for_finished(&env, 1).await;
+    // 100 input * 1 + 40 5m writes * 2 + 20 1h writes * 4 + 20 reads * 0.1 + 5 output * 1.
+    assert_eq!(rows[0].cost_micros, Some(100 + 80 + 80 + 2 + 5));
 }
 
 #[tokio::test]
