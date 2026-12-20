@@ -597,6 +597,18 @@ jackline-gateway evidence export --from 2026-11-01 --to 2026-12-01 --scope platf
 
 If verification finds a problem in a run in the window, the export is still written and the command exits 1. Set `JACKLINE_JOURNAL_KEY` when you export: without it, heads aren't signed, so someone who can write the journal file could rewrite a whole run consistently.
 
+## Local safety tour and report
+
+Run the local checks (fake provider and fake admin APIs, no keys or network):
+
+```bash
+python examples/safety_tour.py
+python examples/safety_tour.py --verbose
+python examples/safety_tour.py --html target/safety-report.html
+```
+
+The tour prints a short PASS/FAIL line for each check: model forwarding, unapproved-model suspension, burn-rate suspension, CLI kill-switch freeze/unfreeze, upstream brake trip/restore, journal verification, and the Poppy approval/cross-company checks. `--html` writes a self-contained Tailwind CSS (Primer theme) report you can open in a browser.
+
 ## What the guardrails stopped
 
 `report` ends with what the gateway stopped, and `report --saves` prints only that (add `--json` for dashboards). For example, with illustrative numbers:

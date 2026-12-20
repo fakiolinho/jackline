@@ -110,7 +110,7 @@ Run `python examples/m3_injection_demo.py` to watch a fully compromised model tr
 
 TypeScript: the same runtime on the same kernel, through a native addon ([`typescript/`](typescript)). It has the same guarantees and journal format, so the CLI inspects TypeScript journals; its API is the Python one in camelCase, with [a few deliberate differences](https://fakiolinho.github.io/jackline/typescript/api/#differences-from-python).
 
-Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py`, `python examples/m3_injection_demo.py` and `python examples/m4_crash_resume_demo.py` (no API key needed).
+Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py`, `python examples/m3_injection_demo.py`, `python examples/m4_crash_resume_demo.py`, `python examples/poppy_personal_agent_demo.py` and `python examples/safety_tour.py` (no API key needed). Add `--html target/safety-report.html` to the safety tour for a Tailwind CSS UI report.
 
 ### Personal agents (Poppy)
 
@@ -126,6 +126,9 @@ Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py`,
 - **A journal you can keep under GDPR:** hashes by default; full payloads only where you choose, redacted first; retention and erasure.
 - **Replay:** recorded runs served back for offline tests.
 - **Post-quantum egress:** prefers hybrid post-quantum key exchange (X25519MLKEM768) with providers, records the key exchange of every call in the journal, can refuse calls that aren't post-quantum, and exports the evidence for an auditor (`evidence export`).
+- **Tripwires and kill switch:** `[tripwires]` auto-suspends a key on an unapproved model or a burn-rate spike; `[admin]` + `jackline-gateway kill` freeze the gateway or suspend one key, persisted in the journal.
+- **Upstream brake hooks:** optional OpenAI spend-limit and Anthropic API-key deactivation calls on freeze/suspend, restoring the previous setting on unfreeze/resume.
+- **Safety tour and UI report:** `python examples/safety_tour.py --html target/safety-report.html` checks the gateway controls and Poppy approvals locally and writes a readable Tailwind CSS report.
 
 It can't stop a tool's side effect from repeating after a crash, because the tools run in the agent's process; the library does that. See the [guide](https://fakiolinho.github.io/jackline/guides/gateway/) and the [spec](docs/spec/gateway.md).
 
