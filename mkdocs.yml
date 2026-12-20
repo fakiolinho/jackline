@@ -120,6 +120,7 @@ nav:
       - Minimal harnesses: guides/minimal-harnesses.md
       - Harness recipes: guides/harnesses.md
       - Agent frameworks: guides/frameworks.md
+      - Agent swarms: guides/swarms.md
       - Laravel: guides/laravel.md
   - Reference:
       - Python API: reference/python-api.md

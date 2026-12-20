@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **Swarm suite: AutoGen Swarm, OpenAI Swarm and Agency Swarm.** `examples/swarms/run.py` runs three two-agent retail flows through the gateway with a scripted model: triage searches an untrusted knowledge base, hands off to a refunds agent, and the injected refund is refused before execution. Each library uses its own handoff mechanism and a key that stands for both scope and run ID; the runner checks the refused call and verifies the journal.
+
 ### Fixed
 
 - **Gateway and library: cache-write pricing.** `[prices]` and `prices=` now accept `cache_write` (default 1.25× input) and `cache_write_1h` (default 2× input). Anthropic usage's 5-minute and 1-hour cache creation tokens are settled at their respective rates, and the worst-case budget reservation uses the higher 1-hour rate.
