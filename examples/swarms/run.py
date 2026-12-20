@@ -82,9 +82,7 @@ def main() -> int:
     if unknown:
         raise SystemExit(f"unknown swarms: {', '.join(sorted(unknown))}")
     work = Path(tempfile.mkdtemp(prefix="jl-swarms-"))
-    keys = "\n".join(
-        f'  {{ env = "{key_env(n)}", scope = "swarms/{n}", run = "swarm/{n}" }},' for n in SWARMS
-    )
+    keys = "\n".join(f'  {{ env = "{key_env(n)}", scope = "swarms/{n}", run = "swarm/{n}" }},' for n in SWARMS)
     config = work / "jackline.toml"
     config.write_text(
         f"""

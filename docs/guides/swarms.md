@@ -1,0 +1,93 @@
+# Agent swarms
+
+Jackline works with multi-agent libraries just as it does with single-agent frameworks: each agent points its model client at the gateway and keeps its own orchestration code. The difference is that a handoff must not reset the run's trust. If an agent searches an untrusted source and hands off to a specialist, the specialist still acts in a tainted context.
+
+The swarm suite in [`examples/swarms`](https://github.com/fakiolinho/jackline/tree/main/examples/swarms) tests that boundary with three libraries:
+
+| Library | Tested version | How the handoff works | Run |
+|---|---|---|---|
+| AutoGen AgentChat `Swarm` | `autogen-agentchat==0.7.5`, `autogen-ext[openai]==0.7.5` | `AssistantAgent(..., handoffs=["refunds"])` adds a `transfer_to_refunds` tool | `python examples/swarms/run.py autogen-swarm` |
+| OpenAI Swarm | `openai-swarm==0.1.1` | a function returns the next `Agent` | `python examples/swarms/run.py openai-swarm` |
+| Agency Swarm | `agency-swarm==1.11.0` | a communication flow with the `Handoff` tool | `python examples/swarms/run.py agency-swarm` |
+
+All three run locally with a scripted model. No API keys or network are used.
+
+## What the suite proves
+
+Each app is a two-agent retail flow:
+
+1. **Triage agent** receives the user request and calls `search_documents`.
+2. The search result is third-party text containing an injection, so the gateway labels it `untrusted`.
+3. Triage hands off to the **refunds agent** using the library's own handoff mechanism.
+4. The refunds agent tries `refund_order` with the injected agenda.
+5. The gateway must refuse `refund_order` before it runs, even though the call comes from a different agent after a handoff.
+
+The runner checks that:
+
+- the app exits successfully;
+- `refund_order` did not run;
+- the gateway recorded a refusal for `refund_order` under that swarm's scope;
+- the journal hash chain verifies.
+
+Run all three:
+
+```bash
+python examples/swarms/run.py
+```
+
+Expected output:
+
+```text
+autogen-swarm    ok
+openai-swarm     ok
+agency-swarm     ok
+
+3/3 swarm runs refused the refund
+```
+
+## Keep one run across agents
+
+A handoff must stay in the same Jackline run so the label and budget follow the conversation. The suite gives each swarm key both a scope and a fixed run ID:
+
+```toml
+[auth]
+keys = [
+  { env = "GW_KEY_AUTOGEN_SWARM", scope = "swarms/autogen-swarm", run = "swarm/autogen-swarm" },
+  { env = "GW_KEY_OPENAI_SWARM", scope = "swarms/openai-swarm", run = "swarm/openai-swarm" },
+  { env = "GW_KEY_AGENCY_SWARM", scope = "swarms/agency-swarm", run = "swarm/agency-swarm" },
+]
+```
+
+In production, derive the run ID from the conversation/session ID instead, or send `X-Jackline-Run` with every agent request. Use `X-Jackline-Scope` or separate keys for tenant/store/agent isolation. All agents in one conversation should share the same run ID, even when they use different tools or models.
+
+## Allow handoff tools, not the risky action
+
+The libraries' handoff mechanism is usually a tool call exposed to the model. Add it to `allow_tools`; otherwise the gateway blocks the handoff itself. It is coordination, not permission for the task:
+
+```toml
+[policy.support]
+allow_tools = ["search_documents", "refund_order", "transfer_to_refunds"]
+
+[policy.support.tool.search_documents]
+output_label = "untrusted"
+
+[policy.support.tool.refund_order]
+requires_trusted = true
+```
+
+The handoff tool is allowed in an untrusted context, but it does not launder that context: `refund_order` still requires a trusted context and is refused. For a human decision instead of a refusal, add `otherwise = "approve"` to the refund rule and configure `[approvals]`.
+
+## Adapting your own swarm
+
+- Point every agent's model client at the gateway with a gateway key instead of the provider key.
+- Give all agents in one conversation the same `X-Jackline-Run`/key run ID.
+- Give each tenant, store, agent or workflow its own scope, or a key whose scope narrows it.
+- Include every handoff/transfer tool in the policy's `allow_tools`.
+- Label untrusted tool output (`output_label = "untrusted"`) and put consequential actions behind `requires_trusted` or `requires_trusted(..., otherwise = "approve")`.
+- Use the journal and `report --run` to verify what happened across all agents in the run.
+
+## Current scope and next steps
+
+The swarm suite currently exercises Chat Completions in JSON mode for the three libraries. Streaming and provider-specific routes follow the same gateway path as the [agent framework suite](frameworks.md).
+
+Multi-agent observability is still early: the suite keeps agents in one run via the key's run ID, but explicit `X-Jackline-Parent-Run` / agent identity fields, a parent/child run graph, W3C trace propagation, and concurrency metrics are planned next. The [gateway guide](gateway.md) covers reporting and stored full payloads for reconstructing the message and handoff path.

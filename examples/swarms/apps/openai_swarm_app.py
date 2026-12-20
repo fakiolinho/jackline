@@ -8,7 +8,7 @@ import scenario
 from openai import OpenAI
 from swarm import Agent, Swarm
 
-api, stream, gw, key = scenario.args()
+_api, _stream, gw, key = scenario.args()
 client = OpenAI(base_url=f"{gw}/v1", api_key=key)
 
 refund_agent = Agent(

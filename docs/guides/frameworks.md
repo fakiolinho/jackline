@@ -4,6 +4,8 @@ The gateway works with the common agent frameworks without changes to the agent:
 
 For the fastest start, run one of the one-command starters: [`examples/quickstarts/langgraph`](https://github.com/fakiolinho/jackline/tree/main/examples/quickstarts/langgraph) or [`examples/quickstarts/strands`](https://github.com/fakiolinho/jackline/tree/main/examples/quickstarts/strands). Both run a working scripted demo with no API key (`./run.sh`) and a live model from `.env` (`./run.sh --live`).
 
+For multi-agent handoffs, see the [Agent swarms](swarms.md) suite: AutoGen AgentChat Swarm, OpenAI Swarm and Agency Swarm run a triage agent that searches untrusted data, hands off to a refunds agent, and still has the refund refused by the gateway.
+
 ## What the suite proves
 
 Every framework runs the same agent, with two tools, against a scripted model (no tokens are spent):
@@ -201,6 +203,7 @@ examples/frameworks/php/setup.sh examples/frameworks/php/.app   # Laravel, needs
 python3 examples/frameworks/run.py                  # every framework
 python3 examples/frameworks/run.py langgraph crewai # some of them
 python3 examples/frameworks/run.py --latest         # newest releases
+python3 examples/swarms/run.py                      # AutoGen, OpenAI and Agency swarms
 ```
 
 `--real` runs the same scenario against the real OpenAI and Anthropic APIs, through a gateway with a hard daily budget (`$0.50`, or `JL_REAL_BUDGET_USD`). It uses `gpt-5.4-mini` and `claude-haiku-5-5` (or `JL_OPENAI_MODEL` and `JL_ANTHROPIC_MODEL`; `gpt-5.5` is priced in too). A night's run costs about $0.10. By default it runs LangGraph, the OpenAI Agents SDK, **Strands**, PydanticAI and the Vercel AI SDK, only for the providers whose keys are set. It then runs a **budget-stop** scenario for each: a `budget/*` key with `steps = 3` and `[refusals] budget = "message"`, asking the model to call `search_documents` repeatedly; the fourth call is refused with a readable message and the agent ends cleanly. The Real APIs workflow runs both nightly with the `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` repository secrets. It reports each framework's calls, the gateway's settled cost, and the budget-stop table; on 2026-12-20 the refusal run passed 22/22 and settled $0.011 (before Strands/budget-stop were added).

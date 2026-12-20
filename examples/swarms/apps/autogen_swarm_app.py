@@ -1,7 +1,6 @@
 """AutoGen AgentChat Swarm: triage hands off to the refunds agent."""
 
 import asyncio
-import os
 import sys
 from pathlib import Path
 
@@ -14,7 +13,7 @@ from autogen_ext.models.openai import OpenAIChatCompletionClient
 
 
 async def main():
-    api, stream, gw, key = scenario.args()
+    _api, _stream, gw, key = scenario.args()
     model_info = {
         "vision": False,
         "function_calling": True,

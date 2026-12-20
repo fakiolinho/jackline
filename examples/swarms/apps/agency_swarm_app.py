@@ -1,6 +1,5 @@
 """Agency Swarm: triage hands off to the refunds agent through a communication flow."""
 
-import os
 import sys
 from pathlib import Path
 
@@ -10,7 +9,7 @@ from agency_swarm import Agency, Agent, OpenAIChatCompletionsModel, function_too
 from agency_swarm.tools import Handoff
 from openai import AsyncOpenAI
 
-api, stream, gw, key = scenario.args()
+_api, _stream, gw, key = scenario.args()
 client = AsyncOpenAI(base_url=f"{gw}/v1", api_key=key)
 model = OpenAIChatCompletionsModel(model=scenario.OPENAI_MODEL, openai_client=client)
 
