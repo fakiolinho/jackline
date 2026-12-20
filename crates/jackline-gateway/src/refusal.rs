@@ -43,6 +43,41 @@ fn dollars(micros: u64) -> String {
 /// A complete, successful response carrying `text`, in `endpoint`'s format.
 pub fn as_message(endpoint: Endpoint, model: &str, text: &str, stream: bool, id: &str) -> Response {
     let created = crate::server::now_ms() / 1000;
+    if endpoint == Endpoint::Bedrock {
+        if !stream {
+            let body = json!({
+                "output": {"message": {"role": "assistant", "content": [{"text": text}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0},
+            });
+            return (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                body.to_string(),
+            )
+                .into_response();
+        }
+        let frames = [
+            crate::eventstream::encode("messageStart", &json!({"role": "assistant"})),
+            crate::eventstream::encode(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"text": text}}),
+            ),
+            crate::eventstream::encode("contentBlockStop", &json!({"contentBlockIndex": 0})),
+            crate::eventstream::encode("messageStop", &json!({"stopReason": "end_turn"})),
+            crate::eventstream::encode(
+                "metadata",
+                &json!({"usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}}),
+            ),
+        ]
+        .concat();
+        return (
+            StatusCode::OK,
+            [("content-type", "application/vnd.amazon.eventstream")],
+            frames,
+        )
+            .into_response();
+    }
     if endpoint == Endpoint::Gemini {
         let body = json!({
             "candidates": [{

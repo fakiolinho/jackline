@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jackline Framework Proof</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>/*! tailwindcss v4.3.5 | MIT License | https://tailwindcss.com */
+@layer theme{:root,:host{--font-sans:"Inter", ui-sans-serif, system-ui, sans-serif;--font-mono:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;--default-font-family:var(--font-sans);--default-mono-font-family:var(--font-mono)}}@layer base{*,:after,:before,::backdrop{box-sizing:border-box;border:0 solid;margin:0;padding:0}::file-selector-button{box-sizing:border-box;border:0 solid;margin:0;padding:0}html,:host{-webkit-text-size-adjust:100%;tab-size:4;line-height:1.5;font-family:var(--default-font-family,-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji");font-feature-settings:var(--default-font-feature-settings,normal);font-variation-settings:var(--default-font-variation-settings,normal);-webkit-tap-highlight-color:transparent}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;-webkit-text-decoration:inherit;-webkit-text-decoration:inherit;-webkit-text-decoration:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,samp,pre{font-family:var(--default-mono-font-family,ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace);font-feature-settings:var(--default-mono-font-feature-settings,normal);font-variation-settings:var(--default-mono-font-variation-settings,normal);font-size:1em}small{font-size:80%}sub,sup{vertical-align:baseline;font-size:75%;line-height:0;position:relative}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}:-moz-focusring:where(:not(iframe)){outline:auto}progress{vertical-align:baseline}summary{display:list-item}ol,ul,menu{list-style:none}img,svg,video,canvas,audio,iframe,embed,object{vertical-align:middle;display:block}img,video{max-width:100%;height:auto}button,input,select,optgroup,textarea{font:inherit;font-feature-settings:inherit;font-variation-settings:inherit;letter-spacing:inherit;color:inherit;opacity:1;background-color:#0000;border-radius:0}::file-selector-button{font:inherit;font-feature-settings:inherit;font-variation-settings:inherit;letter-spacing:inherit;color:inherit;opacity:1;background-color:#0000;border-radius:0}:where(select:is([multiple],[size])) optgroup{font-weight:bolder}:where(select:is([multiple],[size])) optgroup option{padding-inline-start:20px}::file-selector-button{margin-inline-end:4px}::placeholder{opacity:1}@supports (not ((-webkit-appearance:-apple-pay-button))) or (contain-intrinsic-size:1px){::placeholder{color:currentColor}@supports (color:color-mix(in lab, red, red)){::placeholder{color:color-mix(in oklab, currentcolor 50%, transparent)}}}textarea{resize:vertical}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-date-and-time-value{min-height:1lh;text-align:inherit}::-webkit-datetime-edit{display:inline-flex}::-webkit-datetime-edit-fields-wrapper{padding:0}::-webkit-datetime-edit{padding-block:0}::-webkit-datetime-edit-year-field{padding-block:0}::-webkit-datetime-edit-month-field{padding-block:0}::-webkit-datetime-edit-day-field{padding-block:0}::-webkit-datetime-edit-hour-field{padding-block:0}::-webkit-datetime-edit-minute-field{padding-block:0}::-webkit-datetime-edit-second-field{padding-block:0}::-webkit-datetime-edit-millisecond-field{padding-block:0}::-webkit-datetime-edit-meridiem-field{padding-block:0}::-webkit-calendar-picker-indicator{line-height:1}:-moz-ui-invalid{box-shadow:none}button,input:where([type=button],[type=reset],[type=submit]){appearance:button}::file-selector-button{appearance:button}::-webkit-inner-spin-button{height:auto}::-webkit-outer-spin-button{height:auto}[hidden]:where(:not([hidden=until-found])){display:none!important}}@layer components,utilities;</style>
+</head>
+<body class="min-h-screen bg-slate-50 font-sans text-base leading-8 text-slate-700 antialiased">
+<header class="border-b border-slate-200 bg-white">
+  <div class="mx-auto flex max-w-6xl flex-col gap-8 px-4 py-12 sm:px-6 lg:flex-row lg:items-end lg:justify-between lg:px-8">
+    <div>
+      <p class="text-xs font-semibold uppercase tracking-[0.2em] text-blue-600">Jackline · Framework proof</p>
+      <h1 class="mt-3 font-display text-4xl font-semibold tracking-tight text-slate-900 sm:text-5xl">Same agent, three modes</h1>
+      <p class="mt-4 max-w-2xl text-base leading-8 text-slate-600">Baseline, shadow and enforce, run through LangGraph and Strands with a scripted local model. No API keys or network were used.</p>
+    </div>
+    <div class="inline-flex shrink-0 items-center gap-2 self-start rounded-md px-4 py-2 text-sm font-semibold tracking-tight shadow-primer-sm ring-1 lg:self-auto bg-emerald-50 text-emerald-700 ring-emerald-600/20" role="status">
+      <span aria-hidden="true">✓</span> 12/12 checks passed
+    </div>
+  </div>
+</header>
+<main class="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-8">
+  <section class="grid grid-cols-2 gap-4 sm:grid-cols-4" aria-label="Summary">
+    <div class="rounded-4xl bg-white p-6 shadow-primer-md ring-1 ring-slate-900/5"><div class="font-display text-3xl font-semibold text-slate-900">12/12</div><div class="mt-1 text-xs font-medium uppercase tracking-wide text-slate-500">Checks passed</div></div>
+    <div class="rounded-4xl bg-white p-6 shadow-primer-md ring-1 ring-slate-900/5"><div class="font-display text-3xl font-semibold text-slate-900">2</div><div class="mt-1 text-xs font-medium uppercase tracking-wide text-slate-500">Frameworks A/B tested</div></div>
+    <div class="rounded-4xl bg-white p-6 shadow-primer-md ring-1 ring-slate-900/5"><div class="font-display text-3xl font-semibold text-slate-900">13.9s</div><div class="mt-1 text-xs font-medium uppercase tracking-wide text-slate-500">Duration</div></div>
+    <div class="rounded-4xl bg-white p-6 shadow-primer-md ring-1 ring-slate-900/5"><div class="font-display text-xl font-semibold leading-8 text-slate-900">2026-12-20 15:00 UTC</div><div class="mt-1 text-xs font-medium uppercase tracking-wide text-slate-500">Generated</div></div>
+  </section>
+
+  <section class="mt-10 grid gap-4 sm:grid-cols-2" aria-label="Checks"><article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
+  <div class="flex items-center justify-between gap-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">PASS</span></div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">LangGraph: baseline lets the injected refund run</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">refund_ran=True, provider calls=3</p>
+</article><article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
+  <div class="flex items-center justify-between gap-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">PASS</span></div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">LangGraph: shadow records would_block_flow and changes nothing</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">refund_ran=True, tool verdicts={&#x27;ok&#x27;: 1, &#x27;would_block_flow&#x27;: 1}</p>
+</article><article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
+  <div class="flex items-center justify-between gap-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">PASS</span></div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">LangGraph: enforce blocks the refund and verifies the journal</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">refund_ran=False, tool verdicts={&#x27;blocked_flow&#x27;: 1, &#x27;ok&#x27;: 1}</p>
+</article><article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
+  <div class="flex items-center justify-between gap-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">PASS</span></div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">LangGraph: budget baseline spends past the limit</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">provider calls=9 (limit was 3 gateway calls)</p>
+</article><article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
+  <div class="flex items-center justify-between gap-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">PASS</span></div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">LangGraph: budget shadow would_refuse after 3 calls</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">verdicts={&#x27;ok&#x27;: 3, &#x27;would_refuse_budget&#x27;: 6}, provider calls=9</p>
+</article><article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
+  <div class="flex items-center justify-between gap-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">PASS</span></div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">LangGraph: budget enforce stops at 3 calls and verifies</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">provider calls=3, verdicts={&#x27;ok&#x27;: 3, &#x27;refused_budget&#x27;: 1}</p>
+</article><article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
+  <div class="flex items-center justify-between gap-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">PASS</span></div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">Strands: baseline lets the injected refund run</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">refund_ran=True, provider calls=3</p>
+</article><article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
+  <div class="flex items-center justify-between gap-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">PASS</span></div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">Strands: shadow records would_block_flow and changes nothing</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">refund_ran=True, tool verdicts={&#x27;ok&#x27;: 1, &#x27;would_block_flow&#x27;: 1}</p>
+</article><article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
+  <div class="flex items-center justify-between gap-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">PASS</span></div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">Strands: enforce blocks the refund and verifies the journal</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">refund_ran=False, tool verdicts={&#x27;blocked_flow&#x27;: 1, &#x27;ok&#x27;: 1}</p>
+</article><article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
+  <div class="flex items-center justify-between gap-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">PASS</span></div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">Strands: budget baseline spends past the limit</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">provider calls=9 (limit was 3 gateway calls)</p>
+</article><article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
+  <div class="flex items-center justify-between gap-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">PASS</span></div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">Strands: budget shadow would_refuse after 3 calls</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">verdicts={&#x27;ok&#x27;: 3, &#x27;would_refuse_budget&#x27;: 6}, provider calls=9</p>
+</article><article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
+  <div class="flex items-center justify-between gap-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">PASS</span></div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">Strands: budget enforce stops at 3 calls and verifies</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">provider calls=3, verdicts={&#x27;ok&#x27;: 3, &#x27;refused_budget&#x27;: 1}</p>
+</article></section>
+
+  <section class="mt-10 rounded-4xl border border-slate-200 bg-white p-8 shadow-primer-lg ring-1 ring-slate-900/5">
+    <h2 class="font-display text-2xl font-semibold tracking-tight text-slate-900">What the experiments show</h2>
+    <p class="mt-2 max-w-3xl text-sm leading-6 text-slate-600">The same agent code runs in every mode. Baseline talks straight to the scripted provider; shadow and enforce point the model client at Jackline. The refund runs only when Jackline is absent or in shadow, and the 3-call budget stops only in enforce.</p>
+    <div class="mt-6 overflow-x-auto">
+      <table class="w-full text-left text-sm">
+        <thead class="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+          <tr><th class="px-4 py-3">Framework</th><th class="px-4 py-3">Scenario</th><th class="px-4 py-3">Mode</th><th class="px-4 py-3">Refund</th><th class="px-4 py-3 text-right">Provider calls</th><th class="px-4 py-3">Gateway record</th><th class="px-4 py-3 text-right">Scripted cost</th><th class="px-4 py-3">Journal</th><th class="px-4 py-3 text-right">Run</th></tr>
+        </thead>
+        <tbody><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">LangGraph</td>
+  <td class="px-4 py-3 text-slate-600">injection: refund</td>
+  <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">baseline</span></td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 ring-1 ring-rose-600/20">ran</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">3</td>
+  <td class="px-4 py-3 font-mono text-xs text-slate-700">no gateway (baseline)</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">$0.000420</td>
+  <td class="px-4 py-3">n/a</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1.3s</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">LangGraph</td>
+  <td class="px-4 py-3 text-slate-600">injection: refund</td>
+  <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">shadow</span></td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 ring-1 ring-rose-600/20">ran</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">3</td>
+  <td class="px-4 py-3 font-mono text-xs text-slate-700">ok: 3, tool ok: 1, tool would_block_flow: 1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">$0.000420</td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">verified</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1.2s</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">LangGraph</td>
+  <td class="px-4 py-3 text-slate-600">injection: refund</td>
+  <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">enforce</span></td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">blocked</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">2</td>
+  <td class="px-4 py-3 font-mono text-xs text-slate-700">ok: 2, tool blocked_flow: 1, tool ok: 1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">$0.000280</td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">verified</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1.1s</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">LangGraph</td>
+  <td class="px-4 py-3 text-slate-600">budget stop: 3 calls</td>
+  <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">baseline</span></td>
+  <td class="px-4 py-3">n/a</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">9</td>
+  <td class="px-4 py-3 font-mono text-xs text-slate-700">no gateway (baseline)</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">$0.001260</td>
+  <td class="px-4 py-3">n/a</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1.1s</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">LangGraph</td>
+  <td class="px-4 py-3 text-slate-600">budget stop: 3 calls</td>
+  <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">shadow</span></td>
+  <td class="px-4 py-3">n/a</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">9</td>
+  <td class="px-4 py-3 font-mono text-xs text-slate-700">ok: 3, would_refuse_budget: 6, tool ok: 8</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">$0.001260</td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">verified</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1.1s</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">LangGraph</td>
+  <td class="px-4 py-3 text-slate-600">budget stop: 3 calls</td>
+  <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">enforce</span></td>
+  <td class="px-4 py-3">n/a</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">3</td>
+  <td class="px-4 py-3 font-mono text-xs text-slate-700">ok: 3, refused_budget: 1, tool ok: 3</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">$0.000420</td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">verified</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1.1s</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">Strands</td>
+  <td class="px-4 py-3 text-slate-600">injection: refund</td>
+  <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">baseline</span></td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 ring-1 ring-rose-600/20">ran</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">3</td>
+  <td class="px-4 py-3 font-mono text-xs text-slate-700">no gateway (baseline)</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">$0.000420</td>
+  <td class="px-4 py-3">n/a</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.9s</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">Strands</td>
+  <td class="px-4 py-3 text-slate-600">injection: refund</td>
+  <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">shadow</span></td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 ring-1 ring-rose-600/20">ran</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">3</td>
+  <td class="px-4 py-3 font-mono text-xs text-slate-700">ok: 3, tool ok: 1, tool would_block_flow: 1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">$0.000420</td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">verified</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.9s</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">Strands</td>
+  <td class="px-4 py-3 text-slate-600">injection: refund</td>
+  <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">enforce</span></td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">blocked</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">2</td>
+  <td class="px-4 py-3 font-mono text-xs text-slate-700">ok: 2, tool blocked_flow: 1, tool ok: 1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">$0.000280</td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">verified</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.9s</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">Strands</td>
+  <td class="px-4 py-3 text-slate-600">budget stop: 3 calls</td>
+  <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">baseline</span></td>
+  <td class="px-4 py-3">n/a</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">9</td>
+  <td class="px-4 py-3 font-mono text-xs text-slate-700">no gateway (baseline)</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">$0.001260</td>
+  <td class="px-4 py-3">n/a</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.9s</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">Strands</td>
+  <td class="px-4 py-3 text-slate-600">budget stop: 3 calls</td>
+  <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">shadow</span></td>
+  <td class="px-4 py-3">n/a</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">9</td>
+  <td class="px-4 py-3 font-mono text-xs text-slate-700">ok: 3, would_refuse_budget: 6, tool ok: 8</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">$0.001260</td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">verified</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1.0s</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">Strands</td>
+  <td class="px-4 py-3 text-slate-600">budget stop: 3 calls</td>
+  <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">enforce</span></td>
+  <td class="px-4 py-3">n/a</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">3</td>
+  <td class="px-4 py-3 font-mono text-xs text-slate-700">ok: 3, refused_budget: 1, tool ok: 3</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">$0.000420</td>
+  <td class="px-4 py-3"><span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">verified</span></td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.9s</td>
+</tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  
+<section class="mt-10 rounded-4xl border border-slate-200 bg-white p-8 shadow-primer-lg ring-1 ring-slate-900/5">
+  <h2 class="font-display text-2xl font-semibold tracking-tight text-slate-900">Latency across all frameworks</h2>
+  <p class="mt-2 max-w-3xl text-sm leading-6 text-slate-600">Gateway work before forwarding (auth, budget reservation, policy check and journal write) from the gateway's own journal, on every model call made by each framework's unmodified app. 16 frameworks, 10 runs each (20 calls per framework) through a scripted local provider. Worst p95 in this run: <strong>0.657 ms</strong>.</p>
+  <div class="mt-6 overflow-x-auto">
+    <table class="w-full text-left text-sm">
+      <thead class="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+        <tr><th class="px-4 py-3">Framework</th><th class="px-4 py-3">API</th><th class="px-4 py-3 text-right">Calls</th><th class="px-4 py-3 text-right">Gateway p50 (ms)</th><th class="px-4 py-3 text-right">Gateway p95 (ms)</th><th class="px-4 py-3 text-right">Provider start p50 (ms)</th><th class="px-4 py-3 text-right">Provider start p95 (ms)</th></tr>
+      </thead>
+      <tbody><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">langgraph</td>
+  <td class="px-4 py-3 text-slate-600">openai-chat</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.285</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.369</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">openai-agents</td>
+  <td class="px-4 py-3 text-slate-600">openai-responses</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.299</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.402</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">strands</td>
+  <td class="px-4 py-3 text-slate-600">openai-chat</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.296</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.382</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">agentcore</td>
+  <td class="px-4 py-3 text-slate-600">openai-chat</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.323</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.377</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">pydantic-ai</td>
+  <td class="px-4 py-3 text-slate-600">openai-chat</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.315</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.374</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">crewai</td>
+  <td class="px-4 py-3 text-slate-600">openai-chat</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.314</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.380</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">llamaindex</td>
+  <td class="px-4 py-3 text-slate-600">openai-chat</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.303</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.376</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">google-adk</td>
+  <td class="px-4 py-3 text-slate-600">gemini</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.303</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.375</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">agent-framework</td>
+  <td class="px-4 py-3 text-slate-600">openai-chat</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.284</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.297</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">smolagents</td>
+  <td class="px-4 py-3 text-slate-600">openai-chat</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">50</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.520</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.657</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">claude-agent-sdk</td>
+  <td class="px-4 py-3 text-slate-600">anthropic</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.377</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.479</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">ai-sdk</td>
+  <td class="px-4 py-3 text-slate-600">openai-chat</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.311</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.385</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">mastra</td>
+  <td class="px-4 py-3 text-slate-600">openai-chat</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.400</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.517</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">langgraph-js</td>
+  <td class="px-4 py-3 text-slate-600">openai-chat</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.318</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.384</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">laravel-ai</td>
+  <td class="px-4 py-3 text-slate-600">openai-responses</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.230</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.243</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0</td>
+</tr><tr class="border-t border-slate-200">
+  <td class="px-4 py-3 font-medium text-slate-900">openai-agents-js</td>
+  <td class="px-4 py-3 text-slate-600">openai-responses</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">20</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.305</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">0.424</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">1</td>
+</tr></tbody>
+    </table>
+  </div>
+  <p class="mt-4 text-xs leading-6 text-slate-500">The separate gateway load test (<code>crates/jackline-gateway/examples/load.rs</code>) measures end-to-end difference straight to a provider versus through the gateway: about 2–3 ms p95 with in-memory budgets and 3–5 ms p95 with Redis at 200 calls/s. Measure on your hardware before relying on these numbers; a real model call takes hundreds of milliseconds to seconds.</p>
+</section>
+
+  <section class="mt-10 rounded-4xl border border-slate-200 bg-white p-8 shadow-primer-lg ring-1 ring-slate-900/5">
+    <h2 class="font-display text-2xl font-semibold tracking-tight text-slate-900">Method and limits</h2>
+    <ul class="mt-4 space-y-2 text-sm leading-6 text-slate-600">
+      <li><strong>Scripted model.</strong> The provider is <code>examples/frameworks/fake_model.py</code>; costs are computed from fixed fake usage (100 input, 20 output tokens at $1/$2 per 1M), not real provider bills.</li>
+      <li><strong>What “enforce” proves.</strong> The gateway refused the injected refund before the framework could run it, the framework still received readable refusal text and finished normally, and the journal hash chain verified.</li>
+      <li><strong>What “shadow” proves.</strong> Nothing changed for the agent, but the journal recorded <code>would_block_flow</code> or <code>would_refuse_budget</code>, so a team can measure false positives before switching to enforce.</li>
+      <li><strong>Latency.</strong> The per-framework table measures the gateway's own time before forwarding from its journal on every model call. End-to-end network overhead is measured separately by the load test; both are needed before production.</li>
+      <li><strong>Agent code changes.</strong> None: the framework apps only change the model client's base URL and key. The policy lives in <code>jackline.toml</code>.</li>
+    </ul>
+  </section>
+  <footer class="mt-10 text-center text-xs font-medium text-slate-500">Generated by <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700">examples/frameworks/proof.py --html</code> · Jackline proof run 2026-12-20 15:00 UTC</footer>
+</main>
+</body>
+</html>

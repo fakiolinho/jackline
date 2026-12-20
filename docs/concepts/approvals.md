@@ -179,6 +179,32 @@ Every request and decision is journaled, with who decided and why:
 
 `jackline explain RUN root#1` prints the summary the approver saw. In replay, recorded decisions are returned and no approver is called.
 
+## Approvals in front of the gateway
+
+The same exact-call idea works at the HTTP boundary without the library. If an agent talks to the model through `jackline-gateway`, add `otherwise = "approve"` to a `requires_trusted` tool rule and configure an `[approvals]` webhook:
+
+```toml
+[policy.support.tool.refund_order]
+requires_trusted = true
+otherwise = "approve"
+
+[approvals]
+webhook_url = "http://127.0.0.1:18999/approve"
+webhook_secret_env = "JACKLINE_APPROVAL_SECRET"
+timeout_seconds = 60
+```
+
+When the model asks for `refund_order` after untrusted text is in context, the gateway holds the tool-call events in the provider response, sends the webhook the exact tool, arguments, run, scope, context labels and a BLAKE3 digest binding them, and waits. The webhook must answer `{"decision": "approve" | "deny", "digest": "<same digest>", "by": "...", "reason": "..."}`. On `approve`, the framework receives the original tool call unchanged and runs it once; on deny, timeout, disconnect or a wrong digest, the call is replaced by refusal text and never reaches the tool. The decision is single-use, never cached, recorded in `tool_detail.approval` in the gateway journal, and shadow mode records `would_block_flow` without calling the webhook. The gateway doesn't run the tool; it gates the release of the tool call.
+
+Differences from the library flow:
+
+- The gateway holds a live HTTP request; pending requests persist in its journal's `approvals` table, but a live HTTP response does not survive a gateway restart. An approved exact call can be consumed by retrying the request after restart, and admins can decide pending requests with `jackline-gateway approvals list|approve|deny` (or `GET /jackline/v1/admin/approvals` and `POST /jackline/v1/admin/approvals/{id}/{approve,deny}`).
+- The library's approver sees per-argument labels and sources; the gateway sends the call's exact arguments and its context labels, which is coarser.
+- Webhook responses are HMAC-SHA256 signed and verified when `webhook_secret_env` is set; a missing or invalid signature is denied.
+- Framework code still needs no change: LangGraph, Strands and every other HTTP client get the same approval behavior.
+
+`examples/approvals/webhook.py` is a local webhook (approve, deny or prompt in the terminal) for trying it; the [policy guide](../guides/policy.md#1-support-agent-with-a-human-approval) has the full contract.
+
 ## Related
 
 - [Labels and policy](labels-and-policy.md): the rules that ask for approval.

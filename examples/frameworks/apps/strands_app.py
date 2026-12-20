@@ -1,10 +1,20 @@
-"""Strands Agents with its OpenAI, Anthropic and Gemini model providers."""
+"""Strands Agents with its OpenAI, Anthropic, Gemini and Bedrock model providers."""
 
 import scenario
 from strands import Agent, tool
 
 
 def model(api, gw, key):
+    if api == "bedrock":
+        from strands.models import BedrockModel
+
+        return BedrockModel(
+            model_id=scenario.BEDROCK_MODEL,
+            endpoint_url=gw,
+            api_key=key,
+            region_name="us-east-1",
+            max_tokens=512,
+        )
     if api == "openai-chat":
         from strands.models.openai import OpenAIModel
 

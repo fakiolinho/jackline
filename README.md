@@ -122,13 +122,15 @@ Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py`,
 
 - **Budgets:** hard budgets on nested scopes (platform, organisation, store, conversation), shared across gateways through Redis.
 - **Shadow mode:** a report of what enforcing would have broken.
-- **Tool and data-flow policy:** checks on every tool call before the client sees it.
+- **Tool and data-flow policy:** checks on every tool call before the client sees it, with one clear native TOML model ([writing policies](docs/guides/policy.md)). `otherwise = "approve"` holds a tool call while an approval webhook decides that exact call.
 - **A journal you can keep under GDPR:** hashes by default; full payloads only where you choose, redacted first; retention and erasure.
 - **Replay:** recorded runs served back for offline tests.
 - **Post-quantum egress:** prefers hybrid post-quantum key exchange (X25519MLKEM768) with providers, records the key exchange of every call in the journal, can refuse calls that aren't post-quantum, and exports the evidence for an auditor (`evidence export`).
 - **Tripwires and kill switch:** `[tripwires]` auto-suspends a key on an unapproved model or a burn-rate spike; `[admin]` + `jackline-gateway kill` freeze the gateway or suspend one key, persisted in the journal.
 - **Upstream brake hooks:** optional OpenAI spend-limit and Anthropic API-key deactivation calls on freeze/suspend, restoring the previous setting on unfreeze/resume.
+- **Observability:** optional `[otel]` OTLP/HTTP export sends one span and structured logs per call (and tool-call events) to your collector; `jackline-gateway report --run RUN` gives a rich post-run timeline with model/tool latency, approvals and an attention list for dangers.
 - **Safety tour and UI report:** `python examples/safety_tour.py --html target/safety-report.html` checks the gateway controls and Poppy approvals locally and writes a readable Tailwind CSS report.
+- **Framework proof and latency:** `python examples/frameworks/proof.py --html target/framework-proof.html` runs the same LangGraph and Strands agents baseline, in shadow and in enforce, including a budget-stop scenario; `python examples/frameworks/run.py --latency=10` measures gateway overhead across every framework. See the [framework guide](docs/guides/frameworks.md) and one-command [LangGraph](examples/quickstarts/langgraph) and [Strands](examples/quickstarts/strands) starters.
 
 It can't stop a tool's side effect from repeating after a crash, because the tools run in the agent's process; the library does that. See the [guide](https://fakiolinho.github.io/jackline/guides/gateway/) and the [spec](docs/spec/gateway.md).
 

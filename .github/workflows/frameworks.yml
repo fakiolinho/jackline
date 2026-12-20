@@ -12,6 +12,7 @@ on:
     paths:
       - crates/jackline-gateway/**
       - examples/frameworks/**
+      - examples/quickstarts/**
       - .github/workflows/frameworks.yml
   schedule:
     - cron: "41 6 * * 3"
@@ -104,3 +105,31 @@ jobs:
           else
             python3 examples/frameworks/run.py "$FRAMEWORK"
           fi
+
+  proof:
+    name: Framework proof and quickstarts
+    needs: gateway
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: gateway
+          path: bin
+      - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          version: "0.13.1" # pinned: resolving "latest" can time out
+      - name: Standalone proof report
+        env:
+          JACKLINE_GATEWAY: ${{ github.workspace }}/bin/jackline-gateway
+        run: |
+          chmod +x bin/jackline-gateway
+          python3 examples/frameworks/proof.py --json proof.json --html proof.html
+      - name: One-command LangGraph starter
+        env:
+          JACKLINE_GATEWAY: ${{ github.workspace }}/bin/jackline-gateway
+        run: examples/quickstarts/langgraph/run.sh
+      - name: One-command Strands starter
+        env:
+          JACKLINE_GATEWAY: ${{ github.workspace }}/bin/jackline-gateway
+        run: examples/quickstarts/strands/run.sh

@@ -134,6 +134,30 @@ pub struct BrakeRow {
     pub applied_ms: u64,
 }
 
+/// A tool-call approval request and its decision, persisted so it survives a
+/// gateway restart. `id` is the public request id (the digest's first 16 hex
+/// characters); `row_id` is the journal's own key.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalRow {
+    pub row_id: i64,
+    pub id: String,
+    pub digest: String,
+    pub run_id: String,
+    pub scope: String,
+    pub tool: String,
+    pub arguments: serde_json::Value,
+    pub reason: String,
+    pub labels: Vec<String>,
+    pub requested_at_ms: u64,
+    pub expires_at_ms: u64,
+    /// `pending`, `approved`, `denied`, `timed_out` or `error`.
+    pub status: String,
+    pub by: Option<String>,
+    pub decision_reason: Option<String>,
+    pub decided_at_ms: Option<u64>,
+    pub consumed_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Row {
     pub id: i64,
@@ -144,6 +168,7 @@ pub struct Row {
     pub scope: String,
     pub endpoint: String,
     pub model: Option<String>,
+    pub stream: bool,
     pub mode: String,
     pub verdict: String,
     /// The stable id of the gateway key that made the call.
@@ -162,6 +187,7 @@ pub struct Row {
     pub detail: Option<String>,
     /// Every checked tool call, as JSON.
     pub tool_detail: Option<String>,
+    pub note: Option<String>,
     /// Personal data replaced before this call's payloads were stored.
     pub redactions: u64,
     pub upstream_host: Option<String>,
@@ -201,6 +227,29 @@ impl Problem {
             message,
         }
     }
+}
+
+fn approval_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
+    let arguments: String = r.get(6)?;
+    let labels: String = r.get(8)?;
+    Ok(ApprovalRow {
+        row_id: r.get(0)?,
+        id: r.get(1)?,
+        digest: r.get(2)?,
+        run_id: r.get(3)?,
+        scope: r.get(4)?,
+        tool: r.get(5)?,
+        arguments: serde_json::from_str(&arguments).unwrap_or(serde_json::Value::Null),
+        reason: r.get(7)?,
+        labels: serde_json::from_str(&labels).unwrap_or_default(),
+        requested_at_ms: r.get::<_, i64>(9)? as u64,
+        expires_at_ms: r.get::<_, i64>(10)? as u64,
+        status: r.get(11)?,
+        by: r.get(12)?,
+        decision_reason: r.get(13)?,
+        decided_at_ms: r.get::<_, Option<i64>>(14)?.map(|v| v as u64),
+        consumed_ms: r.get::<_, Option<i64>>(15)?.map(|v| v as u64),
+    })
 }
 
 impl Journal {
@@ -329,7 +378,27 @@ impl Journal {
                 sources     TEXT    NOT NULL,
                 applied_ms  INTEGER NOT NULL,
                 PRIMARY KEY (provider, target)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS approvals (
+                row_id          INTEGER PRIMARY KEY,
+                id              TEXT    NOT NULL,
+                digest          TEXT    NOT NULL,
+                run_id          TEXT    NOT NULL,
+                scope           TEXT    NOT NULL,
+                tool            TEXT    NOT NULL,
+                arguments       TEXT    NOT NULL,
+                reason          TEXT    NOT NULL,
+                labels          TEXT    NOT NULL,
+                requested_at_ms INTEGER NOT NULL,
+                expires_at_ms   INTEGER NOT NULL,
+                status          TEXT    NOT NULL,
+                by              TEXT,
+                decision_reason TEXT,
+                decided_at_ms   INTEGER,
+                consumed_ms     INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS approvals_digest ON approvals (digest, row_id);
+             CREATE INDEX IF NOT EXISTS approvals_status ON approvals (status, row_id);",
         )?;
         conn.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('format', ?1)",
@@ -514,7 +583,7 @@ impl Journal {
                 reserved_micros, cost_micros, estimated, input_tokens, cached_tokens, output_tokens,
                 status, overhead_us, ttfb_ms, tool_verdict, detail, tool_detail,
                 (SELECT COALESCE(SUM(redactions), 0) FROM payloads p WHERE p.call_id = calls.id),
-                {later}, hash
+                {later}, hash, stream, note
              FROM calls WHERE started_ms >= ?1 AND started_ms < ?2 ORDER BY id"
         ))?;
         let rows = stmt.query_map(params![from_ms as i64, to_ms as i64], |r| {
@@ -548,6 +617,8 @@ impl Journal {
                 egress: r.get(26)?,
                 key_id: r.get(27)?,
                 hash: r.get(28)?,
+                stream: r.get::<_, Option<bool>>(29)?.unwrap_or(false),
+                note: r.get(30)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -880,6 +951,197 @@ impl Journal {
         let mut stmt = conn.prepare("SELECT source, label FROM run_labels WHERE run_id = ?1")?;
         let rows = stmt.query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Persist a new pending approval request.
+    pub fn create_approval(&self, req: &crate::approvals::ApprovalRequest) -> Result<ApprovalRow> {
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute(
+            "INSERT INTO approvals
+                (id, digest, run_id, scope, tool, arguments, reason, labels,
+                 requested_at_ms, expires_at_ms, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending')",
+            params![
+                req.id,
+                req.digest,
+                req.run_id,
+                req.scope,
+                req.tool,
+                req.arguments.to_string(),
+                req.reason,
+                serde_json::to_string(&req.labels).unwrap_or_else(|_| "[]".into()),
+                req.requested_at_ms as i64,
+                req.expires_at_ms as i64,
+            ],
+        )?;
+        let row_id = conn.last_insert_rowid();
+        drop(conn);
+        self.approval_by_row_id(row_id)?
+            .ok_or_else(|| anyhow::anyhow!("approval row {row_id} disappeared"))
+    }
+
+    /// The latest unconsumed approval for an exact call digest that hasn't
+    /// expired. Pending, approved and denied rows all count: an approval
+    /// waiting for a human survives a restart, and an unconsumed approval can
+    /// be picked up by the retry of the same call.
+    pub fn active_approval(&self, digest: &str, now_ms: u64) -> Result<Option<ApprovalRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT row_id, id, digest, run_id, scope, tool, arguments, reason, labels,
+                    requested_at_ms, expires_at_ms, status, by, decision_reason,
+                    decided_at_ms, consumed_ms
+             FROM approvals
+             WHERE digest = ?1 AND consumed_ms IS NULL AND expires_at_ms > ?2
+               AND status IN ('pending', 'approved', 'denied')
+             ORDER BY row_id DESC LIMIT 1",
+        )?;
+        let row = stmt
+            .query_row(params![digest, now_ms as i64], approval_row)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn approval_by_row_id(&self, row_id: i64) -> Result<Option<ApprovalRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT row_id, id, digest, run_id, scope, tool, arguments, reason, labels,
+                    requested_at_ms, expires_at_ms, status, by, decision_reason,
+                    decided_at_ms, consumed_ms
+             FROM approvals WHERE row_id = ?1",
+        )?;
+        Ok(stmt.query_row(params![row_id], approval_row).optional()?)
+    }
+
+    /// Mark pending requests past their expiry as timed out.
+    pub fn expire_pending_approvals(&self, now_ms: u64) -> Result<usize> {
+        let conn = self.conn.lock().expect("journal lock");
+        let n = conn.execute(
+            "UPDATE approvals SET status = 'timed_out', decided_at_ms = expires_at_ms
+             WHERE status = 'pending' AND expires_at_ms <= ?1",
+            params![now_ms as i64],
+        )?;
+        Ok(n)
+    }
+
+    /// Every approval request a run has made, in order.
+    pub fn approvals_for_run(&self, run_id: &str) -> Result<Vec<ApprovalRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT row_id, id, digest, run_id, scope, tool, arguments, reason, labels,
+                    requested_at_ms, expires_at_ms, status, by, decision_reason,
+                    decided_at_ms, consumed_ms
+             FROM approvals WHERE run_id = ?1 ORDER BY row_id",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id], approval_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Pending approvals, newest first, plus recent decided ones.
+    pub fn list_approvals(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<(Vec<ApprovalRow>, Vec<ApprovalRow>)> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT row_id, id, digest, run_id, scope, tool, arguments, reason, labels,
+                    requested_at_ms, expires_at_ms, status, by, decision_reason,
+                    decided_at_ms, consumed_ms
+             FROM approvals WHERE status = 'pending' AND consumed_ms IS NULL
+             ORDER BY row_id DESC LIMIT ?1",
+        )?;
+        let pending = stmt
+            .query_map(params![limit as i64], approval_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stmt = conn.prepare(
+            "SELECT row_id, id, digest, run_id, scope, tool, arguments, reason, labels,
+                    requested_at_ms, expires_at_ms, status, by, decision_reason,
+                    decided_at_ms, consumed_ms
+             FROM approvals WHERE status != 'pending' OR consumed_ms IS NOT NULL
+             ORDER BY row_id DESC LIMIT ?1",
+        )?;
+        let recent = stmt
+            .query_map(params![limit as i64], approval_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let _ = now_ms;
+        Ok((pending, recent))
+    }
+
+    /// Mark a pending approval approved or denied. Returns false if it was
+    /// already decided.
+    pub fn set_approval_decision(
+        &self,
+        row_id: i64,
+        status: &str,
+        by: Option<&str>,
+        reason: Option<&str>,
+        at_ms: u64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("journal lock");
+        let n = conn.execute(
+            "UPDATE approvals SET status = ?1, by = ?2, decision_reason = ?3, decided_at_ms = ?4
+             WHERE row_id = ?5 AND status = 'pending'",
+            params![status, by, reason, at_ms as i64, row_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Admin decision by the public request id. Only a pending row can be
+    /// decided; an already decided row returns None.
+    pub fn decide_approval(
+        &self,
+        request_id: &str,
+        status: &str,
+        by: &str,
+        reason: Option<&str>,
+        at_ms: u64,
+    ) -> Result<Option<ApprovalRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let row_id: Option<i64> = conn
+            .query_row(
+                "SELECT row_id FROM approvals
+                 WHERE id = ?1 AND status = 'pending' AND consumed_ms IS NULL
+                   AND expires_at_ms > ?2
+                 ORDER BY row_id DESC LIMIT 1",
+                params![request_id, at_ms as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(row_id) = row_id else {
+            return Ok(None);
+        };
+        conn.execute(
+            "UPDATE approvals SET status = ?1, by = ?2, decision_reason = ?3, decided_at_ms = ?4
+             WHERE row_id = ?5 AND status = 'pending'",
+            params![status, by, reason, at_ms as i64, row_id],
+        )?;
+        drop(conn);
+        self.approval_by_row_id(row_id)
+    }
+
+    /// Mark an approved row as used. Atomic, so two retries of the same call
+    /// can't both consume one approval.
+    pub fn consume_approval(&self, row_id: i64, at_ms: u64) -> Result<bool> {
+        let conn = self.conn.lock().expect("journal lock");
+        let n = conn.execute(
+            "UPDATE approvals SET consumed_ms = ?1
+             WHERE row_id = ?2 AND status = 'approved' AND consumed_ms IS NULL",
+            params![at_ms as i64, row_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Mark a pending row timed out if no one decided it.
+    pub fn expire_approval(&self, row_id: i64, at_ms: u64) -> Result<bool> {
+        let conn = self.conn.lock().expect("journal lock");
+        let n = conn.execute(
+            "UPDATE approvals SET status = 'timed_out', decided_at_ms = ?1
+             WHERE row_id = ?2 AND status = 'pending'",
+            params![at_ms as i64, row_id],
+        )?;
+        Ok(n > 0)
     }
 
     /// The tool call ids this gateway sent to the client in a run's responses.

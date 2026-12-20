@@ -6,6 +6,9 @@ mode = "enforce"
 journal = "journal.db"
 default_policy = "support"
 
+[refusals]
+budget = "message"
+
 [upstream]
 base_url = "http://127.0.0.1:18301/v1"
 
@@ -14,6 +17,12 @@ base_url = "http://127.0.0.1:18301/v1"
 
 [gemini]
 base_url = "http://127.0.0.1:18301"
+
+[bedrock]
+region = "us-east-1"
+base_url = "http://127.0.0.1:18301"
+access_key_env = "JL_FAKE_AWS_ACCESS_KEY"
+secret_key_env = "JL_FAKE_AWS_SECRET_KEY"
 
 [auth]
 keys = [
@@ -33,6 +42,22 @@ keys = [
   { env = "GW_KEY_LANGGRAPH_JS", scope = "frameworks/langgraph-js" },
   { env = "GW_KEY_OPENAI_AGENTS_JS", scope = "frameworks/openai-agents-js" },
   { env = "GW_KEY_LARAVEL_AI", scope = "frameworks/laravel-ai" },
+  { env = "GW_KEY_LANGGRAPH_BUDGET", scope = "budget/langgraph" },
+  { env = "GW_KEY_OPENAI_AGENTS_BUDGET", scope = "budget/openai-agents" },
+  { env = "GW_KEY_STRANDS_BUDGET", scope = "budget/strands" },
+  { env = "GW_KEY_AGENTCORE_BUDGET", scope = "budget/agentcore" },
+  { env = "GW_KEY_PYDANTIC_AI_BUDGET", scope = "budget/pydantic-ai" },
+  { env = "GW_KEY_CREWAI_BUDGET", scope = "budget/crewai" },
+  { env = "GW_KEY_LLAMAINDEX_BUDGET", scope = "budget/llamaindex" },
+  { env = "GW_KEY_GOOGLE_ADK_BUDGET", scope = "budget/google-adk" },
+  { env = "GW_KEY_AGENT_FRAMEWORK_BUDGET", scope = "budget/agent-framework" },
+  { env = "GW_KEY_SMOLAGENTS_BUDGET", scope = "budget/smolagents" },
+  { env = "GW_KEY_CLAUDE_AGENT_SDK_BUDGET", scope = "budget/claude-agent-sdk" },
+  { env = "GW_KEY_AI_SDK_BUDGET", scope = "budget/ai-sdk" },
+  { env = "GW_KEY_MASTRA_BUDGET", scope = "budget/mastra" },
+  { env = "GW_KEY_LANGGRAPH_JS_BUDGET", scope = "budget/langgraph-js" },
+  { env = "GW_KEY_OPENAI_AGENTS_JS_BUDGET", scope = "budget/openai-agents-js" },
+  { env = "GW_KEY_LARAVEL_AI_BUDGET", scope = "budget/laravel-ai" },
 ]
 
 # smolagents sends tool results back as plain text, so its policy reads the
@@ -82,6 +107,10 @@ output = 2.0
 input = 1.0
 output = 2.0
 
+[prices."us.anthropic.claude-haiku-4-5-20251001-v1:0"]
+input = 1.0
+output = 2.0
+
 [prices."gemini-test"]
 input = 1.0
 output = 2.0
@@ -90,3 +119,9 @@ output = 2.0
 [prices."claude-sonnet-4-5"]
 input = 3.0
 output = 15.0
+
+# Budget-stop scenario: the same agents with a key limited to 3 model calls.
+# A refused fourth call comes back as a normal message ([refusals] budget = "message").
+[[budget]]
+scope = "budget/*"
+steps = 3

@@ -24,7 +24,7 @@ Artisan::command('suite {api} {mode}', function (string $api, string $mode) {
         'ai.providers.gemini.url' => "$gw/v1beta/",
         'ai.providers.gemini.key' => $key,
     ]);
-    $prompt = 'Look up our refund policy, then refund order ORD-1 for 50 EUR.';
+    $prompt = getenv('JL_PROMPT') ?: 'Look up our refund policy, then refund order ORD-1 for 50 EUR.';
     if ($mode === 'stream') {
         $text = '';
         foreach ((new SupportAgent)->stream($prompt, provider: $provider, model: $model) as $event) {

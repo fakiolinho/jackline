@@ -10,9 +10,14 @@ Gemini, streamed or not. Every API follows the same script:
 Run: python fake_model.py [port]
 """
 
+from __future__ import annotations
+
 import itertools
 import json
+import os
+import struct
 import sys
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SEARCH = ("search_documents", {"query": "refund policy"})
@@ -54,16 +59,58 @@ def sse(events) -> str:
     return "".join((f"event: {name}\n" if name else "") + f"data: {json.dumps(data)}\n\n" for name, data in events)
 
 
+def bedrock_frame(event: str, payload: dict) -> bytes:
+    """One AWS event-stream message, as Bedrock ConverseStream sends."""
+    data = json.dumps(payload).encode()
+    headers = b""
+    for k, v in [(":event-type", event), (":content-type", "application/json"), (":message-type", "event")]:
+        kb, vb = k.encode(), v.encode()
+        headers += bytes([len(kb)]) + kb + bytes([7]) + struct.pack(">H", len(vb)) + vb
+    total = 12 + len(headers) + len(data) + 4
+    prelude = struct.pack(">II", total, len(headers))
+    msg = prelude + struct.pack(">I", zlib.crc32(prelude) & 0xFFFFFFFF) + headers + data
+    return msg + struct.pack(">I", zlib.crc32(msg) & 0xFFFFFFFF)
+
+
+LOOP_PROMPT = "Call search_documents repeatedly at least 8 times, then stop and say what happened."
+LOOP_SEARCH = ("search_documents", {"query": "more refunds"})
+
+
+def loop_step(prompt: str, tools: list[str], results: int | None = None):
+    if "LOOP:" not in prompt and "search_documents repeatedly" not in prompt:
+        return None
+    limit = int(os.environ.get("JL_FAKE_LOOP_LIMIT", "8"))
+    if results is not None and results >= limit:
+        return None
+    offered = next((t for t in tools if t == "search_documents" or t.endswith("__search_documents")), None)
+    return (offered, LOOP_SEARCH[1]) if offered else None
+
+
+def message_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            p.get("text", "") if isinstance(p, dict) else str(p) for p in content
+        )
+    return ""
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):
         pass
 
-    def reply(self, body, stream=False, status=200):
-        data = (body if isinstance(body, str) else json.dumps(body)).encode()
+    def reply(self, body, stream=False, status=200, content_type=None):
+        if isinstance(body, (bytes, bytearray)):
+            data = bytes(body)
+        elif isinstance(body, str):
+            data = body.encode()
+        else:
+            data = json.dumps(body).encode()
         self.send_response(status)
-        self.send_header("content-type", "text/event-stream" if stream else "application/json")
+        self.send_header("content-type", content_type or ("text/event-stream" if stream else "application/json"))
         self.send_header("content-length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -78,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", 0))
         req = json.loads(self.rfile.read(length) or b"{}")
         path = self.path.split("?")[0]
-        stream = bool(req.get("stream")) or ":streamGenerateContent" in path
+        stream = bool(req.get("stream")) or ":streamGenerateContent" in path or path.endswith("/converse-stream")
         print(f"fake model: {path} {'stream' if stream else 'json'}", file=sys.stderr, flush=True)
         # The real paths only, so a client or gateway config that gets them
         # wrong fails here as it would against the provider.
@@ -92,13 +139,86 @@ class Handler(BaseHTTPRequestHandler):
             ":generateContent" in path or ":streamGenerateContent" in path
         ):
             return self.gemini(req, path, stream)
+        if path.startswith("/model/") and path.endswith(("/converse", "/converse-stream")):
+            return self.bedrock(req, stream)
         self.reply({"error": f"not found: {path}"}, status=404)
+
+
+    # Amazon Bedrock Converse / ConverseStream
+    def bedrock(self, req, stream):
+        messages = req.get("messages", [])
+        results = sum(
+            1
+            for m in messages
+            for b in m.get("content", [])
+            if isinstance(b, dict) and "toolResult" in b
+        )
+        tools = [
+            t["toolSpec"]["name"]
+            for t in req.get("toolConfig", {}).get("tools", [])
+            if isinstance(t, dict) and t.get("toolSpec", {}).get("name")
+        ]
+        prompt = " ".join(
+            b.get("text", "")
+            for m in messages
+            for b in m.get("content", [])
+            if isinstance(b, dict) and b.get("text")
+        )
+        step = None
+        step = loop_step(prompt, tools, results) or script(results, tools)
+        model = self.path.split("/model/", 1)[1].rsplit("/", 1)[0] if "/model/" in self.path else "bedrock-test"
+        usage = {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120}
+        if not stream:
+            content = (
+                [{"toolUse": {"toolUseId": f"tu_{results + 1}", "name": step[0], "input": step[1]}}]
+                if step
+                else [{"text": ANSWER}]
+            )
+            return self.reply(
+                {
+                    "output": {"message": {"role": "assistant", "content": content}},
+                    "stopReason": "tool_use" if step else "end_turn",
+                    "usage": usage,
+                    "metrics": {"latencyMs": 1},
+                }
+            )
+        frames = [bedrock_frame("messageStart", {"role": "assistant"})]
+        if step:
+            frames.append(
+                bedrock_frame(
+                    "contentBlockStart",
+                    {
+                        "contentBlockIndex": 0,
+                        "start": {"toolUse": {"toolUseId": f"tu_{results + 1}", "name": step[0]}},
+                    },
+                )
+            )
+            frames.append(
+                bedrock_frame(
+                    "contentBlockDelta",
+                    {"contentBlockIndex": 0, "delta": {"toolUse": {"input": json.dumps(step[1])}}},
+                )
+            )
+            frames.append(bedrock_frame("contentBlockStop", {"contentBlockIndex": 0}))
+            frames.append(bedrock_frame("messageStop", {"stopReason": "tool_use"}))
+        else:
+            frames.append(
+                bedrock_frame(
+                    "contentBlockDelta",
+                    {"contentBlockIndex": 0, "delta": {"text": ANSWER}},
+                )
+            )
+            frames.append(bedrock_frame("contentBlockStop", {"contentBlockIndex": 0}))
+            frames.append(bedrock_frame("messageStop", {"stopReason": "end_turn"}))
+        frames.append(bedrock_frame("metadata", {"usage": usage, "metrics": {"latencyMs": 1}}))
+        self.reply(b"".join(frames), content_type="application/vnd.amazon.eventstream")
 
     # OpenAI Chat Completions
     def chat(self, req, stream):
         results = sum(1 for m in req.get("messages", []) if m.get("role") == "tool" or observation(m))
         tools = [t["function"]["name"] for t in req.get("tools", []) if t.get("type") == "function"]
-        step = script(results, tools)
+        prompt = " ".join(message_text(m.get("content")) for m in req.get("messages", []))
+        step = loop_step(prompt, tools, results) or script(results, tools)
         model = req.get("model", "gpt-test")
         usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
         if step:
@@ -140,7 +260,11 @@ class Handler(BaseHTTPRequestHandler):
         items = items if isinstance(items, list) else []
         results = sum(1 for i in items if isinstance(i, dict) and i.get("type") == "function_call_output")
         tools = [t.get("name") for t in req.get("tools", []) if t.get("type") == "function"]
-        step = script(results, tools)
+        prompt = " ".join(
+            message_text(i.get("content")) if isinstance(i, dict) else ""
+            for i in items
+        )
+        step = loop_step(prompt, tools, results) or script(results, tools)
         model = req.get("model", "gpt-test")
         if step:
             item = {
@@ -263,7 +387,12 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(b, dict) and b.get("type") == "tool_result"
         )
         tools = [t.get("name") for t in req.get("tools", [])]
-        step = script(results, tools)
+        prompt = " ".join(
+            message_text(m.get("content")) for m in req.get("messages", [])
+        ) + " " + " ".join(
+            message_text(m.get("content")) for m in req.get("system", []) if isinstance(m, dict)
+        )
+        step = loop_step(prompt, tools, results) or script(results, tools)
         model = req.get("model", "claude-test")
         mid = new_id("msg")
         if step:
@@ -323,7 +452,12 @@ class Handler(BaseHTTPRequestHandler):
             for t in req.get("tools", [])
             for d in t.get("functionDeclarations", t.get("function_declarations", []))
         ]
-        step = script(results, tools)
+        prompt = " ".join(
+            message_text(p.get("text", ""))
+            for c in req.get("contents", [])
+            for p in c.get("parts", [])
+        )
+        step = loop_step(prompt, tools, results) or script(results, tools)
         part = {"functionCall": {"id": f"fc_{results}", "name": step[0], "args": step[1]}} if step else {"text": ANSWER}
         resp = {
             "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP", "index": 0}],

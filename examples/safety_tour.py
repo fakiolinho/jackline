@@ -515,16 +515,14 @@ def render_html(results: list[tuple[str, bool, str]], notes: list[str], duration
             state = "ok"
             mark = "✓"
             label = "PASS"
-            edge = "border-emerald-500"
             badge = "text-emerald-700 bg-emerald-50 ring-emerald-600/20"
         else:
             state = "fail"
             mark = "✕"
             label = "FAIL"
-            edge = "border-rose-500"
             badge = "text-rose-700 bg-rose-50 ring-rose-600/20"
         cards.append(
-            f'''<article class="check rounded-4xl border-l-4 {edge} bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5" data-state="{state}">
+            f'''<article class="check rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5" data-state="{state}">
   <div class="flex flex-wrap items-center justify-between gap-3">
     <span class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold tracking-tight ring-1 {badge}">
       <span aria-hidden="true">{mark}</span> {label}
@@ -639,7 +637,7 @@ def main() -> int:
     NOTES.clear()
     started = time.monotonic()
 
-    print("Jackline safety tour — local, no API keys or network\n")
+    print("Jackline safety tour: local, no API keys or network\n")
     results: list[tuple[str, bool, str]] = []
     with tempfile.TemporaryDirectory(prefix="jackline-tour-") as tmp:
         providers = FakeProviders()

@@ -17,6 +17,10 @@ pub enum Endpoint {
     /// Google's Gemini API (`/v1beta/models/{model}:generateContent` and
     /// `:streamGenerateContent`).
     Gemini,
+    /// Amazon Bedrock's Converse API (`/model/{modelId}/converse` and
+    /// `/converse-stream`). InvokeModel and InvokeModelWithResponseStream
+    /// are recorded as `BedrockInvoke`.
+    Bedrock,
     /// Anything else under `/v1`: forwarded and journaled, not priced.
     Other,
 }
@@ -29,6 +33,7 @@ impl Endpoint {
             "/v1/embeddings" => Endpoint::Embeddings,
             "/v1/messages" => Endpoint::Messages,
             p if gemini_call(p).is_some() => Endpoint::Gemini,
+            p if bedrock_call(p).is_some() => Endpoint::Bedrock,
             _ => Endpoint::Other,
         }
     }
@@ -40,6 +45,7 @@ impl Endpoint {
             Endpoint::Embeddings => "embeddings",
             Endpoint::Messages => "messages",
             Endpoint::Gemini => "gemini",
+            Endpoint::Bedrock => "bedrock",
             Endpoint::Other => "other",
         }
     }
@@ -61,6 +67,51 @@ pub fn gemini_call(path: &str) -> Option<(String, bool)> {
         "streamGenerateContent" => Some((model.to_string(), true)),
         _ => None,
     }
+}
+
+/// A Bedrock Converse path: `/model/{modelId}/converse` or
+/// `/model/{modelId}/converse-stream` gives the model and whether it streams.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BedrockCall {
+    pub model: String,
+    pub stream: bool,
+}
+
+pub fn bedrock_call(path: &str) -> Option<BedrockCall> {
+    let rest = path.strip_prefix("/model/")?;
+    let (encoded, action) = rest.rsplit_once('/')?;
+    if encoded.is_empty() || encoded.contains('/') {
+        return None;
+    }
+    let stream = match action {
+        "converse" => false,
+        "converse-stream" => true,
+        _ => return None,
+    };
+    Some(BedrockCall {
+        model: percent_decode(encoded),
+        stream,
+    })
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A bound on the input tokens of a request, without a tokenizer.
@@ -223,6 +274,18 @@ pub fn usage_from(endpoint: Endpoint, usage: &Value) -> Option<Usage> {
                 cache_read_tokens: cached,
             })
         }
+        // Bedrock Converse reports cache reads and writes apart from
+        // `inputTokens` (like Anthropic's Messages API).
+        Endpoint::Bedrock => {
+            let input = n(usage.get("inputTokens")?)?;
+            let cached = usage.get("cacheReadInputTokens").and_then(n).unwrap_or(0);
+            Some(Usage {
+                input_tokens: input,
+                output_tokens: n(usage.get("outputTokens")?)?,
+                cache_write_tokens: usage.get("cacheWriteInputTokens").and_then(n).unwrap_or(0),
+                cache_read_tokens: cached,
+            })
+        }
         Endpoint::Other => None,
     }
 }
@@ -241,6 +304,8 @@ pub fn usage_from(endpoint: Endpoint, usage: &Value) -> Option<Usage> {
 #[derive(Debug)]
 pub struct StreamWatcher {
     endpoint: Endpoint,
+    /// Bedrock ConverseStream uses AWS event-stream framing, not SSE.
+    bedrock_stream: bool,
     buf: Vec<u8>,
     pub usage: Option<Value>,
     /// `completed`, `incomplete` or `failed`, from the final event.
@@ -254,6 +319,7 @@ impl StreamWatcher {
     pub fn new(endpoint: Endpoint) -> Self {
         StreamWatcher {
             endpoint,
+            bedrock_stream: false,
             buf: Vec::new(),
             usage: None,
             final_status: None,
@@ -261,8 +327,19 @@ impl StreamWatcher {
         }
     }
 
+    /// A watcher for Bedrock ConverseStream's AWS event-stream frames.
+    pub fn bedrock_stream() -> Self {
+        let mut w = StreamWatcher::new(Endpoint::Bedrock);
+        w.bedrock_stream = true;
+        w
+    }
+
     pub fn feed(&mut self, chunk: &[u8]) {
         self.buf.extend_from_slice(chunk);
+        if self.bedrock_stream {
+            self.feed_bedrock();
+            return;
+        }
         while let Some(end) = find_event_end(&self.buf) {
             let event: Vec<u8> = self.buf.drain(..end.1).collect();
             self.event(&event[..end.0]);
@@ -270,6 +347,44 @@ impl StreamWatcher {
         if self.buf.len() > MAX_EVENT_BYTES {
             // An event this large isn't one we need; stop buffering it.
             self.buf.clear();
+        }
+    }
+
+    fn feed_bedrock(&mut self) {
+        let frames = match crate::eventstream::parse_frames(&mut self.buf) {
+            Ok(f) => f,
+            Err(e) => {
+                self.final_status = Some("failed".into());
+                tracing::warn!(error = %e, "Bedrock event stream framing failed");
+                return;
+            }
+        };
+        for frame in frames {
+            self.events += 1;
+            let Some(v) = frame.json() else { continue };
+            match frame.event_type().unwrap_or("") {
+                "metadata" => {
+                    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                        self.usage = Some(u.clone());
+                    }
+                }
+                "messageStop" => {
+                    if let Some(s) = v.get("stopReason").and_then(Value::as_str) {
+                        self.final_status = Some(
+                            if s == "max_tokens" || s == "guardrail_intervened" {
+                                "incomplete"
+                            } else {
+                                "completed"
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                "messageStart" if self.final_status.is_none() => {
+                    self.events = self.events.max(1);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -339,7 +454,7 @@ impl StreamWatcher {
                     self.final_status = Some("completed".into());
                 }
             }
-            Endpoint::Embeddings | Endpoint::Other => {}
+            Endpoint::Embeddings | Endpoint::Bedrock | Endpoint::Other => {}
         }
     }
 }
@@ -445,6 +560,37 @@ mod tests {
         assert_eq!(
             (u.input_tokens, u.cache_read_tokens, u.output_tokens),
             (5, 4, 3)
+        );
+    }
+
+    #[test]
+    fn bedrock_streams_read_usage_and_stop_reason() {
+        let mut w = StreamWatcher::bedrock_stream();
+        let bytes = [
+            crate::eventstream::encode("messageStart", &json!({"role": "assistant"})),
+            crate::eventstream::encode(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"text": "Hi"}}),
+            ),
+            crate::eventstream::encode("messageStop", &json!({"stopReason": "end_turn"})),
+            crate::eventstream::encode(
+                "metadata",
+                &json!({"usage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120}}),
+            ),
+        ]
+        .concat();
+        for c in bytes.chunks(5) {
+            w.feed(c);
+        }
+        assert_eq!(w.final_status.as_deref(), Some("completed"));
+        let u = usage_from(Endpoint::Bedrock, w.usage.as_ref().unwrap()).unwrap();
+        assert_eq!((u.input_tokens, u.output_tokens), (100, 20));
+        assert_eq!(
+            bedrock_call("/model/us.anthropic.claude%3A0/converse-stream"),
+            Some(BedrockCall {
+                model: "us.anthropic.claude:0".into(),
+                stream: true
+            })
         );
     }
 

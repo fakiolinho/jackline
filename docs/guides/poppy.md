@@ -101,6 +101,6 @@ output_label = "untrusted"
 # requires_trusted = true
 ```
 
-A request on that path sends `X-Jackline-Scope: personal/user:<hash>/company:manzanita.example/session:<sid>` (or uses a scoped gateway key from `[auth.keys]`). The gateway's `requires_trusted` is a refusal, not an approval prompt: the human approval flow lives in the personal agent via `jl.approver`, while the gateway adds budgets, tool grants, labels and a second refusal wall. If the agent needs both, keep the gateway rule on tools that must never run from untrusted content and let the adapter approve the reversible/irreversible operations that can be approved.
+A request on that path sends `X-Jackline-Scope: personal/user:<hash>/company:manzanita.example/session:<sid>` (or uses a scoped gateway key from `[auth.keys]`). The gateway's `requires_trusted` refuses by default; if you want the gateway itself to ask a human, add `otherwise = "approve"` and an `[approvals]` webhook (see [Gateway policies](policy.md#1-support-agent-with-a-human-approval)). The library's `jl.approver` still gives the richest per-call summary and pause/resume; use the gateway approval when the agent runs in another language or framework and you want the gate at the HTTP boundary.
 
 Keep Poppy Session JWTs, access tokens, refresh tokens and signing keys out of model context; pass them only inside the host's Poppy client and tool handlers.

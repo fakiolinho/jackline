@@ -2,6 +2,7 @@
 //! front of model providers, so any agent can use them by changing a base URL.
 //! See `docs/spec/gateway.md`.
 
+pub mod approvals;
 pub mod brake;
 pub mod budget;
 pub mod budget_redis;
@@ -10,9 +11,11 @@ pub mod control;
 pub mod describe;
 pub mod egress;
 pub mod estimate;
+pub mod eventstream;
 pub mod evidence;
 pub mod journal;
 pub mod metrics;
+pub mod otel;
 pub mod policy;
 pub mod proxy;
 pub mod redact;
@@ -22,4 +25,5 @@ pub mod report;
 pub mod scope;
 pub mod server;
 pub mod shell;
+pub mod sigv4;
 pub mod toolgate;

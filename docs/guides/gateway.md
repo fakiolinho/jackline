@@ -3,14 +3,14 @@
 The gateway runs Jackline's budgets and journal as an HTTP server in front of the model provider. Any agent can use it by changing one base URL, whatever language or framework it's written in.
 
 !!! warning "Preview"
-    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs, Anthropic's Messages API and Google's Gemini API, streaming, budgets on nested scopes in shadow or enforce mode, a journal, and a report. Quarantined extraction (W6) and a tokenizer for Claude models aren't built yet.
+    This is the first slice of the [gateway spec](../spec/gateway.md): OpenAI's Responses, Chat Completions and embeddings APIs, Anthropic's Messages API, Google's Gemini API and Amazon Bedrock's Converse API, streaming, budgets on nested scopes in shadow or enforce mode, tool/data-flow policy, exact-call approval webhooks, a journal, and a report. Quarantined extraction (W6) and a tokenizer for Claude models aren't built yet.
 
 ## What it does and doesn't do
 
 | | |
 |---|---|
-| **Does** | Forwards `/v1/responses`, `/v1/chat/completions` and `/v1/embeddings` to OpenAI, and `/v1/messages` to Anthropic, streaming as it arrives. Reserves each call's worst-case cost on every scope on its path before forwarding it. Settles the real cost from the provider's usage. Journals every call, with hashes of the prompt and the output; stores their text only where you ask, redacted first. In enforce mode, refuses calls over budget before they reach the provider. |
-| **Doesn't** | Run your tools, so it can't stop a side effect from repeating after a crash or pause a call for a person's approval; the [library](../getting-started/quickstart.md) does that. Its data-flow labels are per context, not per value. |
+| **Does** | Forwards `/v1/responses`, `/v1/chat/completions` and `/v1/embeddings` to OpenAI, `/v1/messages` to Anthropic, Gemini `generateContent`/`streamGenerateContent`, and Bedrock Converse (`/model/{modelId}/converse` and `/converse-stream`), streaming as it arrives. Reserves each call's worst-case cost on every scope on its path before forwarding it. Settles the real cost from the provider's usage. Journals every call, with hashes of the prompt and the output; stores their text only where you ask, redacted first. In enforce mode, refuses calls over budget before they reach the provider, checks tool calls against policy, and can hold a tool call while an approval webhook decides that exact call. |
+| **Doesn't** | Run your tools, so it can't stop a side effect from repeating after a crash; the [library](../getting-started/quickstart.md) does that. Pending approval requests survive a restart and a retry can consume an approved exact call, but a live HTTP response cannot be resumed across a restart. Its data-flow labels are per context, not per value. Bedrock's `InvokeModel` and `InvokeModelWithResponseStream` aren't routed; Converse is. |
 
 Other paths under `/v1` are forwarded and journaled as `unmetered`.
 
@@ -138,6 +138,35 @@ output = 10.0
 ```
 
 `generateContent` and `streamGenerateContent` (under `/v1beta/models/` or `/v1/models/`) are forwarded with the Gemini key in `x-goog-api-key`. Clients may send the gateway key as `x-goog-api-key`, `Authorization: Bearer` or `?key=`; it's removed before the call goes on. A key that stands for a scope works the same way here. The model comes from the path, the output cap from `generationConfig.maxOutputTokens` times `candidateCount` (enforce mode adds `default_max_output_tokens` when it's missing), and the cost from `usageMetadata`, with cached tokens at the cached price and thinking tokens as output. `functionCall` parts go through the tool policy like other tool calls: a blocked one becomes a `text` part in place. A `functionResponse` carries its function's `output_label`, matched by call `id` or, without one, by name. Refusals use Google's error shape (`{"error": {"code": 402, "status": "RESOURCE_EXHAUSTED", ...}}`), or a normal response with `[refusals] budget = "message"`. Streams should use `alt=sse`, as Google's SDKs do. Checked with the official `google-genai` Python SDK.
+### Amazon Bedrock (Converse)
+
+Strands' default `BedrockModel`, LangChain's `ChatBedrockConverse` and agents on AgentCore Runtime call Bedrock's Converse API. Point their endpoint at the gateway and give them a gateway key instead of AWS credentials:
+
+```toml
+[bedrock]
+region = "us-east-1"
+# base_url = "https://bedrock-runtime.us-east-1.amazonaws.com"  # the default
+access_key_env = "AWS_ACCESS_KEY_ID"
+secret_key_env = "AWS_SECRET_ACCESS_KEY"
+session_token_env = "AWS_SESSION_TOKEN"    # optional
+
+[prices."us.anthropic.claude-haiku-4-5-20251001-v1:0"]
+input = 1.00
+cached_input = 0.10
+output = 5.00
+```
+
+```python
+# Strands (BedrockModel): endpoint_url and api_key
+BedrockModel(model_id="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+             endpoint_url="http://127.0.0.1:8080", api_key=GATEWAY_KEY, region_name="us-east-1")
+# LangChain (ChatBedrockConverse): endpoint_url + gateway key as the access key id
+ChatBedrockConverse(model_id="...", endpoint_url="http://127.0.0.1:8080", region_name="us-east-1",
+                    aws_access_key_id=GATEWAY_KEY, aws_secret_access_key="jackline")
+```
+
+The gateway accepts the gateway key as `Authorization: Bearer`, as the access-key id of a client SigV4 header, or as `x-api-key`; it drops the client signature and signs the upstream request with the configured AWS credentials. It reads model IDs from the URL path (including cross-region prefixes and URL-encoded `%3A`), caps output via `inferenceConfig.maxTokens` (adding `default_max_output_tokens` in enforce mode when missing), settles cost from `usage.inputTokens` / `outputTokens` / cache fields (or the stream's `metadata` event), and checks `toolUse` blocks in `toolConfig` responses in both JSON and binary `application/vnd.amazon.eventstream` streams. A blocked tool call becomes a `text` block (or a text delta in the stream) and the stop reason changes to `end_turn`. Journal `endpoint` is `bedrock`. Bedrock pricing is not built in; add a `[prices]` entry for each model or inference profile you use. Checked against Strands `BedrockModel` and LangChain `ChatBedrockConverse`, streamed and JSON, against a fake Bedrock server in CI.
+
 
 ## Scopes and runs
 
@@ -373,6 +402,8 @@ Code that calls OpenAI through `openai-php/laravel` doesn't read `OPENAI_URL`. S
 
 ## Tool and data-flow policy
 
+For a task-oriented guide with complete recipes, see [Writing gateway policies](policy.md). There is one native TOML policy model; no other policy language is needed.
+
 The gateway sees the tools a request offers, the tool calls in the response, and the tool results the client sends back in the next request. A policy uses that to check every tool call before the client sees it:
 
 ```toml
@@ -449,6 +480,57 @@ Both are kept in the gateway's journal, like endorsements. With `[budget_store] 
 | Messages | The `tool_use` block becomes a `text` block. `stop_reason` becomes `end_turn` if no call is left. |
 
 In `shadow`, nothing is changed. The journal records each call's verdict (`ok`, `would_block_tool`, `would_block_flow`, or `blocked_*` in enforce), and `report` counts them.
+
+### Approvals: hold the exact call for a human
+
+`requires_trusted` refuses by default. Add `otherwise = "approve"` to a tool rule and configure an approval webhook, and the gateway holds the tool call open while a person or approval service decides:
+
+```toml
+[policy.support.tool.refund_order]
+requires_trusted = true
+otherwise = "approve"
+args.amount = { at_most = 100, required = true }
+
+[approvals]
+webhook_url = "http://127.0.0.1:18999/approve"
+webhook_secret_env = "JACKLINE_APPROVAL_SECRET"   # optional HMAC-SHA256 signing secret
+timeout_seconds = 60                               # timeout = deny (fail closed)
+```
+
+When the policy fires, the gateway sends `POST webhook_url` with JSON:
+
+```json
+{
+  "id": "12ab34cd56ef7890",
+  "digest": "<64 hex chars: BLAKE3 of run, scope, tool, canonical arguments and labels>",
+  "run_id": "conv-77",
+  "scope": "agents/support",
+  "tool": "refund_order",
+  "arguments": {"order_id": "ORD-1", "amount": 50, "currency": "EUR"},
+  "reason": "refund_order needs a trusted context, and untrusted tool output is in it",
+  "labels": ["untrusted"],
+  "requested_at_ms": 1790000000000,
+  "expires_at_ms": 1790000060000
+}
+```
+
+The webhook must answer 2xx with `{"decision": "approve" | "deny", "digest": "<the same digest>", "by": "alice@corp.example", "reason": "..."}`. When `webhook_secret_env` is set, the gateway sends `x-jackline-signature: sha256=<HMAC-SHA256(secret, request body)>` and requires the same header over the response body; a missing or invalid response signature is denied. A missing or different digest, timeout, network error or non-2xx response is a denial. If the client disconnects while waiting, the call is dropped and never released. An approval covers that exact call only; it is never cached, widened or applied to another call, and it doesn't change any label.
+
+**Durable requests and admin decisions.** Every request is written to the journal's `approvals` table before the gateway waits, with its digest, exact arguments, run, scope, labels, expiry and status. A pending request survives a gateway restart. An approval is consumed atomically when the tool call is released: a retry of the same call after a restart consumes that single approval once; a second identical call asks again or times out, and it can never reuse the first approval. Denials stay denied until they expire.
+
+When an admin key is configured, approvals can be listed and decided without a webhook:
+
+```bash
+jackline-gateway approvals list --url http://127.0.0.1:8080
+jackline-gateway approvals approve <id> --by alice@corp.example --reason "invoice 7"
+jackline-gateway approvals deny <id> --reason "not on the vendor list"
+```
+
+The same endpoints are `GET /jackline/v1/admin/approvals` and `POST /jackline/v1/admin/approvals/{id}/{approve,deny}` with the admin key (`{"by": "...", "reason": "..."}`). Admin decisions are journaled and unblock a waiting stream immediately; if the gateway restarted, the retried request consumes the approved decision.
+
+The decision and requester details are journaled in `tool_detail` (`approval.status`, `by`, `reason`, `digest`), and the report/tool verdict is `ok` when approved, `blocked_flow` when denied or timed out. Shadow mode never calls the webhook or admin API; it records `would_block_flow`.
+
+`examples/approvals/webhook.py --decision approve|deny|prompt` is a local webhook for trying this out; replace it with your own approval service (Slack, ticketing, review UI). In the library, approvals also pause and resume runs across processes (see [Approvals](../concepts/approvals.md)); the gateway holds the live HTTP request while waiting, persists the pending request, and consumes an approved decision on retry after a restart.
 
 ### Shell tools
 
@@ -666,6 +748,14 @@ cargo run --release -p jackline-gateway --example load -- 200 30
 
 Set `JACKLINE_TEST_REDIS_URL` to keep the budgets in Redis. The Gateway latency workflow runs both weekly on a GitHub runner and puts the tables in its summary.
 
+To measure the gateway overhead **inside every framework's unmodified app**, run:
+
+```bash
+python examples/frameworks/run.py --latency=10 --latency-json examples/framework_latency.json
+```
+
+It runs each framework's representative model call five times through the gateway and reads `added_latency_ms` and provider response start from the journal. The [framework proof page](../why-jackline/framework-proof.md) reproduces the tables and the secure/blocked A/B experiments.
+
 Measured on an Apple M1 Pro (8 cores) at 200 calls a second for 10 seconds, milliseconds:
 
 | | Budgets in memory, p50 / p95 / p99 | Budgets in Redis (Docker), p50 / p95 / p99 |
@@ -675,6 +765,61 @@ Measured on an Apple M1 Pro (8 cores) at 200 calls a second for 10 seconds, mill
 | Added end to end, streamed | 0.78 / 3.01 / 7.07 | 1.19 / 3.03 / 3.76 |
 
 The spec's target, under 5 ms added at p95, holds in memory and is at the edge with Redis running in Docker Desktop, whose own latency spikes show at p99. Measure on your hardware and at your request rate before relying on these; a provider's own latency, hundreds of milliseconds to seconds, dwarfs them.
+
+## Observability: OpenTelemetry and the run log reader
+
+Two views answer "what happened in this run, what did Jackline stop, and where did the latency go?": OTLP export for your existing observability stack, and a self-contained log reader in the gateway CLI.
+
+### OpenTelemetry export
+
+Add `[otel]` (or set the standard environment variables) to export one OTLP/HTTP JSON span and structured log records per gateway call:
+
+```toml
+[otel]
+endpoint = "http://127.0.0.1:4318"     # base OTLP/HTTP endpoint; /v1/traces and /v1/logs are appended
+service_name = "jackline-gateway"      # default: OTEL_SERVICE_NAME, then jackline-gateway
+timeout_seconds = 5
+```
+
+If `endpoint` is omitted, `OTEL_EXPORTER_OTLP_ENDPOINT` is read; `OTEL_EXPORTER_OTLP_HEADERS` adds headers as comma-separated `key=value` pairs. Calls in the same run share one OTel `traceId`, so they line up as one trace in Tempo, Jaeger, Honeycomb, Grafana or any OTLP collector. Each span `model <endpoint>` carries:
+
+- `jackline.run_id`, `jackline.scope`, `jackline.key_id`, `jackline.endpoint`, `jackline.model`, `jackline.stream`, `jackline.mode`;
+- `jackline.verdict` (`ok`, `refused_budget`, `would_block_tool`, ...), `jackline.http_status`, `jackline.tool_verdict`;
+- `jackline.cost_usd`, `jackline.cost_micros`, `jackline.input_tokens`, `jackline.cached_tokens`, `jackline.output_tokens`;
+- `jackline.model_call_ms` (request start to response end), `jackline.ttfb_ms`, `jackline.gateway_overhead_ms` (auth, budget, policy and journal write before forwarding), `jackline.upstream_host`, `jackline.egress`, `jackline.note`.
+
+Each checked tool call is a span event (`tool.call` or `tool.call.checked`) with `jackline.tool`, `jackline.tool_call_id`, `jackline.tool_rule`, `jackline.tool_blocked`, `jackline.tool_message`, and `jackline.approval_status`, `jackline.approval_by`, `jackline.approval_reason` when an approval was involved. Matching OTLP log records go to `/v1/logs` for the model call and each tool call, with the same trace and span IDs and fields. Export runs in the background, never blocks or changes a response, and an unavailable collector only logs a warning.
+
+### Per-tool and per-call latency
+
+The gateway measures each model call's total time (`started_ms` to `finished_ms`), provider response start (`ttfb_ms`, the time to response headers), and Jackline's own pre-forward overhead. Tool calls are checked at the stream boundary. For a released tool call, the gateway cannot see inside the agent process, so per-tool latency is reported as **observed tool+framework roundtrip**: the gap from the previous model response finishing to the next model call starting in the same run, attributed to that call's released tools. A blocked call is never executed (`n/a`). If you need pure in-process tool spans too, use the Python/TypeScript library's journal or your own tool instrumentation; the gateway report shows the boundary it can see.
+
+### The run log reader
+
+`jackline-gateway report --run RUN` turns a journal into a chronological, human-readable incident report (and `--json` returns the same data for dashboards):
+
+```bash
+jackline-gateway report --config jackline.toml --run conv-77
+jackline-gateway report --config jackline.toml --run conv-77 --json
+```
+
+```text
+Run conv-77
+Scope: platform/org:12/team:3 | 3 model call(s) | $0.000420 | 1240 ms | completed
+Model verdicts: ok: 3
+Tool verdicts: blocked_flow: 1
+Latency: model_call: count=3 p50=12.0ms p95=18.0ms; gateway_overhead: count=3 p50=0.300ms p95=0.400ms; provider_ttfb: count=3 p50=1.0ms p95=1.0ms
+Attention (1)
+  +0.012s [danger] tool_blocked: tool refund_order blocked (requires_trusted): refund_order needs a trusted context, and untrusted tool output is in it
+Tool calls (1)
+  refund_order: calls=1 blocked=1 allowed=0 approved=0 | observed roundtrip n/a (n=0)
+Approvals (0)
+Timeline (2)
+  +0.000s model_call responses gpt-test ... tools=1
+  +0.012s tool_call refund_order rule=requires_trusted blocked=true refund_order needs a trusted context, and untrusted tool output is in it
+```
+
+The report joins the call journal (`calls`), checked tool findings (`tool_detail`), approvals (`approvals`) and stored metadata: per-model-call latency and cost, Jackline overhead, tool calls by tool with blocked/approved counts and observed roundtrip latency, approval requests with wait time and decision, and an **Attention** list for dangers and potential issues (refused or would-refuse budgets, blocked tools, denied or timed-out approvals, unmatched tool results, provider errors, unfinished calls, non-post-quantum connections). Use it right after a run, or feed `--json` into your own analysis.
 
 ## Metrics and health
 
