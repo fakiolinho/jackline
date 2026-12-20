@@ -8,7 +8,7 @@ The swarm suite in [`examples/swarms`](https://github.com/fakiolinho/jackline/tr
 |---|---|---|---|---|
 | AutoGen AgentChat `Swarm` | `autogen-agentchat==0.7.5`, `autogen-ext[openai]==0.7.5` | `AssistantAgent(..., handoffs=["refunds"])` adds a `transfer_to_refunds` tool | Chat Completions JSON + streamed | `python examples/swarms/run.py autogen-swarm` |
 | OpenAI Swarm | `openai-swarm==0.1.1` | a function returns the next `Agent` | Chat Completions JSON + streamed | `python examples/swarms/run.py openai-swarm` |
-| Agency Swarm | `agency-swarm==1.11.0` | a communication flow with the `Handoff` tool | Chat Completions JSON | `python examples/swarms/run.py agency-swarm` |
+| Agency Swarm | `agency-swarm==1.11.0` | a communication flow with the `Handoff` tool | Chat Completions JSON + streamed | `python examples/swarms/run.py agency-swarm` |
 
 All three run locally with a scripted model. No API keys or network are used.
 
@@ -88,6 +88,6 @@ The handoff tool is allowed in an untrusted context, but it does not launder tha
 
 ## Current scope and next steps
 
-The swarm suite currently exercises Chat Completions JSON for all three libraries, plus streaming for AutoGen AgentChat Swarm and OpenAI Swarm. Agency Swarm streaming and provider-specific routes (Anthropic, Bedrock, OpenAI Responses) are next; they follow the same gateway path as the [agent framework suite](frameworks.md).
+The swarm suite currently exercises Chat Completions JSON and streamed for all three libraries. Provider-specific routes (Anthropic, Bedrock, OpenAI Responses) are next; they follow the same gateway path as the [agent framework suite](frameworks.md).
 
 Multi-agent observability is still early: the suite keeps agents in one run via the key's run ID, but explicit `X-Jackline-Parent-Run` / agent identity fields, a parent/child run graph, W3C trace propagation, and concurrency metrics are planned next. The [gateway guide](gateway.md) covers reporting and stored full payloads for reconstructing the message and handoff path.
