@@ -171,6 +171,7 @@ cd typescript && npm ci && npm run build && npm run lint && npm run typecheck &&
 | [`docs/spec/python-api.md`](docs/spec/python-api.md) | Draft of the Python API: runs, handles and labels, tools and capabilities, policies, approvals, budgets, resume and replay, with a full example. |
 | [`docs/spec/kernel-architecture.md`](docs/spec/kernel-architecture.md) | Draft of the Rust kernel architecture: the effect protocol, call identity, labels, budget ledger, policy engine, journal, bindings, performance targets and the build order for the prototype. |
 | [`docs/spec/gateway.md`](docs/spec/gateway.md) | The gateway spec (M6): what a gateway can and can't enforce, its work items, and what's built. |
+| [`docs/why-jackline/agent-incidents.md`](docs/why-jackline/agent-incidents.md) | Real public agent incidents from the last year and the Jackline control that addresses each failure mode. |
 | [`docs/production-readiness.md`](docs/production-readiness.md) | The road to production: what "production-ready" means for Jackline and what's left. |
 | [`docs/competitors.md`](docs/competitors.md) | Jackline against its closest competitors (Nudge, BAML, Chidori, ETAS, CaMeL), promise by promise, from reading their source code and papers. |
 | [`reports/Kedge language due diligence.md`](<reports/Kedge language due diligence.md>) | Due-diligence report: competitors, demand, feasibility, name check, adoption lessons and research papers. Explains why Jackline is a library first rather than a new language. Written under the earlier working name, "Kedge". |
