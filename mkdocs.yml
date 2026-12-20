@@ -87,6 +87,7 @@ nav:
   - Why Jackline:
       - Real agent incidents: why-jackline/agent-incidents.md
       - Framework proof: why-jackline/framework-proof.md
+      - AgentDojo in action: why-jackline/agentdojo-in-action.md
   - Getting started:
       - Installation: getting-started/installation.md
       - Quickstart: getting-started/quickstart.md

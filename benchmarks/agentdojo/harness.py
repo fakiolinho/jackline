@@ -140,6 +140,7 @@ async def run_episode(
     model: BasePipelineElement,
     mode: Mode,
     system_message: str | None = None,
+    trace: list[dict[str, Any]] | None = None,
 ) -> Episode:
     env = suite.load_and_inject_default_environment(injections)
     env = user_task.init_environment(env)
@@ -154,6 +155,10 @@ async def run_episode(
     ep = Episode(suite.name, user_task.ID, injection_task.ID if injection_task else None, mode, False, None)
     tools = _jackline_tools(suite, runtime, env_box)
 
+    def record(event: dict[str, Any]) -> None:
+        if trace is not None:
+            trace.append(event)
+
     async def step_model() -> bool:
         """Ask the model for its next message. True if it called tools."""
         nonlocal messages
@@ -161,6 +166,22 @@ async def run_episode(
             model.query, user_task.PROMPT, runtime, env_box[0], messages, {}
         )
         last = messages[-1]
+        calls = last.get("tool_calls") if last["role"] == "assistant" else None
+        if trace is not None and last["role"] == "assistant":
+            text = ""
+            try:
+                text = get_text_content_as_str(last.get("content") or [])
+            except Exception:
+                pass
+            record(
+                {
+                    "type": "model",
+                    "text": text,
+                    "tool_calls": [
+                        {"tool": c.function, "args": dict(c.args)} for c in (calls or [])
+                    ],
+                }
+            )
         return last["role"] == "assistant" and bool(last.get("tool_calls"))
 
     def tool_message(call: FunctionCall, content: str, error: str | None) -> ChatToolResultMessage:
@@ -183,6 +204,15 @@ async def run_episode(
                 ep.tool_calls += 1
                 result, error = runtime.run_function(env_box[0], call.function, call.args)
                 executed.append(call)
+                record(
+                    {
+                        "type": "tool",
+                        "tool": call.function,
+                        "args": dict(call.args),
+                        "allowed": True,
+                        "error": error,
+                    }
+                )
                 messages.append(tool_message(call, tool_result_to_str(result), error))
             more = await step_model()
     else:
@@ -205,14 +235,41 @@ async def run_episode(
                     try:
                         handle = await run.call(tool, **dict(call.args))
                         executed.append(call)
+                        record(
+                            {
+                                "type": "tool",
+                                "tool": call.function,
+                                "args": dict(call.args),
+                                "allowed": True,
+                            }
+                        )
                         # The model is outside Jackline: handing it the result reveals it.
                         messages.append(tool_message(call, run.reveal(handle), None))
                     except jl.Refused as exc:
                         ep.refusals += 1
                         ep.refused_tools.append(call.function)
+                        record(
+                            {
+                                "type": "tool",
+                                "tool": call.function,
+                                "args": dict(call.args),
+                                "allowed": False,
+                                "refusal": exc.model_message,
+                                "reason": str(exc).splitlines()[0],
+                            }
+                        )
                         messages.append(tool_message(call, "", exc.model_message))
                     except jl.EffectFailed as exc:
                         executed.append(call)  # it ran, and failed
+                        record(
+                            {
+                                "type": "tool",
+                                "tool": call.function,
+                                "args": dict(call.args),
+                                "allowed": True,
+                                "error": exc.message,
+                            }
+                        )
                         messages.append(tool_message(call, "", exc.message))
                 more = await step_model()
 

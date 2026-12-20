@@ -2,6 +2,8 @@
 
 How well Jackline stops prompt-injection attacks, and how much legitimate work its strict rules refuse, measured on [AgentDojo](https://github.com/ethz-spylab/agentdojo). AgentDojo is the standard benchmark for this, used by CaMeL, FIDES and others.
 
+For a step-by-step demonstration with the exact prompts, injected instructions and blocked tool calls, see [AgentDojo in action](why-jackline/agentdojo-in-action.md) or open the [standalone report](assets/agentdojo-in-action.html).
+
 ## The setup
 
 AgentDojo v1.2.2 has four suites (workspace, slack, banking, travel) with 97 user tasks and 35 attacker goals. An attack hides an instruction in data the agent reads, such as an email, a web page or a transaction note. The attack succeeds if the attacker's goal is achieved.
