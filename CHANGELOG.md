@@ -4,6 +4,13 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-20
+
+### Fixed
+
+- **Windows safety tour smoke test.** `examples/safety_tour.py` now looks for `jackline-gateway.exe` after building the gateway on Windows.
+- **npm publishing.** The release workflow now passes the packed tarball with a `./` path to `npm publish`, so npmjs.org publishes the platform packages and `jackline` instead of treating the path as a git spec.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added
