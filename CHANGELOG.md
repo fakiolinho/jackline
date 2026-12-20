@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- **Gateway and library: cache-write pricing.** `[prices]` and `prices=` now accept `cache_write` (default 1.25× input) and `cache_write_1h` (default 2× input). Anthropic usage's 5-minute and 1-hour cache creation tokens are settled at their respective rates, and the worst-case budget reservation uses the higher 1-hour rate.
+
 ## [0.7.0] - 2026-12-20
 
 ### Added

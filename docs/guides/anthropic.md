@@ -198,7 +198,7 @@ result = await jl.start(
 )
 ```
 
-`input` and `output` are required. `cache_write` and `cache_read` are optional and default to 1.25 times and 0.1 times the input price. Overrides are recorded in the journal with the run. The key is the adapter's `model` string.
+`input` and `output` are required. `cache_write` and `cache_write_1h` are optional and default to 1.25 times and 2 times the input price; `cache_read` defaults to 0.1 times input. Overrides are recorded in the journal with the run. The key is the adapter's `model` string.
 
 Without a money budget, no price is needed and `result.spent["usd"]` is `0.0` for unpriced models. Token and step counts are still tracked.
 

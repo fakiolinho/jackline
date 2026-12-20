@@ -19,7 +19,7 @@ The API follows the [Python API](../reference/python-api.md) closely, in camelCa
 | `jl.resume(agent, runId, { journal, approver, approvals, codeVersion, allowCodeChange })` | Continue a run that crashed, paused or stopped in doubt. |
 | `jl.resolve(runId, identity, { committed, value, by, journal })` | Settle an in-doubt call by hand. |
 
-`start` options: `runId`, `journal` (a SQLite path, default `jackline.db`, or `jl.journal.memory()`), `budget`, `prices` (`{ model: { input, output, cacheWrite?, cacheRead? } }` in dollars per million tokens), `policy`, `grants` (tools or name patterns), `approver`, `codeVersion` (`"git"` reads the current commit).
+`start` options: `runId`, `journal` (a SQLite path, default `jackline.db`, or `jl.journal.memory()`), `budget`, `prices` (`{ model: { input, output, cacheWrite?, cacheWrite1h?, cacheRead? } }` in dollars per million tokens), `policy`, `grants` (tools or name patterns), `approver`, `codeVersion` (`"git"` reads the current commit).
 
 Every entry point returns a `RunResult`: `{ value, status, runId, error, spent, pending, inDoubt, mismatches }`. `status` is `"completed"`, `"failed"`, `"paused"` or `"in_doubt"`. Errors the agent throws end the run as `"failed"` with the error in `error`; `Divergence`, `RunExists`, `RunNotFound`, `JournalTampered`, `CodeChanged` and `RunFinished` are thrown instead.
 

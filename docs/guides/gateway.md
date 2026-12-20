@@ -86,7 +86,7 @@ usd = 0.25
 steps = 12
 ```
 
-Check the prices against the provider's pricing page: the gateway charges by them.
+Check the prices against the provider's pricing page: the gateway charges by them. Optional `cache_write` and `cache_write_1h` fields set the 5-minute and 1-hour cache write prices; they default to 1.25× and 2× `input` (Anthropic's rates), and `cached_input` defaults to `input`. Anthropic `cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` are settled at their respective rates, and the worst-case reservation uses the higher 1-hour write rate.
 
 ### Several gateways
 
@@ -188,7 +188,7 @@ A call is charged to every scope on its path that a budget matches. In a pattern
 | `calls_per_minute` | Calls | The current minute |
 | `seconds` | Time since the run's first call | Each run (`X-Jackline-Run`) |
 
-**The worst case.** Before a call, the gateway reserves its input bound times the input price, plus the output cap times the output price. The output cap is `max_output_tokens` (Responses), `max_completion_tokens` or `max_tokens` times `n` (Chat Completions), or `max_tokens` (Messages). The input bound first counts every byte of text in the request, which is fast but overestimates about fourfold. If that would break a money limit, the gateway counts the input again with the model's own tokenizer (OpenAI models) before deciding; Anthropic's tokenizer isn't public, so Claude models keep the byte bound. Images get an allowance of 2,500 tokens each and files 100,000, instead of their base64 text. When a Responses or Chat Completions request sets no cap, enforce mode adds `default_max_output_tokens` to it, since without a cap the worst case has no limit. (The Messages API always requires `max_tokens`.)
+**The worst case.** Before a call, the gateway reserves its input bound times the highest cache-write price (the 1-hour rate by default), plus the output cap times the output price. The output cap is `max_output_tokens` (Responses), `max_completion_tokens` or `max_tokens` times `n` (Chat Completions), or `max_tokens` (Messages). The input bound first counts every byte of text in the request, which is fast but overestimates about fourfold. If that would break a money limit, the gateway counts the input again with the model's own tokenizer (OpenAI models) before deciding; Anthropic's tokenizer isn't public, so Claude models keep the byte bound. Images get an allowance of 2,500 tokens each and files 100,000, instead of their base64 text. When a Responses or Chat Completions request sets no cap, enforce mode adds `default_max_output_tokens` to it, since without a cap the worst case has no limit. (The Messages API always requires `max_tokens`.)
 
 A streamed Chat Completions call reports its usage only if the request sets `stream_options.include_usage`. Enforce mode adds it, which adds one last chunk with an empty `choices` list to the stream; the official SDKs handle it. Shadow mode never changes requests, so in shadow such a stream is charged its reservation and marked as estimated.
 

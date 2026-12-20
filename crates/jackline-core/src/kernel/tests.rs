@@ -275,11 +275,11 @@ fn run_ids_cannot_be_reused() {
 fn the_worst_case_is_reserved_before_the_call() {
     let mut k = kernel();
     // $1.00. One Opus 5.5 call with 10k input and 4k output: worst case
-    // 10k × $5 (cache-write rate) + 4k × $20 = $0.05 + $0.08 = $0.13.
+    // 10k × $8 (1-hour cache-write rate) + 4k × $20 = $0.08 + $0.08 = $0.16.
     start(&mut k, "r", usd_budget(M));
     let id = allowed(propose(&mut k, "r", llm("root", "claude-opus-5-5", 10_000, 4_000)).unwrap());
     let status = k.account_status("r", Ledger::ROOT).unwrap();
-    assert_eq!(status.remaining[0], Some(M - 130_000));
+    assert_eq!(status.remaining[0], Some(M - 160_000));
     // Actual: 8k input at $4 + 1k output at $20 = $0.032 + $0.02 = $0.052.
     k.complete(
         "r",
@@ -397,6 +397,7 @@ fn custom_prices_make_unknown_models_usable() {
             input: M,
             output: M,
             cache_write: M,
+            cache_write_1h: Some(M),
             cache_read: M,
             long_context: None,
         },
@@ -674,7 +675,7 @@ fn an_llm_call_with_no_usage_report_is_charged_its_worst_case() {
             .unwrap()
             .spent
             .usd_micros,
-        130_000
+        160_000
     );
 }
 

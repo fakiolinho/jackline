@@ -80,10 +80,20 @@ class Anthropic(Model):
         u = result.get("usage") or {}
         if not u:
             return None
+        total_writes = u.get("cache_creation_input_tokens") or 0
+        creation = u.get("cache_creation") or {}
+        write_1h = min(creation.get("ephemeral_1h_input_tokens", 0) or 0, total_writes)
+        if "ephemeral_5m_input_tokens" in creation:
+            write_5m = min(creation.get("ephemeral_5m_input_tokens") or 0, total_writes)
+        elif "ephemeral_1h_input_tokens" in creation:
+            write_5m = total_writes - write_1h
+        else:
+            write_5m = total_writes
         return {
             "input_tokens": u.get("input_tokens") or 0,
             "output_tokens": u.get("output_tokens") or 0,
-            "cache_write_tokens": u.get("cache_creation_input_tokens") or 0,
+            "cache_write_tokens": write_5m,
+            "cache_write_1h_tokens": write_1h,
             "cache_read_tokens": u.get("cache_read_input_tokens") or 0,
             # A server-side fallback may have answered: price what actually ran.
             "served_model": result.get("model"),
