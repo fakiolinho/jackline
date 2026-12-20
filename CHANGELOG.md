@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **Docs: real agent incidents and Jackline's controls.** A new [Why Jackline](docs/why-jackline/agent-incidents.md) page lists notable public agent incidents from the last year — runaway spend, destructive coding agents, OpenAI/Anthropic evaluation escapes, prompt injection and data leakage — and maps each failure to the Jackline budget, tripwire, approval, data-flow, egress, journal and kill-switch controls, with honest limits and sources.
+
 ## [0.6.1] - 2026-12-20
 
 ### Fixed

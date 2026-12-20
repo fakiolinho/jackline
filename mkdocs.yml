@@ -84,6 +84,8 @@ extra:
 
 nav:
   - Home: index.md
+  - Why Jackline:
+      - Real agent incidents: why-jackline/agent-incidents.md
   - Getting started:
       - Installation: getting-started/installation.md
       - Quickstart: getting-started/quickstart.md
