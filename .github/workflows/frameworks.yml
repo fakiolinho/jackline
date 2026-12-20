@@ -12,6 +12,7 @@ on:
     paths:
       - crates/jackline-gateway/**
       - examples/frameworks/**
+      - examples/swarms/**
       - examples/quickstarts/**
       - .github/workflows/frameworks.yml
   schedule:
@@ -105,6 +106,34 @@ jobs:
           else
             python3 examples/frameworks/run.py "$FRAMEWORK"
           fi
+
+  swarms:
+    name: Swarm suite (${{ matrix.swarm }})
+    needs: gateway
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        swarm:
+          - autogen-swarm
+          - openai-swarm
+          - agency-swarm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: gateway
+          path: bin
+      - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          version: "0.13.1"
+      - name: Run ${{ matrix.swarm }} through the gateway
+        env:
+          JACKLINE_GATEWAY: ${{ github.workspace }}/bin/jackline-gateway
+          SWARM: ${{ matrix.swarm }}
+        run: |
+          chmod +x bin/jackline-gateway
+          python3 examples/swarms/run.py "$SWARM"
 
   proof:
     name: Framework proof and quickstarts
