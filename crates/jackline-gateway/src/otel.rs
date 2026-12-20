@@ -1,9 +1,10 @@
-//! Optional OpenTelemetry export over OTLP/HTTP JSON.
+//! Optional OpenTelemetry OTLP/HTTP export.
 //!
-//! Every gateway call becomes one span in a per-run trace plus structured log
-//! records, and each checked tool call is an event on the span and a log
-//! record of its own. Export happens in the background and never blocks or
-//! changes the model response; a failed exporter is logged and ignored.
+//! Every gateway call becomes one OpenInference LLM span in a per-run trace,
+//! with each checked tool call as a child TOOL span, a span event and a
+//! structured log record. Export supports OTLP/HTTP protobuf (the default,
+//! and what Phoenix accepts) or JSON, runs in the background, and never
+//! blocks or changes the model response; a failed exporter is only logged.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,11 +12,15 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use crate::config::OtelConfig;
+use crate::config::{OtelConfig, OtelFormat};
+use crate::otlp_proto;
 
 pub struct OtelExporter {
     endpoint: String,
     service_name: String,
+    project_name: String,
+    format: OtelFormat,
+    logs: bool,
     headers: Vec<(String, String)>,
     client: reqwest::Client,
     timeout: Duration,
@@ -48,9 +53,14 @@ pub struct CallTelemetry<'a> {
 }
 
 pub fn exporter_from_config(config: &OtelConfig) -> Result<Option<Arc<OtelExporter>>> {
-    let Some(endpoint) = config.resolved_endpoint() else {
+    let Some(mut endpoint) = config.resolved_endpoint() else {
         return Ok(None);
     };
+    for suffix in ["/v1/traces", "/v1/logs"] {
+        if let Some(base) = endpoint.strip_suffix(suffix) {
+            endpoint = base.to_string();
+        }
+    }
     if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
         bail!("otel endpoint must start with http:// or https://");
     }
@@ -75,6 +85,9 @@ pub fn exporter_from_config(config: &OtelConfig) -> Result<Option<Arc<OtelExport
     Ok(Some(Arc::new(OtelExporter {
         endpoint: endpoint.trim_end_matches('/').to_string(),
         service_name: config.resolved_service_name(),
+        project_name: config.resolved_project_name(),
+        format: config.format,
+        logs: config.logs,
         headers,
         client,
         timeout,
@@ -107,9 +120,18 @@ fn parse_findings(tool_detail: Option<&str>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+fn llm_system(endpoint: &str) -> &'static str {
+    match endpoint {
+        "messages" => "anthropic",
+        "gemini" => "google",
+        "bedrock" => "amazon",
+        _ => "openai",
+    }
+}
+
 impl OtelExporter {
-    /// Build and send the call's span and log records. Safe to call from a
-    /// synchronous context: it uses the current Tokio runtime when present.
+    /// Build and send the call's span, tool child spans and log records. Safe
+    /// to call from a synchronous context: it uses the current Tokio runtime.
     pub fn emit(&self, call: &CallTelemetry<'_>) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
@@ -124,8 +146,37 @@ impl OtelExporter {
         let end_ns = (call.finished_ms as u128 * 1_000_000).to_string();
         let cost_usd = call.cost_micros.unwrap_or(0) as f64 / 1_000_000.0;
         let findings = parse_findings(call.tool_detail);
+        let prompt_tokens = call.input_tokens.unwrap_or(0) + call.cached_tokens.unwrap_or(0);
+        let completion_tokens = call.output_tokens.unwrap_or(0);
 
         let mut span_attrs = vec![
+            // OpenInference: Phoenix and other OpenInference UIs need these.
+            ("openinference.span.kind", json!("LLM")),
+            ("llm.system", json!(llm_system(call.endpoint))),
+            ("llm.token_count.prompt", json!(prompt_tokens as i64)),
+            (
+                "llm.token_count.completion",
+                json!(completion_tokens as i64),
+            ),
+            (
+                "llm.token_count.total",
+                json!((prompt_tokens + completion_tokens) as i64),
+            ),
+            ("llm.cost.total", json!(cost_usd)),
+            ("session.id", json!(call.run_id)),
+            ("user.id", json!(call.scope)),
+            (
+                "metadata",
+                json!(json!({
+                    "jackline.run_id": call.run_id,
+                    "jackline.scope": call.scope,
+                    "jackline.endpoint": call.endpoint,
+                    "jackline.verdict": call.verdict,
+                    "jackline.tool_verdict": call.tool_verdict,
+                })
+                .to_string()),
+            ),
+            // Jackline's own attributes for dashboards and debugging.
             ("jackline.run_id", json!(call.run_id)),
             ("jackline.scope", json!(call.scope)),
             ("jackline.endpoint", json!(call.endpoint)),
@@ -148,7 +199,11 @@ impl OtelExporter {
             span_attrs.push(("jackline.key_id", json!(v)));
         }
         if let Some(v) = call.model {
+            span_attrs.push(("llm.model_name", json!(v)));
             span_attrs.push(("jackline.model", json!(v)));
+        }
+        if let Some(v) = call.cached_tokens.filter(|v| *v > 0) {
+            span_attrs.push(("llm.token_count.prompt_details.cache_read", json!(v as i64)));
         }
         if let Some(v) = call.ttfb_ms {
             span_attrs.push(("jackline.ttfb_ms", json!(v as f64)));
@@ -178,9 +233,10 @@ impl OtelExporter {
             span_attrs.push(("jackline.egress", json!(v)));
         }
 
-        let span_attrs_json = attrs(span_attrs.clone());
+        let span_attrs_json = attrs(span_attrs);
         let mut events = Vec::new();
         let mut logs = Vec::new();
+        let mut tool_spans = Vec::new();
         let call_log_body = format!(
             "model call {} {}: verdict={} status={} cost=${:.6} total={}ms overhead={:.3}ms{}",
             call.endpoint,
@@ -207,7 +263,7 @@ impl OtelExporter {
             span_attrs_json.clone(),
         ));
 
-        for finding in &findings {
+        for (index, finding) in findings.iter().enumerate() {
             let tool = finding.get("tool").and_then(Value::as_str).unwrap_or("?");
             let rule = finding.get("rule").and_then(Value::as_str).unwrap_or("?");
             let blocked = finding
@@ -239,10 +295,11 @@ impl OtelExporter {
                     f_attrs.push(("jackline.approval_reason", json!(reason)));
                 }
             }
+            let f_attrs_json = attrs(f_attrs.clone());
             events.push(json!({
                 "timeUnixNano": end_ns,
                 "name": if rule == "ok" { "tool.call" } else { "tool.call.checked" },
-                "attributes": attrs(f_attrs.clone()),
+                "attributes": f_attrs_json,
             }));
             logs.push(log_record(
                 call.finished_ms,
@@ -265,8 +322,59 @@ impl OtelExporter {
                 &trace_id,
                 &span_id,
                 if blocked || rule != "ok" { 13 } else { 9 },
-                attrs(f_attrs),
+                f_attrs_json.clone(),
             ));
+
+            // A first-class OpenInference TOOL child span. The gateway doesn't
+            // run the tool, so this records the gate/release decision at the
+            // model response boundary.
+            let child_span_id =
+                blake3::hash(format!("{trace_id}:{span_id}:{index}:{call_id}:{tool}").as_bytes())
+                    .to_hex()[..16]
+                    .to_string();
+            let output = if blocked {
+                message.to_string()
+            } else {
+                "released to the framework client".to_string()
+            };
+            let mut t_attrs = vec![
+                ("openinference.span.kind", json!("TOOL")),
+                ("tool.name", json!(tool)),
+                ("tool.id", json!(call_id)),
+                ("output.value", json!(output)),
+                ("output.mime_type", json!("text/plain")),
+                ("session.id", json!(call.run_id)),
+                (
+                    "metadata",
+                    json!(json!({
+                        "jackline.rule": rule,
+                        "jackline.blocked": blocked,
+                        "jackline.approval_status": approval_status,
+                    })
+                    .to_string()),
+                ),
+            ];
+            t_attrs.extend(f_attrs);
+            let tool_status =
+                if blocked || matches!(approval_status, Some("denied" | "timed_out" | "error")) {
+                    2
+                } else {
+                    0
+                };
+            tool_spans.push(json!({
+                "traceId": trace_id,
+                "spanId": child_span_id,
+                "parentSpanId": span_id,
+                "name": tool,
+                "kind": 1,
+                "startTimeUnixNano": end_ns,
+                "endTimeUnixNano": end_ns,
+                "attributes": attrs(t_attrs),
+                "status": {
+                    "code": tool_status,
+                    "message": if tool_status == 2 { output } else { String::new() }
+                }
+            }));
         }
 
         let status_code = if call.status >= 400
@@ -275,9 +383,9 @@ impl OtelExporter {
         {
             2 // ERROR
         } else {
-            0 // UNSET/OK-ish; OTel doesn't need explicit OK
+            0 // UNSET
         };
-        let span = json!({
+        let model_span = json!({
             "traceId": trace_id,
             "spanId": span_id,
             "name": format!("model {}", call.endpoint),
@@ -291,28 +399,25 @@ impl OtelExporter {
                 "message": call.note.unwrap_or(call.verdict)
             }
         });
+        let mut spans = vec![model_span];
+        spans.extend(tool_spans);
+        let resource_attrs = attrs(vec![
+            ("service.name", json!(self.service_name)),
+            ("service.version", json!(env!("CARGO_PKG_VERSION"))),
+            ("openinference.project.name", json!(self.project_name)),
+        ]);
         let traces = json!({
             "resourceSpans": [{
-                "resource": {
-                    "attributes": attrs(vec![
-                        ("service.name", json!(self.service_name)),
-                        ("service.version", json!(env!("CARGO_PKG_VERSION"))),
-                    ])
-                },
+                "resource": {"attributes": resource_attrs},
                 "scopeSpans": [{
                     "scope": {"name": "jackline-gateway", "version": env!("CARGO_PKG_VERSION")},
-                    "spans": [span]
+                    "spans": spans
                 }]
             }]
         });
         let logs_payload = json!({
             "resourceLogs": [{
-                "resource": {
-                    "attributes": attrs(vec![
-                        ("service.name", json!(self.service_name)),
-                        ("service.version", json!(env!("CARGO_PKG_VERSION"))),
-                    ])
-                },
+                "resource": {"attributes": resource_attrs},
                 "scopeLogs": [{
                     "scope": {"name": "jackline-gateway", "version": env!("CARGO_PKG_VERSION")},
                     "logRecords": logs
@@ -322,13 +427,17 @@ impl OtelExporter {
         let exporter = self.clone_for_task();
         handle.spawn(async move {
             exporter.post("/v1/traces", traces).await;
-            exporter.post("/v1/logs", logs_payload).await;
+            if exporter.logs {
+                exporter.post("/v1/logs", logs_payload).await;
+            }
         });
     }
 
     fn clone_for_task(&self) -> OtelTask {
         OtelTask {
             endpoint: self.endpoint.clone(),
+            format: self.format,
+            logs: self.logs,
             headers: self.headers.clone(),
             client: self.client.clone(),
             timeout: self.timeout,
@@ -338,6 +447,8 @@ impl OtelExporter {
 
 struct OtelTask {
     endpoint: String,
+    format: OtelFormat,
+    logs: bool,
     headers: Vec<(String, String)>,
     client: reqwest::Client,
     timeout: Duration,
@@ -346,11 +457,22 @@ struct OtelTask {
 impl OtelTask {
     async fn post(&self, path: &str, body: Value) {
         let url = format!("{}{path}", self.endpoint);
+        let (content_type, bytes) = match self.format {
+            OtelFormat::Json => ("application/json", body.to_string().into_bytes()),
+            OtelFormat::Protobuf => (
+                "application/x-protobuf",
+                if path.ends_with("traces") {
+                    otlp_proto::traces(&body)
+                } else {
+                    otlp_proto::logs(&body)
+                },
+            ),
+        };
         let mut req = self
             .client
             .post(&url)
-            .header("content-type", "application/json")
-            .body(body.to_string());
+            .header("content-type", content_type)
+            .body(bytes);
         for (k, v) in &self.headers {
             req = req.header(k, v);
         }

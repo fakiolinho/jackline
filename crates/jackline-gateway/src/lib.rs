@@ -16,6 +16,7 @@ pub mod evidence;
 pub mod journal;
 pub mod metrics;
 pub mod otel;
+pub mod otlp_proto;
 pub mod policy;
 pub mod proxy;
 pub mod redact;

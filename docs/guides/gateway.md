@@ -772,23 +772,48 @@ Two views answer "what happened in this run, what did Jackline stop, and where d
 
 ### OpenTelemetry export
 
-Add `[otel]` (or set the standard environment variables) to export one OTLP/HTTP JSON span and structured log records per gateway call:
+Add `[otel]` (or set the standard environment variables) to export one OTLP/HTTP span and structured log records per gateway call:
 
 ```toml
 [otel]
 endpoint = "http://127.0.0.1:4318"     # base OTLP/HTTP endpoint; /v1/traces and /v1/logs are appended
 service_name = "jackline-gateway"      # default: OTEL_SERVICE_NAME, then jackline-gateway
+project_name = "my-agent"              # OpenInference/Phoenix project; default: PHOENIX_PROJECT, then jackline
+format = "protobuf"                    # default; Phoenix requires protobuf. Use "json" for collectors that want it
+logs = true                            # set false for Phoenix, which ingests /v1/traces only
 timeout_seconds = 5
 ```
 
-If `endpoint` is omitted, `OTEL_EXPORTER_OTLP_ENDPOINT` is read; `OTEL_EXPORTER_OTLP_HEADERS` adds headers as comma-separated `key=value` pairs. Calls in the same run share one OTel `traceId`, so they line up as one trace in Tempo, Jaeger, Honeycomb, Grafana or any OTLP collector. Each span `model <endpoint>` carries:
+If `endpoint` is omitted, `OTEL_EXPORTER_OTLP_ENDPOINT` (and then `PHOENIX_COLLECTOR_ENDPOINT`) is read. `OTEL_EXPORTER_OTLP_HEADERS` adds headers as comma-separated `key=value` pairs (Phoenix also supports `x-project-name` there). Calls in the same run share one OTel `traceId` and `session.id`, so they line up as one trace/session in Phoenix, Tempo, Jaeger, Honeycomb, Grafana or any OTLP collector. Each span `model <endpoint>` is an OpenInference `LLM` span carrying `openinference.span.kind = "LLM"`, `llm.system`, `llm.model_name`, `llm.token_count.prompt/completion/total`, `llm.token_count.prompt_details.cache_read`, `llm.cost.total`, `session.id`, `user.id` (the scope), and `metadata`. It also carries:
 
 - `jackline.run_id`, `jackline.scope`, `jackline.key_id`, `jackline.endpoint`, `jackline.model`, `jackline.stream`, `jackline.mode`;
 - `jackline.verdict` (`ok`, `refused_budget`, `would_block_tool`, ...), `jackline.http_status`, `jackline.tool_verdict`;
 - `jackline.cost_usd`, `jackline.cost_micros`, `jackline.input_tokens`, `jackline.cached_tokens`, `jackline.output_tokens`;
 - `jackline.model_call_ms` (request start to response end), `jackline.ttfb_ms`, `jackline.gateway_overhead_ms` (auth, budget, policy and journal write before forwarding), `jackline.upstream_host`, `jackline.egress`, `jackline.note`.
 
-Each checked tool call is a span event (`tool.call` or `tool.call.checked`) with `jackline.tool`, `jackline.tool_call_id`, `jackline.tool_rule`, `jackline.tool_blocked`, `jackline.tool_message`, and `jackline.approval_status`, `jackline.approval_by`, `jackline.approval_reason` when an approval was involved. Matching OTLP log records go to `/v1/logs` for the model call and each tool call, with the same trace and span IDs and fields. Export runs in the background, never blocks or changes a response, and an unavailable collector only logs a warning.
+Each checked tool call is also:
+- a first-class OpenInference `TOOL` child span (parent = the model span) named after the tool, with `openinference.span.kind = "TOOL"`, `tool.name`, `tool.id`, `output.value` (the refusal reason when blocked, or "released to the framework client") and the `jackline.tool_*` attributes; blocked, denied or timed-out tools have OTel error status;
+- a span event (`tool.call` or `tool.call.checked`) with `jackline.tool`, `jackline.tool_call_id`, `jackline.tool_rule`, `jackline.tool_blocked`, `jackline.tool_message`, and `jackline.approval_status`, `jackline.approval_by`, `jackline.approval_reason` when an approval was involved;
+- a structured log record (unless `logs = false`) sent to `/v1/logs` alongside the model-call log, with the same trace and span IDs and fields.
+
+Export runs in the background, never blocks or changes a response, and an unavailable collector only logs a warning. The gateway does not execute tools, so the TOOL child span records the gate/release decision at the model response boundary; the CLI report's observed roundtrip is the measured tool+framework time.
+
+### Wiring into Arize Phoenix
+
+Phoenix accepts OTLP/HTTP protobuf at `http://localhost:6006/v1/traces` (and gRPC on 4317). Start Phoenix and point Jackline at it:
+
+```bash
+uvx arize-phoenix serve        # or: pip install arize-phoenix && phoenix serve
+```
+
+```toml
+[otel]
+endpoint = "http://127.0.0.1:6006"
+project_name = "my-agent"      # appears as a project in Phoenix
+logs = false                   # Phoenix ingests traces; skip /v1/logs
+```
+
+`endpoint = "http://127.0.0.1:6006/v1/traces"` is also accepted. You can instead export `PHOENIX_COLLECTOR_ENDPOINT=http://127.0.0.1:6006` and `PHOENIX_PROJECT=my-agent`; `format` already defaults to `protobuf`. Jackline runs appear in the project as one trace per run (`session.id` = run ID), with LLM spans for each model call and TOOL child spans for each checked tool call. A blocked refund appears as an errored `refund_order` TOOL span under the model span, with `jackline.tool_rule`, `jackline.tool_blocked = true` and the refusal message in its attributes/output; an approval shows `jackline.approval_status/by/reason`. Verified against a local Phoenix server on 2026-12-20: two model calls and two tool calls produced one trace with four OpenInference spans (`LLM` and `TOOL`) in the named project.
 
 ### Per-tool and per-call latency
 

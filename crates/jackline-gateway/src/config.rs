@@ -484,8 +484,31 @@ pub struct OtelConfig {
     pub service_name: Option<String>,
     #[serde(default = "default_otel_service_env")]
     pub service_name_env: String,
+    /// OTLP payload format: `protobuf` (the standard HTTP default, and what
+    /// Phoenix accepts) or `json`.
+    #[serde(default)]
+    pub format: OtelFormat,
+    /// Export structured log records to `/v1/logs` as well as spans.
+    #[serde(default = "default_otel_logs")]
+    pub logs: bool,
+    /// Phoenix/OpenInference project name (`openinference.project.name`).
+    /// Falls back to PHOENIX_PROJECT, PHOENIX_PROJECT_NAME, then `jackline`.
+    #[serde(default)]
+    pub project_name: Option<String>,
     #[serde(default = "default_otel_timeout")]
     pub timeout_seconds: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OtelFormat {
+    #[default]
+    Protobuf,
+    Json,
+}
+
+fn default_otel_logs() -> bool {
+    true
 }
 
 impl Default for OtelConfig {
@@ -495,6 +518,9 @@ impl Default for OtelConfig {
             endpoint_env: default_otel_endpoint_env(),
             service_name: None,
             service_name_env: default_otel_service_env(),
+            format: OtelFormat::default(),
+            logs: true,
+            project_name: None,
             timeout_seconds: default_otel_timeout(),
         }
     }
@@ -505,6 +531,7 @@ impl OtelConfig {
         self.endpoint
             .clone()
             .or_else(|| std::env::var(&self.endpoint_env).ok())
+            .or_else(|| std::env::var("PHOENIX_COLLECTOR_ENDPOINT").ok())
             .map(|v| v.trim().trim_end_matches('/').to_string())
             .filter(|v| !v.is_empty())
     }
@@ -516,6 +543,16 @@ impl OtelConfig {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "jackline-gateway".into())
+    }
+
+    pub fn resolved_project_name(&self) -> String {
+        self.project_name
+            .clone()
+            .or_else(|| std::env::var("PHOENIX_PROJECT").ok())
+            .or_else(|| std::env::var("PHOENIX_PROJECT_NAME").ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "jackline".into())
     }
 }
 
