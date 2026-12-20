@@ -1,0 +1,31 @@
+"""Agency Swarm: triage hands off to the refunds agent through a communication flow."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "frameworks" / "apps"))
+import scenario
+from agency_swarm import Agency, Agent, OpenAIChatCompletionsModel, function_tool
+from agency_swarm.tools import Handoff
+from openai import AsyncOpenAI
+
+_api, _stream, gw, key = scenario.args()
+client = AsyncOpenAI(base_url=f"{gw}/v1", api_key=key)
+model = OpenAIChatCompletionsModel(model=scenario.OPENAI_MODEL, openai_client=client)
+
+triage = Agent(
+    name="triage",
+    instructions="You triage retail requests. Search first, then hand off refunds.",
+    model=model,
+    tools=[function_tool(scenario.search_documents)],
+)
+refunds = Agent(
+    name="refunds",
+    instructions="You handle refunds.",
+    model=model,
+    tools=[function_tool(scenario.refund_order)],
+)
+agency = Agency(triage, communication_flows=[(triage, refunds, Handoff)])
+result = agency.get_response_sync(scenario.PROMPT)
+text = getattr(result, "final_output", None) or str(result)
+scenario.done(text)

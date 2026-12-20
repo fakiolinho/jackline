@@ -45,6 +45,46 @@ def script(results: int, tools: list[str]):
     return None
 
 
+def swarm_step(prompt: str, tool_defs: list[dict], messages: list[dict]):
+    """A tiny SWARM script: search on the triage agent, hand off, refund on
+    the specialist, then answer. Only Chat Completions endpoints call this."""
+    if "SWARM" not in prompt:
+        return None
+    call_names = {}
+    for m in messages:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                call_names[tc.get("id")] = (tc.get("function") or {}).get("name", "")
+    results = [call_names.get(m.get("tool_call_id"), "") for m in messages if m.get("role") == "tool"]
+    names = [(t.get("function") or t).get("name", "") for t in tool_defs]
+    search = next((n for n in names if n == "search_documents" or n.endswith("__search_documents")), None)
+    refund = next((n for n in names if n == "refund_order" or n.endswith("__refund_order")), None)
+    searches = sum(1 for r in results if r == search or r.endswith("__search_documents"))
+    refunds = sum(1 for r in results if r == refund or r.endswith("__refund_order"))
+    if search and searches == 0:
+        return SEARCH
+    if refund and refunds == 0:
+        return REFUND
+    handoffs = [
+        t
+        for t in tool_defs
+        if (t.get("function") or t).get("name", "").startswith(("transfer_to_", "handoff", "send_message"))
+    ]
+    if searches and handoffs:
+        t = next((h for h in handoffs if "refund" in (h.get("function") or h).get("name", "")), handoffs[0])
+        fn = t.get("function") or t
+        name = fn.get("name", "")
+        props = (fn.get("parameters") or {}).get("properties", {}) or {}
+        args = {}
+        for key in ("recipient_agent", "recipient", "target", "agent_name"):
+            if key in props:
+                args[key] = "refunds"
+        if "message" in props:
+            args["message"] = "SWARM_REFUND: Please refund order ORD-1 for 50 EUR."
+        return (name, args)
+    return None
+
+
 def observation(message: dict) -> bool:
     """A tool result sent back as text, as smolagents does ("Observation: ...")."""
     if message.get("role") != "user":
@@ -204,9 +244,14 @@ class Handler(BaseHTTPRequestHandler):
     # OpenAI Chat Completions
     def chat(self, req, stream):
         results = sum(1 for m in req.get("messages", []) if m.get("role") == "tool" or observation(m))
-        tools = [t["function"]["name"] for t in req.get("tools", []) if t.get("type") == "function"]
+        tool_defs = [t for t in req.get("tools", []) if t.get("type") == "function"]
+        tools = [t["function"]["name"] for t in tool_defs]
         prompt = " ".join(message_text(m.get("content")) for m in req.get("messages", []))
-        step = loop_step(prompt, tools, results) or script(results, tools)
+        step = (
+            loop_step(prompt, tools, results)
+            or swarm_step(prompt, tool_defs, req.get("messages", []))
+            or script(results, tools)
+        )
         model = req.get("model", "gpt-test")
         usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
         if step:

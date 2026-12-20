@@ -7,6 +7,7 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 ### Added
 
 - **Gateway: conversation traces.** `jackline-gateway trace --run RUN [--json]` reconstructs a run's dialogue from stored full request and response payloads: system/user/assistant/tool messages, new context per turn, tool calls and results, policy findings, approvals and responses. Parses JSON and streamed Responses, Chat Completions, Messages, Gemini and Bedrock transcripts; reports missing payloads in hashed/none modes and sets `context_changed` when a client edits earlier history.
+- **Swarm suite: AutoGen Swarm, OpenAI Swarm and Agency Swarm.** `examples/swarms/run.py` runs three two-agent retail flows through the gateway with a scripted model: triage searches an untrusted knowledge base, hands off to a refunds agent, and the injected refund is refused before execution. Each library uses its own handoff mechanism and a key that stands for both scope and run ID; the runner checks the refused call and verifies the journal.
 
 ### Fixed
 
