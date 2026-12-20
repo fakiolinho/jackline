@@ -160,6 +160,17 @@ def gateway_binary() -> Path:
     found = shutil.which("jackline-gateway")
     if found:
         return Path(found)
+    cargo = shutil.which("cargo")
+    if cargo:
+        subprocess.run(
+            [cargo, "build", "-p", "jackline-gateway"],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+        built = ROOT / "target" / "debug" / "jackline-gateway"
+        if built.exists():
+            return built
     raise SystemExit("jackline-gateway binary not found; run: cargo build -p jackline-gateway")
 
 
