@@ -9,7 +9,7 @@ What every gateway call exports:
 - **Span events** and optional **structured log records** (same trace and span IDs) for the model call and each tool call.
 - Calls in one run share `traceId` and `session.id` (the run ID), so they appear as one trace/session.
 
-Prompts, completions and tool arguments are not included in the exported span text; only metadata, tool decisions/refusal reasons and attributes. Use the gateway journal (`report --run RUN`) when you need the full local timeline and stored payloads.
+Prompts, completions and tool arguments are not included in the exported span text; only metadata, tool decisions/refusal reasons and attributes. Use the gateway journal (`report --run RUN` for the decision timeline, `trace --run RUN` for the reconstructed dialogue from stored full payloads) when you need the local conversation and timeline.
 
 ## Built-in presets
 
