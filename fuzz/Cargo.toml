@@ -17,6 +17,7 @@ serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 toml = "1.2.3"
 jackline-core = { path = "../crates/jackline-core" }
 jackline-gateway = { path = "../crates/jackline-gateway" }
+tokio = { version = "1.54.1", features = ["rt"] }
 
 [workspace]
 members = ["."]
