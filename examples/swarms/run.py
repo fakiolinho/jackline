@@ -53,7 +53,7 @@ SWARMS = {
     "agency-swarm": {
         "packages": ["agency-swarm==1.11.0"],
         "app": "agency_swarm_app.py",
-        "runs": [("openai-chat", "json"), ("openai-chat", "stream")],
+        "runs": [("openai-chat", "json"), ("openai-chat", "stream"), ("openai-responses", "json")],
     },
 }
 

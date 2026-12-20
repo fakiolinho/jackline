@@ -321,12 +321,20 @@ class Handler(BaseHTTPRequestHandler):
 
     # OpenAI Responses
     def openai_responses(self, req, stream):
-        items = req.get("input", [])
-        items = items if isinstance(items, list) else []
+        raw_input = req.get("input", [])
+        items = raw_input if isinstance(raw_input, list) else []
         results = sum(1 for i in items if isinstance(i, dict) and i.get("type") == "function_call_output")
-        tools = [t.get("name") for t in req.get("tools", []) if t.get("type") == "function"]
-        prompt = " ".join(message_text(i.get("content")) if isinstance(i, dict) else "" for i in items)
-        step = loop_step(prompt, tools, results) or script(results, tools)
+        tool_defs = [t for t in req.get("tools", []) if t.get("type") == "function"]
+        tools = [t.get("name") for t in tool_defs]
+        if isinstance(raw_input, str):
+            prompt = raw_input
+        else:
+            prompt = " ".join(message_text(i.get("content")) if isinstance(i, dict) else "" for i in items)
+        step = (
+            loop_step(prompt, tools, results)
+            or swarm_responses_step(prompt, tool_defs, items)
+            or script(results, tools)
+        )
         model = req.get("model", "gpt-test")
         if step:
             item = {
