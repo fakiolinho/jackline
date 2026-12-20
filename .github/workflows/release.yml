@@ -460,7 +460,7 @@ jobs:
               echo "$name@$VERSION is already published"
               continue
             fi
-            npm publish "$tgz" --provenance --access public --tag "$tag" || failed="$failed $name"
+            npm publish "./$tgz" --provenance --access public --tag "$tag" || failed="$failed $name"
           done
           if [ -n "$failed" ]; then
             echo "::error::npm publish failed:$failed"

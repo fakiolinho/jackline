@@ -151,15 +151,16 @@ def gateway_binary() -> Path:
     env = os.environ.get("JACKLINE_GATEWAY")
     if env:
         return Path(env)
-    for candidate in (
-        ROOT / "target" / "debug" / "jackline-gateway",
-        ROOT / "target" / "release" / "jackline-gateway",
-    ):
-        if candidate.exists():
-            return candidate
-    found = shutil.which("jackline-gateway")
-    if found:
-        return Path(found)
+    binary_names = ("jackline-gateway", "jackline-gateway.exe")
+    for profile in ("debug", "release"):
+        for name in binary_names:
+            candidate = ROOT / "target" / profile / name
+            if candidate.exists():
+                return candidate
+    for name in binary_names:
+        found = shutil.which(name)
+        if found:
+            return Path(found)
     cargo = shutil.which("cargo")
     if cargo:
         subprocess.run(
@@ -168,9 +169,10 @@ def gateway_binary() -> Path:
             stdout=subprocess.DEVNULL,
             check=True,
         )
-        built = ROOT / "target" / "debug" / "jackline-gateway"
-        if built.exists():
-            return built
+        for name in binary_names:
+            built = ROOT / "target" / "debug" / name
+            if built.exists():
+                return built
     raise SystemExit("jackline-gateway binary not found; run: cargo build -p jackline-gateway")
 
 
