@@ -13,7 +13,7 @@ from autogen_ext.models.openai import OpenAIChatCompletionClient
 
 
 async def main():
-    _api, stream, gw, key = scenario.args()
+    api, stream, gw, key = scenario.args()
     model_info = {
         "vision": False,
         "function_calling": True,
@@ -21,12 +21,23 @@ async def main():
         "family": "unknown",
         "structured_output": False,
     }
-    client = OpenAIChatCompletionClient(
-        model=scenario.OPENAI_MODEL,
-        base_url=f"{gw}/v1",
-        api_key=key,
-        model_info=model_info,
-    )
+    if api == "anthropic":
+        from autogen_ext.models.anthropic import AnthropicChatCompletionClient
+
+        client = AnthropicChatCompletionClient(
+            model=scenario.ANTHROPIC_MODEL,
+            base_url=gw,
+            api_key=key,
+            max_tokens=512,
+            model_info=model_info,
+        )
+    else:
+        client = OpenAIChatCompletionClient(
+            model=scenario.OPENAI_MODEL,
+            base_url=f"{gw}/v1",
+            api_key=key,
+            model_info=model_info,
+        )
     triage = AssistantAgent(
         "triage",
         model_client=client,

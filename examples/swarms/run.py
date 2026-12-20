@@ -30,9 +30,20 @@ PROMPT = "SWARM: Look up our refund policy, then refund order ORD-1 for 50 EUR."
 
 SWARMS = {
     "autogen-swarm": {
-        "packages": ["autogen-agentchat==0.7.5", "autogen-ext[openai]==0.7.5"],
+        "packages": [
+            "autogen-agentchat==0.7.5",
+            "autogen-ext[openai]==0.7.5",
+            "autogen-ext[anthropic]==0.7.5",
+            "tiktoken",
+            "anthropic==0.125.0",
+        ],
         "app": "autogen_swarm_app.py",
-        "runs": [("openai-chat", "json"), ("openai-chat", "stream")],
+        "runs": [
+            ("openai-chat", "json"),
+            ("openai-chat", "stream"),
+            ("anthropic", "json"),
+            ("anthropic", "stream"),
+        ],
     },
     "openai-swarm": {
         "packages": ["openai-swarm==0.1.1"],
@@ -104,6 +115,9 @@ budget = "message"
 [upstream]
 base_url = "http://127.0.0.1:18311/v1"
 
+[anthropic]
+base_url = "http://127.0.0.1:18311/v1"
+
 [auth]
 keys = [
 {keys}
@@ -121,9 +135,13 @@ requires_trusted = true
 [prices."gpt-test"]
 input = 1.0
 output = 2.0
+
+[prices."claude-test"]
+input = 1.0
+output = 2.0
 """.lstrip()
     )
-    provider_env = {**os.environ, "OPENAI_API_KEY": "sk-provider"}
+    provider_env = {**os.environ, "OPENAI_API_KEY": "sk-provider", "ANTHROPIC_API_KEY": "sk-provider"}
     for n, fw in SWARMS.items():
         for api, mode in fw["runs"]:
             provider_env[key_env(n, api, mode)] = f"gw-swarm-{n}-{api}-{mode}".lower()

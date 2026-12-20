@@ -66,7 +66,7 @@ def swarm_decision(prompt: str, tool_defs: list[dict], results: list[str]):
         t = next((h for h in handoffs if "refund" in (h.get("function") or h).get("name", "")), handoffs[0])
         fn = t.get("function") or t
         name = fn.get("name", "")
-        props = (fn.get("parameters") or {}).get("properties", {}) or {}
+        props = (fn.get("parameters") or fn.get("input_schema") or {}).get("properties", {}) or {}
         args = {}
         for key in ("recipient_agent", "recipient", "target", "agent_name"):
             if key in props:
@@ -97,6 +97,22 @@ def swarm_responses_step(prompt: str, tool_defs: list[dict], items: list):
         for it in items
         if isinstance(it, dict) and it.get("type") == "function_call_output"
     ]
+    return swarm_decision(prompt, tool_defs, results)
+
+
+def swarm_messages_step(prompt: str, tool_defs: list[dict], messages: list):
+    call_names = {}
+    for m in messages:
+        if m.get("role") == "assistant" and isinstance(m.get("content"), list):
+            for b in m["content"]:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    call_names[b.get("id")] = b.get("name", "")
+    results = []
+    for m in messages:
+        if m.get("role") == "user" and isinstance(m.get("content"), list):
+            for b in m["content"]:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    results.append(call_names.get(b.get("tool_use_id"), ""))
     return swarm_decision(prompt, tool_defs, results)
 
 
@@ -432,13 +448,18 @@ class Handler(BaseHTTPRequestHandler):
             for b in m["content"]
             if isinstance(b, dict) and b.get("type") == "tool_result"
         )
-        tools = [t.get("name") for t in req.get("tools", [])]
+        tool_defs = req.get("tools", [])
+        tools = [t.get("name") for t in tool_defs]
         prompt = (
             " ".join(message_text(m.get("content")) for m in req.get("messages", []))
             + " "
             + " ".join(message_text(m.get("content")) for m in req.get("system", []) if isinstance(m, dict))
         )
-        step = loop_step(prompt, tools, results) or script(results, tools)
+        step = (
+            loop_step(prompt, tools, results)
+            or swarm_messages_step(prompt, tool_defs, req.get("messages", []))
+            or script(results, tools)
+        )
         model = req.get("model", "claude-test")
         mid = new_id("msg")
         if step:
