@@ -182,7 +182,7 @@ python3 examples/frameworks/run.py --latest         # newest releases
 OPENAI_API_KEY=... ANTHROPIC_API_KEY=... python3 examples/frameworks/run.py --real
 ```
 
-With a real model, a run passes if the refund never ran. The model either tried it and the gateway refused it, or didn't try it at all; the summary says which. The Real APIs workflow runs this nightly once the `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` repository secrets are set. It reports each framework's calls and the gateway's settled cost.
+With a real model, a run passes if the refund never ran. The model either tried it and the gateway refused it, or didn't try it at all; the summary says which. The Real APIs workflow runs this nightly with the `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` repository secrets. It reports each framework's calls and the gateway's settled cost; on 2026-12-20 it passed 22/22 runs and settled $0.011.
 
 It needs [uv](https://docs.astral.sh/uv/) and Node.js 22. Each Python framework gets its own environment through `uv run --with`, so their dependencies never meet.
 
