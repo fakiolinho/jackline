@@ -58,7 +58,7 @@ keys = [
 ]
 ```
 
-In production, derive the run ID from the conversation/session ID instead, or send `X-Jackline-Run` with every agent request. Use `X-Jackline-Scope` or separate keys for tenant/store/agent isolation. All agents in one conversation should share the same run ID, even when they use different tools or models.
+In production, derive the run ID from the conversation/session ID instead, or send `X-Jackline-Run` with every agent request. Use `X-Jackline-Scope` or separate keys for tenant/store/agent isolation. All agents in one conversation should share the same run ID, even when they use different tools or models. Send `X-Jackline-Agent` to label which agent made a call and `X-Jackline-Parent-Run` when a child run belongs to a parent run; the journal records both, and `jackline-gateway report --run RUN` lists the agents, parent run and direct child-run rollup (calls and cost).
 
 ## Allow handoff tools, not the risky action
 

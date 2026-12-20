@@ -397,6 +397,29 @@ async fn streams_pass_through_as_they_arrive_and_are_settled_from_usage() {
 }
 
 #[tokio::test]
+async fn agent_and_parent_run_headers_are_journaled_and_reported() {
+    let env = setup("identity", "shadow", "").await;
+    let resp = env
+        .post(req("hi", false), "p", "child-1")
+        .header("x-jackline-agent", "refunds")
+        .header("x-jackline-parent-run", "parent-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    drain(resp).await;
+    let rows = wait_for_finished(&env, 1).await;
+    let detail: Value = serde_json::from_str(rows[0].detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["agent"], "refunds");
+    assert_eq!(detail["parent_run"], "parent-1");
+    let report = jackline_gateway::report::build_run(&rows, &[], "child-1");
+    assert_eq!(report["agents"][0], "refunds");
+    assert_eq!(report["parent_run"], "parent-1");
+    assert_eq!(report["timeline"][0]["agent"], "refunds");
+    assert_eq!(report["timeline"][0]["parent_run"], "parent-1");
+}
+
+#[tokio::test]
 async fn json_responses_are_settled_too() {
     let env = setup("json", "shadow", "").await;
     let resp = env.post(req("hi", false), "p", "j:1").send().await.unwrap();

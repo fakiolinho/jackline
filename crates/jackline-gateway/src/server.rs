@@ -1482,6 +1482,36 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         }
         None => key.run.clone().unwrap_or_else(|| app.new_run_id()),
     };
+    // Optional multi-agent metadata; both are recorded in the call detail and
+    // verified by the hash chain with the rest of the journal entry.
+    let agent = match header(&parts.headers, "x-jackline-agent") {
+        Some(a) if a.len() <= 256 && !a.chars().any(char::is_control) => Some(a.to_string()),
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_agent",
+                "Jackline gateway: X-Jackline-Agent must be at most 256 characters.",
+                Value::Null,
+            )
+        }
+        None => None,
+    };
+    let parent_run = match header(&parts.headers, "x-jackline-parent-run") {
+        Some(p) if p.len() <= 256 && !p.chars().any(char::is_control) => Some(p.to_string()),
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_parent_run",
+                "Jackline gateway: X-Jackline-Parent-Run must be at most 256 characters.",
+                Value::Null,
+            )
+        }
+        None => None,
+    };
     // A request may only narrow the mode: enforce to shadow, never the reverse.
     let mode = match (app.config.mode, header(&parts.headers, "x-jackline-mode")) {
         (Mode::Enforce, Some("shadow")) => Mode::Shadow,
@@ -1517,6 +1547,12 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
 
     // The worst case: every input token, and the output cap.
     let mut detail = serde_json::Map::new();
+    if let Some(agent) = &agent {
+        detail.insert("agent".into(), json!(agent));
+    }
+    if let Some(parent) = &parent_run {
+        detail.insert("parent_run".into(), json!(parent));
+    }
     let mut forward_body = body.clone();
     let (mut input_bound, output_cap) = match (&mut json_body, endpoint) {
         (Some(b), Endpoint::Embeddings) => (estimate::input_token_bound(b), 0),
