@@ -1,0 +1,29 @@
+@import "tailwindcss";
+@source "./safety_tour.py";
+
+/* Primer theme tokens for the local safety report. */
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+
+  --text-2xl: 1.375rem;
+  --text-2xl--line-height: 2rem;
+  --text-3xl: 1.5rem;
+  --text-3xl--line-height: 2rem;
+  --text-4xl: 2rem;
+  --text-4xl--line-height: 2.5rem;
+  --text-5xl: 3.5rem;
+  --text-5xl--line-height: 1;
+  --text-6xl: 4rem;
+  --text-6xl--line-height: 1;
+
+  --radius-4xl: 2rem;
+  --radius-5xl: 3rem;
+  --radius-6xl: 5rem;
+
+  --shadow-primer-sm: 0 2px 6px rgb(15 23 42 / 0.08);
+  --shadow-primer-md: 0 8px 8px rgb(15 23 42 / 0.05), 0 3px 6px rgb(15 23 42 / 0.05);
+  --shadow-primer-lg: 0 8px 15px rgb(15 23 42 / 0.08), 0 3px 6px rgb(15 23 42 / 0.08);
+  --shadow-primer-xl: 2px 11px 16px rgb(15 23 42 / 0.17), 0 1px 6px rgb(15 23 42 / 0.17),
+    3px 23px 24px rgb(15 23 42 / 0.17);
+}
