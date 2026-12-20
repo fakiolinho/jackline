@@ -259,6 +259,10 @@ def main() -> int:
         # upstream's key; runs for a provider without one are skipped.
         providers = {k: "unset" for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY") if not os.environ.get(k)}
         providers["GEMINI_API_KEY"] = "unset"
+        # The config always has a [bedrock] section, even though the real suite
+        # doesn't use Bedrock; keep dummy AWS credentials so the gateway starts.
+        providers["JL_FAKE_AWS_ACCESS_KEY"] = "AKIDFAKE"
+        providers["JL_FAKE_AWS_SECRET_KEY"] = "fake-secret"
     env = {**os.environ, **providers, **keys}
 
     procs = (
