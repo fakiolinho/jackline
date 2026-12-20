@@ -26,7 +26,7 @@
 
     Every value carries a label. Text from an attacker's email can't trigger a payment, and secrets can't reach an outbound tool.
 
-    [:octicons-arrow-right-24: Labels and policy](concepts/labels-and-policy.md)
+    [:octicons-arrow-right-24: Policies](policies/index.md)
 
 -   :material-book-lock: **Journaled**
 
@@ -70,6 +70,7 @@ On the AgentDojo prompt-injection benchmark, we gave Jackline a scripted model t
 
 - **New here?** Read the [Quickstart](getting-started/quickstart.md) (5 minutes, no API key), then the [Tutorial](getting-started/tutorial.md).
 - **Want the mental model?** Read [How Jackline works](concepts/overview.md).
+- **Writing rules?** Read [Policies](policies/index.md), then choose between [library rules](policies/index.md#library-declarative-rules-in-code) and [gateway TOML](policies/index.md#gateway-one-native-toml-model).
 - **Have a specific job to do?** See the [Guides](guides/anthropic.md).
 - **Evaluating it for production?** Read the [Security model](security-model.md), including what Jackline *doesn't* promise.
 - **Using a coding agent?** Point it at [`llms.txt`](https://fakiolinho.github.io/jackline/llms.txt) and see [Coding agents](guides/coding-agents.md).

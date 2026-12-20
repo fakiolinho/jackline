@@ -96,17 +96,20 @@ nav:
       - How Jackline works: concepts/overview.md
       - Journal and replay: concepts/journal-and-replay.md
       - Budgets: concepts/budgets.md
-      - Labels and policy: concepts/labels-and-policy.md
       - Capabilities: concepts/capabilities.md
       - Approvals: concepts/approvals.md
       - Resume: concepts/resume.md
+  - Policies:
+      - Policies overview: policies/index.md
+      - Labels and policy: concepts/labels-and-policy.md
+      - Writing gateway policies: guides/policy.md
+      - Policy recipes: guides/policy-recipes.md
+      - Policy rules reference: reference/policy-rules.md
   - Guides:
       - Anthropic models: guides/anthropic.md
       - Agent loops: guides/agent-loops.md
       - MCP tools: guides/mcp.md
       - Sub-agents: guides/sub-agents.md
-      - Policy recipes: guides/policy-recipes.md
-      - Writing gateway policies: guides/policy.md
       - Observability and tracing: guides/observability.md
       - Testing with replay: guides/testing-with-replay.md
       - Crash recovery and pausing: guides/crash-recovery.md
@@ -121,7 +124,6 @@ nav:
   - Reference:
       - Python API: reference/python-api.md
       - CLI: reference/cli.md
-      - Policy rules: reference/policy-rules.md
       - Errors: reference/errors.md
       - Journal format: reference/journal-format.md
       - Glossary: glossary.md
