@@ -121,7 +121,7 @@ GitHub Packages has no Python registry, so the Python release is published in th
         gh variable set NPM_PUBLISH --body true --repo fakiolinho/jackline
         ```
 
-    From the next release on, the workflow publishes every package.
+    From the next release on, the workflow publishes every package. If a package still does not exist on npm (for example the Windows native package while its first publish is blocked by npm's spam check), the job warns and skips that package; publish it manually once, add its trusted publisher, and rerun the failed npm job.
 
 - **PyPI (trusted publishing).** PyPI lets you register a trusted publisher before the project exists, so nothing is uploaded by hand. (Done: `jackline` was created on PyPI by 0.1.0-alpha.2.)
 

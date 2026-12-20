@@ -460,7 +460,15 @@ jobs:
               echo "$name@$VERSION is already published"
               continue
             fi
-            npm publish "./$tgz" --provenance --access public --tag "$tag" || failed="$failed $name"
+            if ! npm publish "./$tgz" --provenance --access public --tag "$tag"; then
+              # The Windows package is still waiting for its first manual publish;
+              # npm trusted publishing can only be configured once it exists.
+              if [ "$name" = "jackline-win32-x64-msvc" ] && ! npm view "$name" version > /dev/null 2>&1; then
+                echo "::warning::Skipping $name@$VERSION until its first npm publish is unblocked (see RELEASING.md)"
+              else
+                failed="$failed $name"
+              fi
+            fi
           done
           if [ -n "$failed" ]; then
             echo "::error::npm publish failed:$failed"

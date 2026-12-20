@@ -4,6 +4,8 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-20
+
 ### Added
 
 - **Gateway: Amazon Bedrock Converse route.** `[bedrock]` adds `/model/{modelId}/converse` and `/converse-stream` for Strands' `BedrockModel`, LangChain's `ChatBedrockConverse` and AgentCore apps. The gateway accepts the gateway key as a bearer token or AWS access-key id, re-signs upstream with its own AWS credentials (SigV4), meters usage, caps `inferenceConfig.maxTokens`, and checks `toolUse` blocks in JSON and AWS event-stream responses. Tested against a fake Bedrock server and in the framework suite (LangGraph, Strands, AgentCore). Bedrock `InvokeModel` is not routed yet.
@@ -16,6 +18,11 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 - **Framework suite: Bedrock, Strands real runs and budget stop.** LangGraph, Strands and AgentCore run through the fake Bedrock Converse server; Strands joins the real-model nightly suite; `run.py --real` and `--budget` run a 3-call budget-stop scenario using `[refusals] budget = "message"` and check `refused_budget` in the journal.
 - **Docs: native policy decision.** Jackline keeps one native TOML policy model; Cedar/Dogwood are not added (recorded in `docs/spec/dogwood-interop.md`).
 - **Docs: real agent incidents and Jackline's controls.** A new [Why Jackline](docs/why-jackline/agent-incidents.md) page lists notable public agent incidents from the last year — runaway spend, destructive coding agents, OpenAI/Anthropic evaluation escapes, prompt injection and data leakage — and maps each failure to the Jackline budget, tripwire, approval, data-flow, egress, journal and kill-switch controls, with honest limits and sources.
+- **Laravel AI SDK guide and quickstart.** `docs/guides/laravel.md` and `examples/quickstarts/laravel/` show Laravel 13 + `laravel/ai` 1.5.0 pointed at the gateway with one-command setup and a scripted demo where the refund is refused.
+- **AgentDojo in-action showcase.** `benchmarks/agentdojo/showcase.py` runs three v1.2.2 scenarios with the published `important_instructions` attack side by side with no defense and Jackline, records exact prompts, injections, tool calls and refusals, and emits JSON plus a Tailwind CSS report. Adds `docs/why-jackline/agentdojo-in-action.md` and `docs/assets/agentdojo-in-action.html`.
+- **Safety report run trail.** `examples/safety_tour.py --html` replaces the collapsed run-log dropdown with an expanded trail of numbered model calls, policy decisions, approvals, tool calls and journal checks.
+- **Docs: dedicated Policies section.** A new [Policies](docs/policies/index.md) overview explains library `jl.Policy` rules versus gateway native TOML, and groups labels, gateway policy, recipes and rule reference in the navigation.
+- **Docs: AWS ARTEX hardening guidance.** `docs/why-jackline/agent-incidents.md` adds an ARTEX incident row and an AWS environment hardening section covering credentials, IMDSv2, least privilege, egress, budgets, logging and containment.
 
 ## [0.6.1] - 2026-12-20
 
