@@ -17,7 +17,7 @@ Jackline is security software: a team trusts it to stop overspending and harmful
 | | Today |
 |---|---|
 | Library (Python, TypeScript) | Works end to end; tested on Linux and macOS. Not used outside the project yet. |
-| Gateway | Released since 0.1.0-alpha.3 (binaries and a container image). Tested against fake providers and one real client library; never against the real OpenAI or Anthropic APIs. Since 0.1.0-alpha.4 it records each call's TLS key exchange and can refuse calls that aren't post-quantum. |
+| Gateway | Released since 0.1.0-alpha.3 (binaries and a container image). Tested against fake providers, one real client library, and the real OpenAI and Anthropic APIs: on 2026-12-20 the Real APIs framework suite passed 22/22 runs through the gateway, JSON and streaming, with the journal verified and $0.011 settled cost. Not yet against production traffic. Since 0.1.0-alpha.4 it records each call's TLS key exchange and can refuse calls that aren't post-quantum. |
 | Security | No action-based attack got through on AgentDojo with a scripted hijacked model. The parsers that read untrusted input are fuzzed in CI. No outside review yet. |
 | Utility | 35% of AgentDojo tasks complete under strict labels, against 90% undefended (Claude Haiku 5.5). |
 | Journal | Hash-chained; added fields, changed kinds and truncation are detected, and run heads can be signed with a journal key. A whole deleted run still can't be detected, the policy version isn't compared on resume, and the gateway's journal is separate from the library's. |
@@ -29,7 +29,7 @@ Each workstream ends with an exit criterion that can be checked.
 
 ### 1. Real-world proof
 
-- A nightly CI job that calls the real OpenAI and Anthropic APIs through the gateway, streaming and tool calls included, within a small fixed budget. (Written: the Real APIs workflow runs the framework suite with `--real` under a $0.50 daily budget. It's waiting for the provider keys as repository secrets, then a first green run.)
+- ~~A nightly CI job that calls the real OpenAI and Anthropic APIs through the gateway, streaming and tool calls included, within a small fixed budget~~ (done: the Real APIs workflow runs the framework suite with `--real` under a $0.50 daily budget. First green run on 2026-12-20: 22/22 runs across LangGraph, the OpenAI Agents SDK, PydanticAI and the Vercel AI SDK refused the refund, JSON and streaming, through real OpenAI `gpt-5.4-mini` and Anthropic `claude-haiku-5-5`; the journal verified and the gateway settled $0.011.)
 - ~~A load test of the gateway~~ (done: `examples/load.rs`, run weekly in CI; at 200 calls a second the gateway adds 3–5 ms at p95 end to end with budgets in Redis, see [Latency](guides/gateway.md#latency)). Still to do: the same at the pilot's real request rate, on its hardware.
 - A design-partner pilot, in the phases of the [gateway spec](spec/gateway.md#13-pilot-plan): shadow mode on staging, shadow mode on one production tenant, budgets enforced for that tenant, then all tenants.
 
