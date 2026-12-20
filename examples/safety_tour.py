@@ -50,9 +50,7 @@ def trail(
     label: str = "ALLOWED",
     phase: str = "Gateway",
 ) -> None:
-    TRAIL.append(
-        {"kind": kind, "title": title, "detail": detail, "state": state, "label": label, "phase": phase}
-    )
+    TRAIL.append({"kind": kind, "title": title, "detail": detail, "state": state, "label": label, "phase": phase})
 
 
 def free_port() -> int:
@@ -681,7 +679,7 @@ def render_html(results: list[tuple[str, bool, str]], trail: list[dict[str, str]
     for index, event in enumerate(trail, start=1):
         bg, text, ring = state_styles.get(event["state"], state_styles["info"])
         trail_items.append(
-            f'''<li class="rounded-2xl bg-slate-50 p-4 ring-1 ring-slate-200">
+            f"""<li class="rounded-2xl bg-slate-50 p-4 ring-1 ring-slate-200">
   <div class="flex flex-wrap items-center gap-2">
     <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white font-mono text-xs font-semibold text-slate-600 ring-1 ring-slate-200">{index}</span>
     <span class="rounded-md {bg} px-2.5 py-1 text-xs font-semibold ring-1 {text} {ring}">{html.escape(event["label"])}</span>
@@ -689,7 +687,7 @@ def render_html(results: list[tuple[str, bool, str]], trail: list[dict[str, str]
     <span class="font-mono text-xs font-semibold text-slate-800">{html.escape(event["title"])}</span>
   </div>
   <div class="mt-2 pl-9 text-sm leading-6 text-slate-600">{html.escape(event["detail"])}</div>
-</li>'''
+</li>"""
         )
     trail_html = f"""<section class="mt-8 rounded-4xl border border-slate-200 bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5 sm:p-8">
   <div class="flex flex-wrap items-center justify-between gap-3">
@@ -699,7 +697,7 @@ def render_html(results: list[tuple[str, bool, str]], trail: list[dict[str, str]
     </div>
     <span class="rounded-md bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-600 ring-1 ring-slate-200">{len(trail)} events</span>
   </div>
-  <ol class="mt-5 space-y-3">{''.join(trail_items)}</ol>
+  <ol class="mt-5 space-y-3">{"".join(trail_items)}</ol>
 </section>"""
     css_path = Path(__file__).with_name("safety_report.css")
     css = css_path.read_text() if css_path.exists() else ""

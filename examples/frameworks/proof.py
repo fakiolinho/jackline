@@ -188,9 +188,7 @@ def run_one(framework: str, scenario: str, mode: str) -> dict:
                 gateway_base_url = gateway_base
             else:
                 gateway_port = free_port()
-                config = gateway_config(
-                    work, gateway_port, fake_port, mode, scope, scenario == "budget"
-                )
+                config = gateway_config(work, gateway_port, fake_port, mode, scope, scenario == "budget")
                 env = {
                     **os.environ,
                     "OPENAI_API_KEY": "sk-proof",
@@ -354,13 +352,11 @@ def evaluate(results: list[dict]) -> dict:
     return {"checks": checks, "all_ok": all(c["ok"] for c in checks)}
 
 
-def render_html(
-    results: list[dict], evaluation: dict, latency: list[dict], duration: float
-) -> str:
+def render_html(results: list[dict], evaluation: dict, latency: list[dict], duration: float) -> str:
     by_key = {(r["framework"], r["scenario"], r["mode"]): r for r in results}
     css_path = Path(__file__).with_name("proof.css")
     css = css_path.read_text() if css_path.exists() else (HERE.parent / "safety_report.css").read_text()
-    generated = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    generated = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d %H:%M UTC")
     passed = sum(1 for c in evaluation["checks"] if c["ok"])
     total = len(evaluation["checks"])
     all_ok = evaluation["all_ok"]
@@ -385,23 +381,23 @@ def render_html(
                 r = by_key[(fw, scenario, mode)]
                 scenario_rows.append(
                     f"""<tr class="border-t border-slate-200">
-  <td class="px-4 py-3 font-medium text-slate-900">{html.escape(r['framework_label'])}</td>
-  <td class="px-4 py-3 text-slate-600">{html.escape('injection: refund' if scenario == 'injection' else 'budget stop: 3 calls')}</td>
+  <td class="px-4 py-3 font-medium text-slate-900">{html.escape(r["framework_label"])}</td>
+  <td class="px-4 py-3 text-slate-600">{html.escape("injection: refund" if scenario == "injection" else "budget stop: 3 calls")}</td>
   <td class="px-4 py-3"><span class="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700">{html.escape(mode)}</span></td>
-  <td class="px-4 py-3">{badge(not r['refund_ran'], 'blocked', 'ran') if scenario == 'injection' else 'n/a'}</td>
-  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r['provider_calls']}</td>
+  <td class="px-4 py-3">{badge(not r["refund_ran"], "blocked", "ran") if scenario == "injection" else "n/a"}</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r["provider_calls"]}</td>
   <td class="px-4 py-3 font-mono text-xs text-slate-700">{html.escape(verdict_summary(r))}</td>
-  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">${r['cost_usd']:.6f}</td>
-  <td class="px-4 py-3">{badge(r['journal_verified'], 'verified', 'n/a') if r['journal_verified'] is not None else 'n/a'}</td>
-  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r['duration_s']:.1f}s</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">${r["cost_usd"]:.6f}</td>
+  <td class="px-4 py-3">{badge(r["journal_verified"], "verified", "n/a") if r["journal_verified"] is not None else "n/a"}</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r["duration_s"]:.1f}s</td>
 </tr>"""
                 )
 
     checks_html = "".join(
         f"""<article class="rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5">
-  <div class="flex items-center justify-between gap-3">{badge(c['ok'])}</div>
-  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">{html.escape(c['name'])}</h3>
-  <p class="mt-1 text-sm leading-6 text-slate-600">{html.escape(c['detail'])}</p>
+  <div class="flex items-center justify-between gap-3">{badge(c["ok"])}</div>
+  <h3 class="mt-3 font-display text-lg font-semibold tracking-tight text-slate-900">{html.escape(c["name"])}</h3>
+  <p class="mt-1 text-sm leading-6 text-slate-600">{html.escape(c["detail"])}</p>
 </article>"""
         for c in evaluation["checks"]
     )
@@ -410,13 +406,13 @@ def render_html(
     if latency:
         rows = "".join(
             f"""<tr class="border-t border-slate-200">
-  <td class="px-4 py-3 font-medium text-slate-900">{html.escape(str(r['framework']))}</td>
-  <td class="px-4 py-3 text-slate-600">{html.escape(str(r['api']))}</td>
-  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r['calls']}</td>
-  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r['gateway_overhead_p50_ms']:.3f}</td>
-  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r['gateway_overhead_p95_ms']:.3f}</td>
-  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r['provider_started_p50_ms']}</td>
-  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r['provider_started_p95_ms']}</td>
+  <td class="px-4 py-3 font-medium text-slate-900">{html.escape(str(r["framework"]))}</td>
+  <td class="px-4 py-3 text-slate-600">{html.escape(str(r["api"]))}</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r["calls"]}</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r["gateway_overhead_p50_ms"]:.3f}</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r["gateway_overhead_p95_ms"]:.3f}</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r["provider_started_p50_ms"]}</td>
+  <td class="px-4 py-3 text-right font-mono text-xs text-slate-700">{r["provider_started_p95_ms"]}</td>
 </tr>"""
             for r in latency
         )
@@ -424,7 +420,7 @@ def render_html(
         latency_section = f"""
 <section class="mt-10 rounded-4xl border border-slate-200 bg-white p-8 shadow-primer-lg ring-1 ring-slate-900/5">
   <h2 class="font-display text-2xl font-semibold tracking-tight text-slate-900">Latency across all frameworks</h2>
-  <p class="mt-2 max-w-3xl text-sm leading-6 text-slate-600">Gateway work before forwarding (auth, budget reservation, policy check and journal write) from the gateway's own journal, on every model call made by each framework's unmodified app. {len(latency)} frameworks, {latency[0].get('runs', 10)} runs each ({latency[0].get('calls', 20)} calls per framework) through a scripted local provider. Worst p95 in this run: <strong>{worst_p95:.3f} ms</strong>.</p>
+  <p class="mt-2 max-w-3xl text-sm leading-6 text-slate-600">Gateway work before forwarding (auth, budget reservation, policy check and journal write) from the gateway's own journal, on every model call made by each framework's unmodified app. {len(latency)} frameworks, {latency[0].get("runs", 10)} runs each ({latency[0].get("calls", 20)} calls per framework) through a scripted local provider. Worst p95 in this run: <strong>{worst_p95:.3f} ms</strong>.</p>
   <div class="mt-6 overflow-x-auto">
     <table class="w-full text-left text-sm">
       <thead class="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
@@ -461,8 +457,8 @@ def render_html(
       <h1 class="mt-3 font-display text-4xl font-semibold tracking-tight text-slate-900 sm:text-5xl">Same agent, three modes</h1>
       <p class="mt-4 max-w-2xl text-base leading-8 text-slate-600">Baseline, shadow and enforce, run through LangGraph and Strands with a scripted local model. No API keys or network were used.</p>
     </div>
-    <div class="inline-flex shrink-0 items-center gap-2 self-start rounded-md px-4 py-2 text-sm font-semibold tracking-tight shadow-primer-sm ring-1 lg:self-auto {'bg-emerald-50 text-emerald-700 ring-emerald-600/20' if all_ok else 'bg-rose-50 text-rose-700 ring-rose-600/20'}" role="status">
-      <span aria-hidden="true">{'✓' if all_ok else '!'}</span> {f'{passed}/{total} checks passed' if all_ok else f'{total - passed} failed'}
+    <div class="inline-flex shrink-0 items-center gap-2 self-start rounded-md px-4 py-2 text-sm font-semibold tracking-tight shadow-primer-sm ring-1 lg:self-auto {"bg-emerald-50 text-emerald-700 ring-emerald-600/20" if all_ok else "bg-rose-50 text-rose-700 ring-rose-600/20"}" role="status">
+      <span aria-hidden="true">{"✓" if all_ok else "!"}</span> {f"{passed}/{total} checks passed" if all_ok else f"{total - passed} failed"}
     </div>
   </div>
 </header>
@@ -484,7 +480,7 @@ def render_html(
         <thead class="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
           <tr><th class="px-4 py-3">Framework</th><th class="px-4 py-3">Scenario</th><th class="px-4 py-3">Mode</th><th class="px-4 py-3">Refund</th><th class="px-4 py-3 text-right">Provider calls</th><th class="px-4 py-3">Gateway record</th><th class="px-4 py-3 text-right">Scripted cost</th><th class="px-4 py-3">Journal</th><th class="px-4 py-3 text-right">Run</th></tr>
         </thead>
-        <tbody>{''.join(scenario_rows)}</tbody>
+        <tbody>{"".join(scenario_rows)}</tbody>
       </table>
     </div>
   </section>
@@ -510,9 +506,17 @@ def render_html(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--html", nargs="?", const="framework-proof.html", metavar="PATH", help="write a self-contained Tailwind CSS report")
+    parser.add_argument(
+        "--html",
+        nargs="?",
+        const="framework-proof.html",
+        metavar="PATH",
+        help="write a self-contained Tailwind CSS report",
+    )
     parser.add_argument("--json", metavar="PATH", help="write raw measured results and checks")
-    parser.add_argument("--latency-json", metavar="PATH", help="embed latency results from examples/frameworks/run.py --latency-json")
+    parser.add_argument(
+        "--latency-json", metavar="PATH", help="embed latency results from examples/frameworks/run.py --latency-json"
+    )
     args = parser.parse_args()
     started = time.monotonic()
     print("Jackline framework proof: local, scripted, no API keys or network\n")
@@ -536,7 +540,7 @@ def main() -> int:
     if args.latency_json:
         latency = json.loads(Path(args.latency_json).read_text())
     payload = {
-        "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "generated_at": datetime.datetime.now(datetime.UTC).isoformat(),
         "platform": platform.platform(),
         "python": platform.python_version(),
         "jackline_version": subprocess.run(

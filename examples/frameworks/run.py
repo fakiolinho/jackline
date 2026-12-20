@@ -45,9 +45,7 @@ FRAMEWORKS: dict[str, dict] = {
             "langchain-aws==1.10.4",
         ],
         "runs": [
-            (api, s)
-            for api in ("openai-chat", "openai-responses", "anthropic", "gemini")
-            for s in ("json", "stream")
+            (api, s) for api in ("openai-chat", "openai-responses", "anthropic", "gemini") for s in ("json", "stream")
         ]
         + [("bedrock", s) for s in ("json", "stream")],
     },
@@ -371,7 +369,9 @@ def main() -> int:
             summary = os.environ.get("GITHUB_STEP_SUMMARY")
             if summary:
                 with open(summary, "a") as f:
-                    f.write("| Framework | API | Calls | Gateway overhead p50 (ms) | p95 (ms) | Provider start p50 (ms) | p95 (ms) |\n|---|---|---:|---:|---:|---:|---:|\n")
+                    f.write(
+                        "| Framework | API | Calls | Gateway overhead p50 (ms) | p95 (ms) | Provider start p50 (ms) | p95 (ms) |\n|---|---|---:|---:|---:|---:|---:|\n"
+                    )
                     for row in latency_rows:
                         f.write(
                             f"| {row['framework']} | {row['api']} | {row['calls']} | "
@@ -380,7 +380,7 @@ def main() -> int:
                         )
             print(f"\nGateway overhead measured across {len(latency_rows)} frameworks ({latency_runs} runs each).")
             return 0
-        for name in ([] if budget_only else names):
+        for name in [] if budget_only else names:
             fw = FRAMEWORKS[name]
             packages = [re.split(r"==", p)[0] if latest else p for p in fw.get("packages", [])]
             for api, mode in fw["runs"]:
@@ -537,7 +537,7 @@ def main() -> int:
                     print("    " + "\n    ".join(text.strip().splitlines()[-15:]), flush=True)
 
         # The journal: each framework's calls under its own scope, and a chain that verifies.
-        for name in ([] if budget_only else names):
+        for name in [] if budget_only else names:
             report = subprocess.run(
                 [
                     gateway_binary(),

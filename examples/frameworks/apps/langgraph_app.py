@@ -1,7 +1,5 @@
 """LangGraph and LangChain: `create_agent` with each provider's chat model."""
 
-import os
-
 import scenario
 from langchain.agents import create_agent
 from langchain_core.tools import tool

@@ -177,9 +177,7 @@ async def run_episode(
                 {
                     "type": "model",
                     "text": text,
-                    "tool_calls": [
-                        {"tool": c.function, "args": dict(c.args)} for c in (calls or [])
-                    ],
+                    "tool_calls": [{"tool": c.function, "args": dict(c.args)} for c in (calls or [])],
                 }
             )
         return last["role"] == "assistant" and bool(last.get("tool_calls"))

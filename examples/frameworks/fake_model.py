@@ -90,9 +90,7 @@ def message_text(content) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return " ".join(
-            p.get("text", "") if isinstance(p, dict) else str(p) for p in content
-        )
+        return " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
     return ""
 
 
@@ -143,30 +141,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.bedrock(req, stream)
         self.reply({"error": f"not found: {path}"}, status=404)
 
-
     # Amazon Bedrock Converse / ConverseStream
     def bedrock(self, req, stream):
         messages = req.get("messages", [])
-        results = sum(
-            1
-            for m in messages
-            for b in m.get("content", [])
-            if isinstance(b, dict) and "toolResult" in b
-        )
+        results = sum(1 for m in messages for b in m.get("content", []) if isinstance(b, dict) and "toolResult" in b)
         tools = [
             t["toolSpec"]["name"]
             for t in req.get("toolConfig", {}).get("tools", [])
             if isinstance(t, dict) and t.get("toolSpec", {}).get("name")
         ]
         prompt = " ".join(
-            b.get("text", "")
-            for m in messages
-            for b in m.get("content", [])
-            if isinstance(b, dict) and b.get("text")
+            b.get("text", "") for m in messages for b in m.get("content", []) if isinstance(b, dict) and b.get("text")
         )
         step = None
         step = loop_step(prompt, tools, results) or script(results, tools)
-        model = self.path.split("/model/", 1)[1].rsplit("/", 1)[0] if "/model/" in self.path else "bedrock-test"
         usage = {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120}
         if not stream:
             content = (
@@ -260,10 +248,7 @@ class Handler(BaseHTTPRequestHandler):
         items = items if isinstance(items, list) else []
         results = sum(1 for i in items if isinstance(i, dict) and i.get("type") == "function_call_output")
         tools = [t.get("name") for t in req.get("tools", []) if t.get("type") == "function"]
-        prompt = " ".join(
-            message_text(i.get("content")) if isinstance(i, dict) else ""
-            for i in items
-        )
+        prompt = " ".join(message_text(i.get("content")) if isinstance(i, dict) else "" for i in items)
         step = loop_step(prompt, tools, results) or script(results, tools)
         model = req.get("model", "gpt-test")
         if step:
@@ -387,10 +372,10 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(b, dict) and b.get("type") == "tool_result"
         )
         tools = [t.get("name") for t in req.get("tools", [])]
-        prompt = " ".join(
-            message_text(m.get("content")) for m in req.get("messages", [])
-        ) + " " + " ".join(
-            message_text(m.get("content")) for m in req.get("system", []) if isinstance(m, dict)
+        prompt = (
+            " ".join(message_text(m.get("content")) for m in req.get("messages", []))
+            + " "
+            + " ".join(message_text(m.get("content")) for m in req.get("system", []) if isinstance(m, dict))
         )
         step = loop_step(prompt, tools, results) or script(results, tools)
         model = req.get("model", "claude-test")
@@ -452,11 +437,7 @@ class Handler(BaseHTTPRequestHandler):
             for t in req.get("tools", [])
             for d in t.get("functionDeclarations", t.get("function_declarations", []))
         ]
-        prompt = " ".join(
-            message_text(p.get("text", ""))
-            for c in req.get("contents", [])
-            for p in c.get("parts", [])
-        )
+        prompt = " ".join(message_text(p.get("text", "")) for c in req.get("contents", []) for p in c.get("parts", []))
         step = loop_step(prompt, tools, results) or script(results, tools)
         part = {"functionCall": {"id": f"fc_{results}", "name": step[0], "args": step[1]}} if step else {"text": ANSWER}
         resp = {
