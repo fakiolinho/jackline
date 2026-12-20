@@ -487,148 +487,121 @@ def _category(name: str) -> str:
 
 
 def render_html(results: list[tuple[str, bool, str]], notes: list[str], duration: float) -> str:
-    """A self-contained, printable HTML report for the safety checks."""
+    """A self-contained Tailwind CSS (Primer theme) HTML report."""
     passed = sum(ok for _, ok, _ in results)
     failed = len(results) - passed
     all_ok = failed == 0
     generated = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d %H:%M UTC")
-    status_class = "ok" if all_ok else "fail"
+    status_class = (
+        "text-emerald-700 bg-emerald-50 ring-emerald-600/20" if all_ok else "text-rose-700 bg-rose-50 ring-rose-600/20"
+    )
     status_label = "ALL CHECKS PASSED" if all_ok else f"{failed} CHECK{'S' if failed != 1 else ''} FAILED"
     cards = []
     for name, ok, detail in results:
-        cls = "ok" if ok else "fail"
-        mark = "✓" if ok else "✕"
-        label = "PASS" if ok else "FAIL"
+        if ok:
+            state = "ok"
+            mark = "✓"
+            label = "PASS"
+            edge = "border-emerald-500"
+            badge = "text-emerald-700 bg-emerald-50 ring-emerald-600/20"
+        else:
+            state = "fail"
+            mark = "✕"
+            label = "FAIL"
+            edge = "border-rose-500"
+            badge = "text-rose-700 bg-rose-50 ring-rose-600/20"
         cards.append(
-            f'''<article class="check {cls}" data-state="{cls}">
-  <div class="check-top">
-    <span class="badge {cls}"><span aria-hidden="true">{mark}</span> {label}</span>
-    <span class="tag">{html.escape(_category(name))}</span>
+            f'''<article class="check rounded-4xl border-l-4 {edge} bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5" data-state="{state}">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <span class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold tracking-tight ring-1 {badge}">
+      <span aria-hidden="true">{mark}</span> {label}
+    </span>
+    <span class="rounded-md bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-600 ring-1 ring-slate-200">{html.escape(_category(name))}</span>
   </div>
-  <h2>{html.escape(name)}</h2>
-  <p>{html.escape(detail)}</p>
+  <h2 class="mt-4 font-display text-lg font-semibold leading-8 tracking-tight text-slate-900">{html.escape(name)}</h2>
+  <p class="mt-1 text-sm leading-6 text-slate-600">{html.escape(detail)}</p>
 </article>'''
         )
     notes_html = ""
     if notes:
-        items = "".join(f"<li><code>{html.escape(n)}</code></li>" for n in notes)
-        notes_html = f"""<details class="details">
-  <summary>Detailed run log ({len(notes)})</summary>
-  <ul>{items}</ul>
+        items = "".join(
+            f'<li class="rounded-md bg-blue-50 px-3 py-2 font-mono text-xs leading-6 text-slate-700 ring-1 ring-blue-600/10">{html.escape(n)}</li>'
+            for n in notes
+        )
+        notes_html = f"""<details class="mt-8 rounded-4xl border border-slate-200 bg-white p-8 shadow-primer-lg ring-1 ring-slate-900/5">
+  <summary class="cursor-pointer font-display text-lg font-semibold tracking-tight text-slate-900">Detailed run log ({len(notes)})</summary>
+  <ul class="mt-4 space-y-2 text-sm leading-6 text-slate-600">{items}</ul>
 </details>"""
+    css_path = Path(__file__).with_name("safety_report.css")
+    css = css_path.read_text() if css_path.exists() else ""
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Jackline Safety Report</title>
-<style>
-  :root {{
-    color-scheme: light dark;
-    --bg: #f4f7fb; --card: #ffffff; --text: #0f172a; --muted: #64748b;
-    --border: #e2e8f0; --ok: #15803d; --ok-bg: #dcfce7; --fail: #b91c1c;
-    --fail-bg: #fee2e2; --accent: #0f766e; --shadow: 0 8px 24px rgba(15, 23, 42, .07);
-  }}
-  @media (prefers-color-scheme: dark) {{
-    :root {{
-      --bg: #0b1220; --card: #111a2e; --text: #e6edf7; --muted: #94a3b8;
-      --border: #243149; --ok: #4ade80; --ok-bg: #123021; --fail: #fca5a5;
-      --fail-bg: #3a1515; --accent: #2dd4bf; --shadow: 0 8px 24px rgba(0, 0, 0, .25);
-    }}
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{ margin: 0; background: var(--bg); color: var(--text);
-    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; line-height: 1.5; }}
-  main {{ max-width: 980px; margin: 0 auto; padding: 40px 20px 64px; }}
-  header {{ display: flex; justify-content: space-between; gap: 20px; align-items: flex-start;
-    flex-wrap: wrap; margin-bottom: 10px; }}
-  .eyebrow {{ margin: 0 0 6px; color: var(--accent); font-size: .78rem; font-weight: 700;
-    letter-spacing: .12em; text-transform: uppercase; }}
-  h1 {{ margin: 0 0 8px; font-size: 2rem; letter-spacing: -.03em; }}
-  .lede {{ margin: 0; color: var(--muted); max-width: 620px; }}
-  .overall {{ display: inline-flex; align-items: center; gap: 8px; border-radius: 999px;
-    padding: 8px 14px; font-size: .82rem; font-weight: 800; letter-spacing: .04em;
-    background: var(--{status_class}-bg); color: var(--{status_class}); border: 1px solid var(--border); }}
-  .summary {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px;
-    margin: 24px 0; }}
-  .stat {{ background: var(--card); border: 1px solid var(--border); border-radius: 14px;
-    padding: 16px; box-shadow: var(--shadow); }}
-  .stat .value {{ font-size: 1.65rem; font-weight: 800; letter-spacing: -.02em; }}
-  .stat .label {{ color: var(--muted); font-size: .82rem; margin-top: 2px; }}
-  .filters {{ display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 14px; }}
-  .filters button {{ border: 1px solid var(--border); background: var(--card); color: var(--text);
-    padding: 7px 12px; border-radius: 999px; cursor: pointer; font: inherit; font-size: .86rem; }}
-  .filters button.active {{ border-color: var(--accent); color: var(--accent); font-weight: 700; }}
-  .checks {{ display: grid; gap: 12px; }}
-  .check {{ background: var(--card); border: 1px solid var(--border); border-left: 5px solid var(--ok);
-    border-radius: 14px; padding: 16px 18px; box-shadow: var(--shadow); }}
-  .check.fail {{ border-left-color: var(--fail); }}
-  .check.hidden {{ display: none; }}
-  .check-top {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; }}
-  .badge {{ display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 3px 9px;
-    font-size: .72rem; font-weight: 800; letter-spacing: .04em; }}
-  .badge.ok {{ background: var(--ok-bg); color: var(--ok); }}
-  .badge.fail {{ background: var(--fail-bg); color: var(--fail); }}
-  .tag {{ color: var(--muted); font-size: .76rem; border: 1px solid var(--border);
-    border-radius: 999px; padding: 2px 8px; }}
-  .check h2 {{ margin: 10px 0 4px; font-size: 1.04rem; }}
-  .check p {{ margin: 0; color: var(--muted); font-size: .92rem; word-break: break-word; }}
-  .details {{ margin-top: 20px; background: var(--card); border: 1px solid var(--border);
-    border-radius: 14px; padding: 14px 18px; }}
-  .details summary {{ cursor: pointer; font-weight: 700; }}
-  .details ul {{ margin: 12px 0 0; padding-left: 20px; color: var(--muted); font-size: .86rem; }}
-  .details code {{ color: var(--text); white-space: pre-wrap; word-break: break-word; }}
-  footer {{ margin-top: 28px; color: var(--muted); font-size: .8rem; }}
-  @media (max-width: 720px) {{
-    .summary {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
-    h1 {{ font-size: 1.65rem; }}
-  }}
-  @media print {{
-    body {{ background: white; color: black; }}
-    .filters {{ display: none; }}
-    .stat, .check {{ box-shadow: none; }}
-  }}
-</style>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>{css}</style>
 </head>
-<body>
-<main>
-  <header>
+<body class="min-h-screen bg-slate-50 font-sans text-base leading-8 text-slate-700 antialiased">
+<header class="border-b border-slate-200 bg-white">
+  <div class="mx-auto flex max-w-6xl flex-col gap-8 px-4 py-12 sm:px-6 lg:flex-row lg:items-end lg:justify-between lg:px-8">
     <div>
-      <p class="eyebrow">Jackline {html.escape(jl.__version__)} · Local safety report</p>
-      <h1>Safety checks</h1>
-      <p class="lede">A local simulation against a fake model provider and fake provider admin APIs. No API keys or network were used.</p>
+      <p class="text-xs font-semibold uppercase tracking-[0.2em] text-blue-600">Jackline {html.escape(jl.__version__)} · Local safety report</p>
+      <h1 class="mt-3 font-display text-4xl font-semibold tracking-tight text-slate-900 sm:text-5xl">Safety checks</h1>
+      <p class="mt-4 max-w-2xl text-base leading-8 text-slate-600">A local simulation against a fake model provider and fake provider admin APIs. No API keys or network were used.</p>
     </div>
-    <div class="overall" role="status"><span aria-hidden="true">{"✓" if all_ok else "!"}</span> {status_label}</div>
-  </header>
+    <div class="inline-flex shrink-0 items-center gap-2 self-start rounded-md px-4 py-2 text-sm font-semibold tracking-tight shadow-primer-sm ring-1 lg:self-auto {status_class}" role="status">
+      <span aria-hidden="true">{"✓" if all_ok else "!"}</span> {status_label}
+    </div>
+  </div>
+</header>
 
-  <section class="summary" aria-label="Summary">
-    <div class="stat"><div class="value">{passed}/{len(results)}</div><div class="label">Checks passed</div></div>
-    <div class="stat"><div class="value">{failed}</div><div class="label">Checks failed</div></div>
-    <div class="stat"><div class="value">{duration:.1f}s</div><div class="label">Duration</div></div>
-    <div class="stat"><div class="value">{generated}</div><div class="label">Generated</div></div>
+<main class="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-8">
+  <section class="grid grid-cols-2 gap-4 sm:grid-cols-4" aria-label="Summary">
+    <div class="rounded-4xl bg-white p-6 shadow-primer-md ring-1 ring-slate-900/5">
+      <div class="font-display text-2xl font-semibold tracking-tight text-slate-900 sm:text-3xl">{passed}/{len(results)}</div>
+      <div class="mt-1 text-xs font-medium uppercase tracking-wide text-slate-500">Checks passed</div>
+    </div>
+    <div class="rounded-4xl bg-white p-6 shadow-primer-md ring-1 ring-slate-900/5">
+      <div class="font-display text-2xl font-semibold tracking-tight text-slate-900 sm:text-3xl">{failed}</div>
+      <div class="mt-1 text-xs font-medium uppercase tracking-wide text-slate-500">Checks failed</div>
+    </div>
+    <div class="rounded-4xl bg-white p-6 shadow-primer-md ring-1 ring-slate-900/5">
+      <div class="font-display text-2xl font-semibold tracking-tight text-slate-900 sm:text-3xl">{duration:.1f}s</div>
+      <div class="mt-1 text-xs font-medium uppercase tracking-wide text-slate-500">Duration</div>
+    </div>
+    <div class="rounded-4xl bg-white p-6 shadow-primer-md ring-1 ring-slate-900/5">
+      <div class="font-display text-xl font-semibold leading-8 tracking-tight text-slate-900">{generated}</div>
+      <div class="mt-1 text-xs font-medium uppercase tracking-wide text-slate-500">Generated</div>
+    </div>
   </section>
 
-  <div class="filters" role="group" aria-label="Filter checks">
-    <button type="button" class="active" data-filter="all">All ({len(results)})</button>
-    <button type="button" data-filter="ok">Passed ({passed})</button>
-    <button type="button" data-filter="fail">Failed ({failed})</button>
+  <div class="mt-10 flex flex-wrap items-center gap-2" role="group" aria-label="Filter checks">
+    <button type="button" aria-pressed="true" data-filter="all" class="inline-flex justify-center rounded-md border border-slate-200 bg-white px-4 py-1.5 text-sm font-semibold tracking-tight text-slate-900 shadow-primer-sm hover:border-slate-300 hover:bg-slate-50 aria-pressed:border-blue-600 aria-pressed:bg-blue-600 aria-pressed:text-white aria-pressed:hover:bg-blue-500">All ({len(results)})</button>
+    <button type="button" aria-pressed="false" data-filter="ok" class="inline-flex justify-center rounded-md border border-slate-200 bg-white px-4 py-1.5 text-sm font-semibold tracking-tight text-slate-900 shadow-primer-sm hover:border-slate-300 hover:bg-slate-50 aria-pressed:border-blue-600 aria-pressed:bg-blue-600 aria-pressed:text-white aria-pressed:hover:bg-blue-500">Passed ({passed})</button>
+    <button type="button" aria-pressed="false" data-filter="fail" class="inline-flex justify-center rounded-md border border-slate-200 bg-white px-4 py-1.5 text-sm font-semibold tracking-tight text-slate-900 shadow-primer-sm hover:border-slate-300 hover:bg-slate-50 aria-pressed:border-blue-600 aria-pressed:bg-blue-600 aria-pressed:text-white aria-pressed:hover:bg-blue-500">Failed ({failed})</button>
   </div>
 
-  <section class="checks" aria-label="Checks">
+  <section class="mt-6 grid gap-4" aria-label="Checks">
     {"".join(cards)}
   </section>
 
   {notes_html}
-  <footer>Generated by <code>examples/safety_tour.py --html</code> · Jackline {html.escape(jl.__version__)}</footer>
+  <footer class="mt-10 text-center text-xs font-medium text-slate-500">Generated by <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700">examples/safety_tour.py --html</code> · Jackline {html.escape(jl.__version__)}</footer>
 </main>
 <script>
-  const buttons = [...document.querySelectorAll('.filters button')];
+  const buttons = [...document.querySelectorAll('[data-filter]')];
   const checks = [...document.querySelectorAll('.check')];
   for (const button of buttons) {{
     button.addEventListener('click', () => {{
-      buttons.forEach(b => b.classList.toggle('active', b === button));
+      buttons.forEach(b => b.setAttribute('aria-pressed', String(b === button)));
       const filter = button.dataset.filter;
-      checks.forEach(card => card.classList.toggle('hidden', filter !== 'all' && card.dataset.state !== filter));
+      checks.forEach(card => {{
+        card.hidden = filter !== 'all' && card.dataset.state !== filter;
+      }});
     }});
   }}
 </script>
