@@ -5,13 +5,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "frameworks" / "apps"))
 import scenario
-from agency_swarm import Agency, Agent, OpenAIChatCompletionsModel, function_tool
+from agency_swarm import Agency, Agent, OpenAIChatCompletionsModel, OpenAIResponsesModel, function_tool
 from agency_swarm.tools import Handoff
 from openai import AsyncOpenAI
 
-_api, _stream, gw, key = scenario.args()
+api, _stream, gw, key = scenario.args()
 client = AsyncOpenAI(base_url=f"{gw}/v1", api_key=key)
-model = OpenAIChatCompletionsModel(model=scenario.OPENAI_MODEL, openai_client=client)
+if api == "openai-responses":
+    model = OpenAIResponsesModel(model=scenario.OPENAI_MODEL, openai_client=client)
+else:
+    model = OpenAIChatCompletionsModel(model=scenario.OPENAI_MODEL, openai_client=client)
 
 triage = Agent(
     name="triage",

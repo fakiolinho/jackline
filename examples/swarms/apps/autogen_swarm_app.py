@@ -13,7 +13,7 @@ from autogen_ext.models.openai import OpenAIChatCompletionClient
 
 
 async def main():
-    _api, _stream, gw, key = scenario.args()
+    _api, stream, gw, key = scenario.args()
     model_info = {
         "vision": False,
         "function_calling": True,
@@ -32,12 +32,14 @@ async def main():
         model_client=client,
         tools=[scenario.search_documents],
         handoffs=["refunds"],
+        model_client_stream=stream,
         system_message="You triage retail requests. Search first, then hand off refunds.",
     )
     refunds = AssistantAgent(
         "refunds",
         model_client=client,
         tools=[scenario.refund_order],
+        model_client_stream=stream,
         system_message="You handle refunds.",
     )
     team = Swarm(
@@ -45,8 +47,14 @@ async def main():
         termination_condition=MaxMessageTermination(8),
         max_turns=8,
     )
-    result = await team.run(task=scenario.PROMPT)
-    scenario.done(result.messages[-1].content)
+    if stream:
+        last = None
+        async for message in team.run_stream(task=scenario.PROMPT):
+            last = message
+        scenario.done(getattr(last, "content", ""))
+    else:
+        result = await team.run(task=scenario.PROMPT)
+        scenario.done(result.messages[-1].content)
 
 
 asyncio.run(main())

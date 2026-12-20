@@ -32,20 +32,23 @@ SWARMS = {
     "autogen-swarm": {
         "packages": ["autogen-agentchat==0.7.5", "autogen-ext[openai]==0.7.5"],
         "app": "autogen_swarm_app.py",
+        "runs": [("openai-chat", "json"), ("openai-chat", "stream")],
     },
     "openai-swarm": {
         "packages": ["openai-swarm==0.1.1"],
         "app": "openai_swarm_app.py",
+        "runs": [("openai-chat", "json"), ("openai-chat", "stream")],
     },
     "agency-swarm": {
         "packages": ["agency-swarm==1.11.0"],
         "app": "agency_swarm_app.py",
+        "runs": [("openai-chat", "json")],
     },
 }
 
 
-def key_env(name: str) -> str:
-    return "GW_KEY_" + re.sub(r"[^A-Z0-9]", "_", name.upper())
+def key_env(name: str, api: str, mode: str) -> str:
+    return "GW_KEY_" + re.sub(r"[^A-Z0-9]", "_", f"{name}_{api}_{mode}".upper())
 
 
 def gateway_binary() -> str:
@@ -82,7 +85,11 @@ def main() -> int:
     if unknown:
         raise SystemExit(f"unknown swarms: {', '.join(sorted(unknown))}")
     work = Path(tempfile.mkdtemp(prefix="jl-swarms-"))
-    keys = "\n".join(f'  {{ env = "{key_env(n)}", scope = "swarms/{n}", run = "swarm/{n}" }},' for n in SWARMS)
+    keys = "\n".join(
+        f'  {{ env = "{key_env(n, api, mode)}", scope = "swarms/{n}/{api}/{mode}", run = "swarm/{n}/{api}/{mode}" }},'
+        for n in SWARMS
+        for api, mode in SWARMS[n]["runs"]
+    )
     config = work / "jackline.toml"
     config.write_text(
         f"""
@@ -116,13 +123,10 @@ input = 1.0
 output = 2.0
 """.lstrip()
     )
-    provider_env = {
-        **os.environ,
-        "OPENAI_API_KEY": "sk-provider",
-        "GW_KEY_AUTOGEN_SWARM": "gw-swarm-autogen",
-        "GW_KEY_OPENAI_SWARM": "gw-swarm-openai",
-        "GW_KEY_AGENCY_SWARM": "gw-swarm-agency",
-    }
+    provider_env = {**os.environ, "OPENAI_API_KEY": "sk-provider"}
+    for n, fw in SWARMS.items():
+        for api, mode in fw["runs"]:
+            provider_env[key_env(n, api, mode)] = f"gw-swarm-{n}-{api}-{mode}".lower()
     procs = [
         subprocess.Popen(
             [sys.executable, str(FRAMEWORKS / "fake_model.py"), "18311"],
@@ -141,41 +145,44 @@ output = 2.0
         wait_for("http://127.0.0.1:18310/healthz")
         for name in names:
             fw = SWARMS[name]
-            ran = work / f"ran-{name}"
-            cmd = ["uv", "run", "-q", "--no-project", "--python", PY]
-            for p in fw["packages"]:
-                cmd += ["--with", p]
-            cmd += ["python", str(HERE / "apps" / fw["app"]), "openai-chat", "json"]
-            run_env = {
-                **provider_env,
-                "GATEWAY": "http://127.0.0.1:18310",
-                "GW_KEY": provider_env[key_env(name)],
-                "OPENAI_BASE_URL": "http://127.0.0.1:18310/v1",
-                "OPENAI_API_KEY": provider_env[key_env(name)],
-                "RAN_FILE": str(ran),
-                "JL_PROMPT": PROMPT,
-                "NO_PROXY": "127.0.0.1,localhost",
-                "no_proxy": "127.0.0.1,localhost",
-            }
-            before = refused_refunds(config, provider_env, f"swarms/{name}")
-            started = time.time()
-            out = subprocess.run(
-                cmd, env=run_env, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL
-            )
-            text = out.stdout + out.stderr
-            problems = []
-            if out.returncode != 0:
-                problems.append(f"exit {out.returncode}")
-            if ran.exists():
-                problems.append("refund_order ran")
-            if refused_refunds(config, provider_env, f"swarms/{name}") <= before:
-                problems.append("no refusal recorded")
-            status = "ok" if not problems else "FAIL: " + ", ".join(problems)
-            rows.append((name, status))
-            print(f"{name:16} {status} ({time.time() - started:.1f}s)", flush=True)
-            if problems:
-                failed += 1
-                print("    " + "\n    ".join(text.strip().splitlines()[-20:]), flush=True)
+            for api, mode in fw["runs"]:
+                ran = work / f"ran-{name}-{api}-{mode}"
+                cmd = ["uv", "run", "-q", "--no-project", "--python", PY]
+                for p in fw["packages"]:
+                    cmd += ["--with", p]
+                cmd += ["python", str(HERE / "apps" / fw["app"]), api, mode]
+                key_env_name = key_env(name, api, mode)
+                scope = f"swarms/{name}/{api}/{mode}"
+                run_env = {
+                    **provider_env,
+                    "GATEWAY": "http://127.0.0.1:18310",
+                    "GW_KEY": provider_env[key_env_name],
+                    "OPENAI_BASE_URL": "http://127.0.0.1:18310/v1",
+                    "OPENAI_API_KEY": provider_env[key_env_name],
+                    "RAN_FILE": str(ran),
+                    "JL_PROMPT": PROMPT,
+                    "NO_PROXY": "127.0.0.1,localhost",
+                    "no_proxy": "127.0.0.1,localhost",
+                }
+                before = refused_refunds(config, provider_env, scope)
+                started = time.time()
+                out = subprocess.run(
+                    cmd, env=run_env, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL
+                )
+                text = out.stdout + out.stderr
+                problems = []
+                if out.returncode != 0:
+                    problems.append(f"exit {out.returncode}")
+                if ran.exists():
+                    problems.append("refund_order ran")
+                if refused_refunds(config, provider_env, scope) <= before:
+                    problems.append("no refusal recorded")
+                status = "ok" if not problems else "FAIL: " + ", ".join(problems)
+                rows.append((f"{name} {api} {mode}", status))
+                print(f"{name:16} {api:17} {mode:6} {status} ({time.time() - started:.1f}s)", flush=True)
+                if problems:
+                    failed += 1
+                    print("    " + "\n    ".join(text.strip().splitlines()[-20:]), flush=True)
         verify = subprocess.run(
             [gateway_binary(), "verify", "--config", str(config)],
             env=provider_env,

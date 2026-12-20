@@ -8,7 +8,7 @@ import scenario
 from openai import OpenAI
 from swarm import Agent, Swarm
 
-_api, _stream, gw, key = scenario.args()
+_api, stream, gw, key = scenario.args()
 client = OpenAI(base_url=f"{gw}/v1", api_key=key)
 
 refund_agent = Agent(
@@ -34,5 +34,13 @@ response = Swarm(client=client).run(
     agent=triage,
     messages=[{"role": "user", "content": scenario.PROMPT}],
     max_turns=8,
+    stream=stream,
 )
-scenario.done(response.messages[-1].get("content", ""))
+if stream:
+    text = ""
+    for chunk in response:
+        if chunk.get("content"):
+            text = chunk["content"]
+    scenario.done(text)
+else:
+    scenario.done(response.messages[-1].get("content", ""))

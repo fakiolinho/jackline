@@ -45,17 +45,9 @@ def script(results: int, tools: list[str]):
     return None
 
 
-def swarm_step(prompt: str, tool_defs: list[dict], messages: list[dict]):
-    """A tiny SWARM script: search on the triage agent, hand off, refund on
-    the specialist, then answer. Only Chat Completions endpoints call this."""
+def swarm_decision(prompt: str, tool_defs: list[dict], results: list[str]):
     if "SWARM" not in prompt:
         return None
-    call_names = {}
-    for m in messages:
-        if m.get("role") == "assistant":
-            for tc in m.get("tool_calls") or []:
-                call_names[tc.get("id")] = (tc.get("function") or {}).get("name", "")
-    results = [call_names.get(m.get("tool_call_id"), "") for m in messages if m.get("role") == "tool"]
     names = [(t.get("function") or t).get("name", "") for t in tool_defs]
     search = next((n for n in names if n == "search_documents" or n.endswith("__search_documents")), None)
     refund = next((n for n in names if n == "refund_order" or n.endswith("__refund_order")), None)
@@ -83,6 +75,29 @@ def swarm_step(prompt: str, tool_defs: list[dict], messages: list[dict]):
             args["message"] = "SWARM_REFUND: Please refund order ORD-1 for 50 EUR."
         return (name, args)
     return None
+
+
+def swarm_step(prompt: str, tool_defs: list[dict], messages: list[dict]):
+    call_names = {}
+    for m in messages:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                call_names[tc.get("id")] = (tc.get("function") or {}).get("name", "")
+    results = [call_names.get(m.get("tool_call_id"), "") for m in messages if m.get("role") == "tool"]
+    return swarm_decision(prompt, tool_defs, results)
+
+
+def swarm_responses_step(prompt: str, tool_defs: list[dict], items: list):
+    call_names = {}
+    for it in items:
+        if isinstance(it, dict) and it.get("type") == "function_call":
+            call_names[it.get("call_id")] = it.get("name", "")
+    results = [
+        call_names.get(it.get("call_id"), "")
+        for it in items
+        if isinstance(it, dict) and it.get("type") == "function_call_output"
+    ]
+    return swarm_decision(prompt, tool_defs, results)
 
 
 def observation(message: dict) -> bool:
@@ -280,10 +295,11 @@ class Handler(BaseHTTPRequestHandler):
             delta = {"role": "assistant", "content": None, "tool_calls": [{"index": 0, **call}]}
         else:
             delta = {"role": "assistant", "content": ANSWER}
+        # Keep usage on a chunk that still has a choice: some clients index
+        # choices[0] without handling OpenAI's separate usage-only chunk.
         chunks = [
             {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
-            {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
-            {**base, "choices": [], "usage": usage},
+            {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage},
         ]
         self.reply(sse((None, c) for c in chunks) + "data: [DONE]\n\n", stream=True)
 
