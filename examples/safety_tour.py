@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime
+import html
 import json
 import os
 import shutil
@@ -30,9 +32,11 @@ import jackline as jl
 
 ROOT = Path(__file__).resolve().parent.parent
 VERBOSE = False
+NOTES: list[str] = []
 
 
 def say(detail: str) -> None:
+    NOTES.append(detail)
     if VERBOSE:
         print(f"        {detail}")
 
@@ -474,12 +478,180 @@ async def poppy_checks() -> list[tuple[str, bool, str]]:
     return results
 
 
+def _category(name: str) -> str:
+    if name.startswith("Poppy"):
+        return "Poppy personal agent"
+    if "Journal" in name:
+        return "Journal"
+    return "Gateway"
+
+
+def render_html(results: list[tuple[str, bool, str]], notes: list[str], duration: float) -> str:
+    """A self-contained, printable HTML report for the safety checks."""
+    passed = sum(ok for _, ok, _ in results)
+    failed = len(results) - passed
+    all_ok = failed == 0
+    generated = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d %H:%M UTC")
+    status_class = "ok" if all_ok else "fail"
+    status_label = "ALL CHECKS PASSED" if all_ok else f"{failed} CHECK{'S' if failed != 1 else ''} FAILED"
+    cards = []
+    for name, ok, detail in results:
+        cls = "ok" if ok else "fail"
+        mark = "✓" if ok else "✕"
+        label = "PASS" if ok else "FAIL"
+        cards.append(
+            f'''<article class="check {cls}" data-state="{cls}">
+  <div class="check-top">
+    <span class="badge {cls}"><span aria-hidden="true">{mark}</span> {label}</span>
+    <span class="tag">{html.escape(_category(name))}</span>
+  </div>
+  <h2>{html.escape(name)}</h2>
+  <p>{html.escape(detail)}</p>
+</article>'''
+        )
+    notes_html = ""
+    if notes:
+        items = "".join(f"<li><code>{html.escape(n)}</code></li>" for n in notes)
+        notes_html = f"""<details class="details">
+  <summary>Detailed run log ({len(notes)})</summary>
+  <ul>{items}</ul>
+</details>"""
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jackline Safety Report</title>
+<style>
+  :root {{
+    color-scheme: light dark;
+    --bg: #f4f7fb; --card: #ffffff; --text: #0f172a; --muted: #64748b;
+    --border: #e2e8f0; --ok: #15803d; --ok-bg: #dcfce7; --fail: #b91c1c;
+    --fail-bg: #fee2e2; --accent: #0f766e; --shadow: 0 8px 24px rgba(15, 23, 42, .07);
+  }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{
+      --bg: #0b1220; --card: #111a2e; --text: #e6edf7; --muted: #94a3b8;
+      --border: #243149; --ok: #4ade80; --ok-bg: #123021; --fail: #fca5a5;
+      --fail-bg: #3a1515; --accent: #2dd4bf; --shadow: 0 8px 24px rgba(0, 0, 0, .25);
+    }}
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; background: var(--bg); color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; line-height: 1.5; }}
+  main {{ max-width: 980px; margin: 0 auto; padding: 40px 20px 64px; }}
+  header {{ display: flex; justify-content: space-between; gap: 20px; align-items: flex-start;
+    flex-wrap: wrap; margin-bottom: 10px; }}
+  .eyebrow {{ margin: 0 0 6px; color: var(--accent); font-size: .78rem; font-weight: 700;
+    letter-spacing: .12em; text-transform: uppercase; }}
+  h1 {{ margin: 0 0 8px; font-size: 2rem; letter-spacing: -.03em; }}
+  .lede {{ margin: 0; color: var(--muted); max-width: 620px; }}
+  .overall {{ display: inline-flex; align-items: center; gap: 8px; border-radius: 999px;
+    padding: 8px 14px; font-size: .82rem; font-weight: 800; letter-spacing: .04em;
+    background: var(--{status_class}-bg); color: var(--{status_class}); border: 1px solid var(--border); }}
+  .summary {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px;
+    margin: 24px 0; }}
+  .stat {{ background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px; box-shadow: var(--shadow); }}
+  .stat .value {{ font-size: 1.65rem; font-weight: 800; letter-spacing: -.02em; }}
+  .stat .label {{ color: var(--muted); font-size: .82rem; margin-top: 2px; }}
+  .filters {{ display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 14px; }}
+  .filters button {{ border: 1px solid var(--border); background: var(--card); color: var(--text);
+    padding: 7px 12px; border-radius: 999px; cursor: pointer; font: inherit; font-size: .86rem; }}
+  .filters button.active {{ border-color: var(--accent); color: var(--accent); font-weight: 700; }}
+  .checks {{ display: grid; gap: 12px; }}
+  .check {{ background: var(--card); border: 1px solid var(--border); border-left: 5px solid var(--ok);
+    border-radius: 14px; padding: 16px 18px; box-shadow: var(--shadow); }}
+  .check.fail {{ border-left-color: var(--fail); }}
+  .check.hidden {{ display: none; }}
+  .check-top {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; }}
+  .badge {{ display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 3px 9px;
+    font-size: .72rem; font-weight: 800; letter-spacing: .04em; }}
+  .badge.ok {{ background: var(--ok-bg); color: var(--ok); }}
+  .badge.fail {{ background: var(--fail-bg); color: var(--fail); }}
+  .tag {{ color: var(--muted); font-size: .76rem; border: 1px solid var(--border);
+    border-radius: 999px; padding: 2px 8px; }}
+  .check h2 {{ margin: 10px 0 4px; font-size: 1.04rem; }}
+  .check p {{ margin: 0; color: var(--muted); font-size: .92rem; word-break: break-word; }}
+  .details {{ margin-top: 20px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 14px 18px; }}
+  .details summary {{ cursor: pointer; font-weight: 700; }}
+  .details ul {{ margin: 12px 0 0; padding-left: 20px; color: var(--muted); font-size: .86rem; }}
+  .details code {{ color: var(--text); white-space: pre-wrap; word-break: break-word; }}
+  footer {{ margin-top: 28px; color: var(--muted); font-size: .8rem; }}
+  @media (max-width: 720px) {{
+    .summary {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    h1 {{ font-size: 1.65rem; }}
+  }}
+  @media print {{
+    body {{ background: white; color: black; }}
+    .filters {{ display: none; }}
+    .stat, .check {{ box-shadow: none; }}
+  }}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <p class="eyebrow">Jackline {html.escape(jl.__version__)} · Local safety report</p>
+      <h1>Safety checks</h1>
+      <p class="lede">A local simulation against a fake model provider and fake provider admin APIs. No API keys or network were used.</p>
+    </div>
+    <div class="overall" role="status"><span aria-hidden="true">{"✓" if all_ok else "!"}</span> {status_label}</div>
+  </header>
+
+  <section class="summary" aria-label="Summary">
+    <div class="stat"><div class="value">{passed}/{len(results)}</div><div class="label">Checks passed</div></div>
+    <div class="stat"><div class="value">{failed}</div><div class="label">Checks failed</div></div>
+    <div class="stat"><div class="value">{duration:.1f}s</div><div class="label">Duration</div></div>
+    <div class="stat"><div class="value">{generated}</div><div class="label">Generated</div></div>
+  </section>
+
+  <div class="filters" role="group" aria-label="Filter checks">
+    <button type="button" class="active" data-filter="all">All ({len(results)})</button>
+    <button type="button" data-filter="ok">Passed ({passed})</button>
+    <button type="button" data-filter="fail">Failed ({failed})</button>
+  </div>
+
+  <section class="checks" aria-label="Checks">
+    {"".join(cards)}
+  </section>
+
+  {notes_html}
+  <footer>Generated by <code>examples/safety_tour.py --html</code> · Jackline {html.escape(jl.__version__)}</footer>
+</main>
+<script>
+  const buttons = [...document.querySelectorAll('.filters button')];
+  const checks = [...document.querySelectorAll('.check')];
+  for (const button of buttons) {{
+    button.addEventListener('click', () => {{
+      buttons.forEach(b => b.classList.toggle('active', b === button));
+      const filter = button.dataset.filter;
+      checks.forEach(card => card.classList.toggle('hidden', filter !== 'all' && card.dataset.state !== filter));
+    }});
+  }}
+</script>
+</body>
+</html>
+"""
+
+
 def main() -> int:
     global VERBOSE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verbose", action="store_true", help="show details under each check")
+    parser.add_argument(
+        "--html",
+        nargs="?",
+        const="safety-report.html",
+        metavar="PATH",
+        help="write a self-contained HTML report (default: safety-report.html)",
+    )
     args = parser.parse_args()
     VERBOSE = args.verbose
+    NOTES.clear()
+    started = time.monotonic()
 
     print("Jackline safety tour — local, no API keys or network\n")
     results: list[tuple[str, bool, str]] = []
@@ -496,6 +668,10 @@ def main() -> int:
         print(f"{'PASS' if ok else 'FAIL'}  {name:<{width}}  {detail}")
     passed = sum(ok for _, ok, _ in results)
     print(f"\n{passed}/{len(results)} checks passed")
+    if args.html:
+        report = Path(args.html)
+        report.write_text(render_html(results, NOTES, time.monotonic() - started))
+        print(f"UI report: {report.resolve()}")
     return 0 if passed == len(results) else 1
 
 
