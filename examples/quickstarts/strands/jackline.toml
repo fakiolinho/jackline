@@ -1,0 +1,34 @@
+# Required: the provider key stays in the gateway; the agent only sees a gateway key.
+# OPENAI_API_KEY=sk-...  GATEWAY_KEY=gw-local-...  ./run.sh --live
+listen = "127.0.0.1:18080"
+mode = "enforce"
+journal = "journal.db"
+default_policy = "support"
+default_max_output_tokens = 512
+
+[upstream]
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[auth]
+keys = [{ env = "GATEWAY_KEY", scope = "agents/strands" }]
+
+[policy.support]
+allow_tools = ["search_documents", "refund_order"]
+
+[policy.support.tool.search_documents]
+output_label = "untrusted"
+
+[policy.support.tool.refund_order]
+requires_trusted = true
+# To ask a human instead of refusing, add:
+# otherwise = "approve"
+# [approvals]
+# webhook_url = "http://127.0.0.1:18999/approve"
+# timeout_seconds = 60
+
+# Built-in prices for the model you choose. Check your provider's pricing page.
+[prices."gpt-5.4-mini"]
+input = 0.75
+cached_input = 0.075
+output = 4.50

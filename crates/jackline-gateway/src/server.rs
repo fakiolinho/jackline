@@ -45,9 +45,18 @@ pub fn upstream_client(
         .connect_timeout(Duration::from_secs(10)))
 }
 
+/// The gateway's AWS credentials and endpoint for the Bedrock route.
+pub struct BedrockAuth {
+    pub region: String,
+    pub base_url: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub session_token: Option<String>,
+}
+
 pub struct App {
     pub config: Config,
-    pub journal: Journal,
+    pub journal: Arc<Journal>,
     pub budgets: BudgetStore,
     pub metrics: Metrics,
     /// The key exchange of each upstream connection.
@@ -60,6 +69,7 @@ pub struct App {
     upstream_key: String,
     anthropic_key: Option<String>,
     gemini_key: Option<String>,
+    bedrock: Option<BedrockAuth>,
     /// Each gateway key's hash, and the scope and run it stands for.
     gateway_keys: HashMap<blake3::Hash, KeyScope>,
     /// The configured keys, without their secrets, for the admin status API.
@@ -76,6 +86,10 @@ pub struct App {
     pub(crate) brake_lock: tokio::sync::Mutex<()>,
     /// The last upstream brake outcomes, for the admin status API.
     pub(crate) brake_results: Mutex<Vec<crate::brake::BrakeOutcome>>,
+    /// Pending approval persistence, with the optional approval webhook.
+    pub(crate) approvals: Option<Arc<crate::approvals::ApprovalService>>,
+    /// Optional OpenTelemetry OTLP/HTTP export.
+    pub(crate) otel: Option<Arc<crate::otel::OtelExporter>>,
     run_counter: AtomicU64,
     redactor: Redactor,
 }
@@ -268,7 +282,23 @@ impl App {
             })?),
             None => None,
         };
-        let journal = Journal::open(&config.journal)?;
+        let bedrock = match &config.bedrock {
+            Some(b) => Some(BedrockAuth {
+                region: b.region.clone(),
+                base_url: b.resolved_base_url(),
+                access_key: std::env::var(&b.access_key_env).map_err(|_| {
+                    anyhow::anyhow!("the AWS access key isn't set: export {}", b.access_key_env)
+                })?,
+                secret_key: std::env::var(&b.secret_key_env).map_err(|_| {
+                    anyhow::anyhow!("the AWS secret key isn't set: export {}", b.secret_key_env)
+                })?,
+                session_token: std::env::var(&b.session_token_env)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty()),
+            }),
+            None => None,
+        };
+        let journal = Arc::new(Journal::open(&config.journal)?);
         let now = now_ms();
         let closed = journal.close_interrupted(now)?;
         if !closed.is_empty() {
@@ -359,6 +389,13 @@ impl App {
             config.egress.ca_file.as_deref(),
         )?
         .build()?;
+        let approvals = crate::approvals::service_from_config(
+            &config.approvals,
+            brake_client.clone(),
+            journal.clone(),
+            admin_key.is_some(),
+        )?;
+        let otel = crate::otel::exporter_from_config(&config.otel)?;
         Ok(Arc::new(App {
             metrics: Metrics::default(),
             egress,
@@ -369,6 +406,7 @@ impl App {
             upstream_key,
             anthropic_key,
             gemini_key,
+            bedrock,
             gateway_keys,
             known_keys,
             admin_key,
@@ -377,6 +415,8 @@ impl App {
             brake_client,
             brake_lock: tokio::sync::Mutex::new(()),
             brake_results: Mutex::new(Vec::new()),
+            approvals,
+            otel,
             run_counter: AtomicU64::new(0),
             redactor: Redactor::new(&config.redaction)?,
             config,
@@ -675,7 +715,17 @@ impl App {
             .get("x-api-key")
             .or_else(|| headers.get("x-goog-api-key"))
             .and_then(|v| v.to_str().ok());
-        let token = bearer.or(api_key)?;
+        // AWS SDKs sign with SigV4: the access key id is the gateway key.
+        let sigv4_key = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.starts_with("AWS4-HMAC-SHA256 "))
+            .and_then(|v| {
+                v.split([' ', ','])
+                    .find_map(|part| part.strip_prefix("Credential="))
+                    .and_then(|cred| cred.split('/').next())
+            });
+        let token = bearer.or(api_key).or(sigv4_key)?;
         self.gateway_keys
             .get(&blake3::hash(token.trim().as_bytes()))
             .cloned()
@@ -730,6 +780,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/jackline/v1/admin/keys/{id}/resume",
             axum::routing::post(admin_resume),
+        )
+        .route("/jackline/v1/admin/approvals", get(admin_approvals))
+        .route(
+            "/jackline/v1/admin/approvals/{id}/approve",
+            axum::routing::post(admin_approve),
+        )
+        .route(
+            "/jackline/v1/admin/approvals/{id}/deny",
+            axum::routing::post(admin_deny),
         )
         .fallback(proxy)
         .with_state(app)
@@ -929,6 +988,154 @@ async fn admin_resume(
     }
 }
 
+async fn admin_approvals(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = app.admin_authorized(&headers) {
+        return resp;
+    }
+    let now = now_ms();
+    let _ = app.journal.expire_pending_approvals(now);
+    match app.journal.list_approvals(now, 50) {
+        Ok((pending, recent)) => {
+            axum::Json(json!({"pending": pending, "recent": recent})).into_response()
+        }
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+/// Optional JSON body for an approval decision: `{"by": "...", "reason": "..."}`.
+async fn admin_decision_body(
+    req: Request,
+    default_reason: &str,
+) -> Result<(String, String), Response> {
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return Err(api_error(
+                Endpoint::Other,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_decision",
+                "Jackline gateway: the decision body is too large.",
+                Value::Null,
+            ))
+        }
+    };
+    let v: Value =
+        if body.is_empty() {
+            Value::Null
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(_) => return Err(api_error(
+                    Endpoint::Other,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_decision",
+                    "Jackline gateway: send JSON like {\"by\": \"alice\", \"reason\": \"...\"}.",
+                    Value::Null,
+                )),
+            }
+        };
+    let by = v
+        .get("by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("admin")
+        .to_string();
+    let reason = v
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_reason)
+        .to_string();
+    if by.len() > 256 || reason.len() > 512 {
+        return Err(api_error(
+            Endpoint::Other,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_decision",
+            "Jackline gateway: by must be at most 256 characters and reason at most 512.",
+            Value::Null,
+        ));
+    }
+    Ok((by, reason))
+}
+
+async fn admin_approval_decision(
+    app: Arc<App>,
+    id: String,
+    status: &str,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    if let Err(resp) = app.admin_authorized(&headers) {
+        return resp;
+    }
+    let default_reason = if status == "approved" {
+        "approved by admin"
+    } else {
+        "denied by admin"
+    };
+    let (by, reason) = match admin_decision_body(req, default_reason).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let now = now_ms();
+    let _ = app.journal.expire_pending_approvals(now);
+    match app
+        .journal
+        .decide_approval(&id, status, &by, Some(&reason), now)
+    {
+        Ok(Some(row)) => {
+            app.metrics.count(if status == "approved" {
+                "admin_approve"
+            } else {
+                "admin_deny"
+            });
+            axum::Json(row).into_response()
+        }
+        Ok(None) => api_error(
+            Endpoint::Other,
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "approval_not_pending",
+            &format!(
+                "Jackline gateway: no pending approval has id {id} (it may be decided or expired)."
+            ),
+            Value::Null,
+        ),
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_approve(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    admin_approval_decision(app, id, "approved", req).await
+}
+
+async fn admin_deny(State(app): State<Arc<App>>, Path(id): Path<String>, req: Request) -> Response {
+    admin_approval_decision(app, id, "denied", req).await
+}
+
 /// `POST /jackline/v1/endorse` with `{"run_id": "...", "call_ids": [...]}`:
 /// those tool results no longer taint the run's context.
 async fn endorse(State(app): State<Arc<App>>, req: Request) -> Response {
@@ -1098,6 +1305,8 @@ fn api_error(
 ) -> Response {
     let body = if endpoint == Endpoint::Messages {
         json!({"type": "error", "error": {"type": ty, "message": message, "jackline": extra}})
+    } else if endpoint == Endpoint::Bedrock {
+        json!({"message": message, "__type": ty, "jackline": extra})
     } else if endpoint == Endpoint::Gemini {
         // Google's shape: a numeric code, a message and a status name.
         let status_name = match status.as_u16() {
@@ -1152,13 +1361,13 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_string();
     let endpoint = Endpoint::from_path(&path);
-    if !path.starts_with("/v1/") && endpoint != Endpoint::Gemini {
+    if !path.starts_with("/v1/") && endpoint != Endpoint::Gemini && endpoint != Endpoint::Bedrock {
         return api_error(
             endpoint,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             "not_found",
-            "Jackline gateway: only /v1/... provider paths are forwarded.",
+            "Jackline gateway: only /v1/..., Gemini and Bedrock paths are forwarded.",
             Value::Null,
         );
     }
@@ -1202,6 +1411,16 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             "not_found_error",
             "not_found",
             "Jackline gateway: no [anthropic] upstream is configured.",
+            Value::Null,
+        );
+    }
+    if endpoint == Endpoint::Bedrock && app.bedrock.is_none() {
+        return api_error(
+            endpoint,
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "not_found",
+            "Jackline gateway: no [bedrock] upstream is configured.",
             Value::Null,
         );
     }
@@ -1274,19 +1493,22 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     } else {
         serde_json::from_slice(&body).ok()
     };
-    // Gemini puts the model, and whether it streams, in the path.
+    // Gemini and Bedrock put the model, and whether it streams, in the path.
     let gemini = estimate::gemini_call(&path);
-    let model = match &gemini {
-        Some((m, _)) => Some(m.clone()),
-        None => json_body
+    let bedrock_call = estimate::bedrock_call(&path);
+    let model = match (&gemini, &bedrock_call) {
+        (Some((m, _)), _) => Some(m.clone()),
+        (_, Some(b)) => Some(b.model.clone()),
+        _ => json_body
             .as_ref()
             .and_then(|b| b.get("model"))
             .and_then(Value::as_str)
             .map(str::to_string),
     };
-    let stream = match &gemini {
-        Some((_, s)) => *s,
-        None => json_body
+    let stream = match (&gemini, &bedrock_call) {
+        (Some((_, s)), _) => *s,
+        (_, Some(b)) => b.stream,
+        _ => json_body
             .as_ref()
             .and_then(|b| b.get("stream"))
             .and_then(Value::as_bool)
@@ -1393,6 +1615,30 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 estimate::input_token_bound(b),
                 cap.saturating_mul(candidates),
             )
+        }
+        // Bedrock Converse caps output in `inferenceConfig.maxTokens`.
+        (Some(b), Endpoint::Bedrock) => {
+            let cap = b
+                .pointer("/inferenceConfig/maxTokens")
+                .and_then(Value::as_u64);
+            let cap = match cap {
+                Some(c) => c,
+                None => {
+                    let d = app.config.default_max_output_tokens;
+                    if mode == Mode::Enforce {
+                        if !b.get("inferenceConfig").is_some_and(Value::is_object) {
+                            b["inferenceConfig"] = json!({});
+                        }
+                        b["inferenceConfig"]["maxTokens"] = json!(d);
+                        forward_body = Bytes::from(b.to_string());
+                        detail.insert("output_cap_added".into(), json!(d));
+                    } else {
+                        detail.insert("no_output_cap".into(), json!(true));
+                    }
+                    d
+                }
+            };
+            (estimate::input_token_bound(b), cap)
         }
         _ => (0, 0),
     };
@@ -1728,7 +1974,11 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     // Tool and data-flow policy (W4).
     let policy = match (endpoint, &json_body) {
         (
-            Endpoint::Responses | Endpoint::ChatCompletions | Endpoint::Messages | Endpoint::Gemini,
+            Endpoint::Responses
+            | Endpoint::ChatCompletions
+            | Endpoint::Messages
+            | Endpoint::Gemini
+            | Endpoint::Bedrock,
             Some(_),
         ) => {
             match app
@@ -1837,6 +2087,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         _ => Default::default(),
     };
     let payloads = app.config.payload_policy(&scope);
+    let overhead_us = t0.elapsed().as_micros() as u64;
     let start = Start {
         run_id: run_id.clone(),
         started_ms,
@@ -1856,7 +2107,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             PayloadMode::None => String::new(),
             _ => blake3::hash(&body).to_hex().to_string(),
         },
-        overhead_us: t0.elapsed().as_micros() as u64,
+        overhead_us,
         payload_mode: payloads.mode.as_str().into(),
     };
     let row_id = match app.journal.start(&start) {
@@ -1894,7 +2145,12 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         policy: policy.map(|p| (p, labels)),
         gate: None,
         reservation,
-        key_id,
+        key_id: key_id.clone(),
+        scope: scope.as_string(),
+        model: model.clone(),
+        verdict: verdict.clone(),
+        started_ms,
+        overhead_us,
         enforce: mode == Mode::Enforce,
         endpoint,
         price_key,
@@ -1902,7 +2158,11 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         started: t0,
         ttfb: None,
         hasher: blake3::Hasher::new(),
-        watcher: StreamWatcher::new(endpoint),
+        watcher: if endpoint == Endpoint::Bedrock {
+            StreamWatcher::bedrock_stream()
+        } else {
+            StreamWatcher::new(endpoint)
+        },
         json: Vec::new(),
         sse: false,
         status: 0,
@@ -1921,9 +2181,16 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     app.metrics.observe_overhead(t0.elapsed());
 
     // Forward.
-    // Anthropic's API is a separate upstream with its own key header.
+    // Anthropic's API and Bedrock are separate upstreams with their own auth.
     let (base_url, anthropic_key) = match (&app.config.anthropic, &app.anthropic_key) {
         (Some(a), Some(k)) if endpoint == Endpoint::Messages => (a.base_url.as_str(), Some(k)),
+        _ if endpoint == Endpoint::Bedrock => (
+            app.bedrock
+                .as_ref()
+                .map(|b| b.base_url.as_str())
+                .unwrap_or(""),
+            None,
+        ),
         _ => (app.config.upstream.base_url.as_str(), None),
     };
     // The client's `key=` is a gateway key; it never goes upstream.
@@ -1942,6 +2209,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let url = match (endpoint, &app.config.gemini) {
         // Gemini's base URL has no version: the path keeps its own.
         (Endpoint::Gemini, Some(g)) => format!("{}{path}{query}", g.base_url.trim_end_matches('/')),
+        (Endpoint::Bedrock, _) => format!("{}{path}{query}", base_url.trim_end_matches('/')),
         _ => format!(
             "{}{}{query}",
             base_url.trim_end_matches('/'),
@@ -1962,17 +2230,50 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     };
     let mut upstream = client
         .request(parts.method.clone(), &url)
-        .body(forward_body);
+        .body(forward_body.clone());
     upstream = match (anthropic_key, endpoint) {
         (Some(k), _) => upstream.header("x-api-key", k),
         (None, Endpoint::Gemini) => {
             upstream.header("x-goog-api-key", app.gemini_key.as_deref().unwrap_or(""))
         }
+        (None, Endpoint::Bedrock) => {
+            let b = app.bedrock.as_ref().expect("checked above");
+            let signed = crate::sigv4::sign_post(
+                &url,
+                &forward_body,
+                &b.region,
+                "bedrock",
+                &crate::sigv4::Credentials {
+                    access_key: &b.access_key,
+                    secret_key: &b.secret_key,
+                    session_token: b.session_token.as_deref(),
+                },
+                now_ms() / 1000,
+            )
+            .map_err(|e| e.to_string())
+            .unwrap_or_else(|_| crate::sigv4::SignedHeaders {
+                x_amz_date: String::new(),
+                authorization: String::new(),
+                x_amz_security_token: None,
+            });
+            upstream = upstream
+                .header("content-type", "application/json")
+                .header("x-amz-date", signed.x_amz_date)
+                .header("authorization", signed.authorization);
+            if let Some(t) = signed.x_amz_security_token {
+                upstream = upstream.header("x-amz-security-token", t);
+            }
+            upstream
+        }
         (None, _) => upstream.bearer_auth(&app.upstream_key),
     };
     for (name, value) in &parts.headers {
         let n = name.as_str();
-        if HOP_BY_HOP.contains(&n) || n.starts_with("x-jackline-") {
+        if HOP_BY_HOP.contains(&n)
+            || n.starts_with("x-jackline-")
+            || (endpoint == Endpoint::Bedrock
+                && (n.starts_with("x-amz-") || n.starts_with("amz-sdk-") || n == "content-type"))
+        {
             continue;
         }
         upstream = upstream.header(name, value);
@@ -2035,16 +2336,27 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("text/event-stream"));
+        .is_some_and(|v| {
+            v.starts_with("text/event-stream")
+                || v.starts_with("application/vnd.amazon.eventstream")
+        });
     if response.status().is_success() {
         if let Some((policy, labels)) = call.policy.take() {
-            call.gate = Some(crate::toolgate::ToolGate::new(
-                endpoint,
-                policy,
-                labels,
-                mode == Mode::Enforce,
-                call.sse,
-            ));
+            call.gate = Some(
+                crate::toolgate::ToolGate::new(
+                    endpoint,
+                    policy,
+                    labels,
+                    mode == Mode::Enforce,
+                    call.sse,
+                )
+                .with_approvals(
+                    app.approvals.clone(),
+                    &run_id,
+                    &scope.as_string(),
+                    Some(&key_id),
+                ),
+            );
         }
     }
 
@@ -2116,40 +2428,66 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     }
 
     let call = Arc::new(Mutex::new(call));
-    let on_chunk = call.clone();
-    let on_end = call.clone();
-    let chunks = response
-        .bytes_stream()
-        .map(move |chunk| {
-            let mut c = on_chunk.lock().expect("call lock");
-            match chunk {
-                Ok(bytes) => {
-                    c.observe(&bytes);
-                    let out = match c.gate.as_mut() {
-                        Some(g) => Bytes::from(g.feed(&bytes)),
-                        None => bytes,
-                    };
-                    c.sent(&out);
-                    Ok(out)
-                }
-                Err(e) => {
-                    c.note_error(&e);
-                    Err(e)
+    let body_stream = Box::pin(response.bytes_stream())
+        as std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<Bytes>> + Send>>;
+    let chunks = futures_util::stream::unfold(
+        (Some(body_stream), call.clone(), false),
+        |(mut body, call, finished)| async move {
+            if finished {
+                return None;
+            }
+            if let Some(stream) = body.as_mut() {
+                if let Some(chunk) = stream.next().await {
+                    match chunk {
+                        Ok(bytes) => {
+                            let gate = {
+                                let mut c = call.lock().expect("call lock");
+                                c.observe(&bytes);
+                                c.gate.take()
+                            };
+                            let out = match gate {
+                                Some(mut g) => {
+                                    let out = g.feed(&bytes).await;
+                                    let mut c = call.lock().expect("call lock");
+                                    c.gate = Some(g);
+                                    c.sent(&out);
+                                    Bytes::from(out)
+                                }
+                                None => {
+                                    call.lock().expect("call lock").sent(&bytes);
+                                    bytes
+                                }
+                            };
+                            return Some((Ok(out), (body, call, false)));
+                        }
+                        Err(e) => {
+                            call.lock().expect("call lock").note_error(&e);
+                            return Some((Err(e), (body, call, false)));
+                        }
+                    }
                 }
             }
-        })
-        .chain(futures_util::stream::once(async move {
-            let mut c = on_end.lock().expect("call lock");
-            let tail = c
-                .gate
-                .as_mut()
-                .map(|g| Bytes::from(g.finish()))
-                .unwrap_or_default();
-            c.sent(&tail);
-            c.complete();
-            Ok(tail)
-        }))
-        .filter(|c| futures_util::future::ready(!matches!(c, Ok(b) if b.is_empty())));
+            // The provider's stream ended: flush held tool calls and settle.
+            let mut gate = {
+                let mut c = call.lock().expect("call lock");
+                c.gate.take()
+            };
+            let tail = match gate.as_mut() {
+                Some(g) => Bytes::from(g.finish().await),
+                None => Bytes::new(),
+            };
+            {
+                let mut c = call.lock().expect("call lock");
+                if let Some(g) = gate {
+                    c.gate = Some(g);
+                }
+                c.sent(&tail);
+                c.complete();
+            }
+            Some((Ok(tail), (None, call, true)))
+        },
+    )
+    .filter(|c| futures_util::future::ready(!matches!(c, Ok(b) if b.is_empty())));
     // If the client goes away, the stream is dropped; `Call`'s Drop settles it.
     builder
         .body(Body::from_stream(chunks))
@@ -2210,6 +2548,11 @@ struct Call {
     row_id: Option<i64>,
     reservation: Reservation,
     key_id: String,
+    scope: String,
+    model: Option<String>,
+    verdict: String,
+    started_ms: u64,
+    overhead_us: u64,
     /// The effective mode of this call: only enforce may auto-suspend.
     enforce: bool,
     endpoint: Endpoint,
@@ -2382,6 +2725,32 @@ impl Call {
                 .map(|f| f.call_id.clone())
                 .collect();
             r.add_to_run_in_background(&self.run_id, "seen", ids);
+        }
+        if let Some(otel) = &self.app.otel {
+            otel.emit(&crate::otel::CallTelemetry {
+                run_id: &self.run_id,
+                scope: &self.scope,
+                key_id: Some(&self.key_id),
+                endpoint: self.endpoint.as_str(),
+                model: self.model.as_deref(),
+                stream: self.sse,
+                mode: if self.enforce { "enforce" } else { "shadow" },
+                verdict: &self.verdict,
+                status: self.status,
+                cost_micros: f.cost_micros,
+                input_tokens: f.input_tokens,
+                cached_tokens: f.cached_tokens,
+                output_tokens: f.output_tokens,
+                started_ms: self.started_ms,
+                finished_ms: f.finished_ms,
+                overhead_us: self.overhead_us,
+                ttfb_ms: f.ttfb_ms,
+                note: f.note.as_deref(),
+                upstream_host: f.upstream_host.as_deref(),
+                egress: f.egress.as_deref(),
+                tool_verdict: f.tool_verdict.as_deref(),
+                tool_detail: f.tool_detail.as_deref(),
+            });
         }
         if let Err(e) = self.app.journal.finish(id, &f) {
             self.app.metrics.count("journal_error");

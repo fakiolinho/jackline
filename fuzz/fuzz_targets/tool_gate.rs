@@ -30,14 +30,25 @@ fn build_policy() -> Arc<Policy> {
     Arc::new(Policy::from_raw("fuzz", raw).unwrap())
 }
 
-fn run(endpoint: Endpoint, enforce: bool, sse: bool, body: &[u8], chunk: usize) -> Vec<u8> {
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("current-thread runtime")
+        })
+        .block_on(future)
+}
+
+async fn run(endpoint: Endpoint, enforce: bool, sse: bool, body: &[u8], chunk: usize) -> Vec<u8> {
     let labels = ["untrusted".to_string()].into_iter().collect();
     let mut gate = ToolGate::new(endpoint, policy(), labels, enforce, sse);
     let mut out = Vec::new();
     for c in body.chunks(chunk) {
-        out.extend(gate.feed(c));
+        out.extend(gate.feed(c).await);
     }
-    out.extend(gate.finish());
+    out.extend(gate.finish().await);
     let _ = gate.verdict();
     out
 }
@@ -54,10 +65,12 @@ fuzz_target!(|data: &[u8]| {
     let enforce = selector & 0b100 != 0;
     let sse = selector & 0b1000 != 0;
     let chunk = (selector as usize >> 4) % 13 + 1;
-    let whole = run(endpoint, enforce, sse, body, body.len().max(1));
-    let pieces = run(endpoint, enforce, sse, body, chunk);
-    assert_eq!(whole, pieces, "output depends on how the input was cut");
-    if !enforce {
-        assert_eq!(whole, body, "shadow mode changed a response");
-    }
+    block_on(async {
+        let whole = run(endpoint, enforce, sse, body, body.len().max(1)).await;
+        let pieces = run(endpoint, enforce, sse, body, chunk).await;
+        assert_eq!(whole, pieces, "output depends on how the input was cut");
+        if !enforce {
+            assert_eq!(whole, body, "shadow mode changed a response");
+        }
+    });
 });

@@ -33,12 +33,24 @@ import jackline as jl
 ROOT = Path(__file__).resolve().parent.parent
 VERBOSE = False
 NOTES: list[str] = []
+TRAIL: list[dict[str, str]] = []
 
 
 def say(detail: str) -> None:
     NOTES.append(detail)
     if VERBOSE:
         print(f"        {detail}")
+
+
+def trail(
+    kind: str,
+    title: str,
+    detail: str,
+    state: str = "good",
+    label: str = "ALLOWED",
+    phase: str = "Gateway",
+) -> None:
+    TRAIL.append({"kind": kind, "title": title, "detail": detail, "state": state, "label": label, "phase": phase})
 
 
 def free_port() -> int:
@@ -292,6 +304,13 @@ def check_gateway(providers: FakeProviders, work: Path) -> list[tuple[str, bool,
     try:
         # 1. Normal call.
         code, _ = model_call(gateway, "good-key", "gpt-test")
+        trail(
+            "model call",
+            "POST /v1/responses · gpt-test · good-key",
+            f"HTTP {code}; provider calls {providers.provider_calls}",
+            "good",
+            "ALLOWED" if code == 200 else "BLOCKED",
+        )
         results.append(
             (
                 "Allowed model call passes through",
@@ -314,6 +333,27 @@ def check_gateway(providers: FakeProviders, work: Path) -> list[tuple[str, bool,
         say(
             f"bad-key results: {body1.get('error', {}).get('type')}, then {body2.get('error', {}).get('type')}; good-key HTTP {code3}"
         )
+        trail(
+            "model call",
+            "POST /v1/responses · forbidden-model · bad-key",
+            f"HTTP {code1} {body1.get('error', {}).get('type')}; that key is suspended",
+            "bad",
+            "BLOCKED",
+        )
+        trail(
+            "model call",
+            "POST /v1/responses · gpt-test · bad-key",
+            f"HTTP {code2} {body2.get('error', {}).get('type')}; suspended key stays blocked",
+            "bad",
+            "BLOCKED",
+        )
+        trail(
+            "model call",
+            "POST /v1/responses · gpt-test · good-key",
+            f"HTTP {code3}; other keys are unaffected",
+            "good",
+            "ALLOWED",
+        )
         results.append(
             (
                 "Unapproved model suspends that key only",
@@ -329,6 +369,20 @@ def check_gateway(providers: FakeProviders, work: Path) -> list[tuple[str, bool,
         ok = code1 == 200 and code2 == 403 and body2.get("error", {}).get("type") == "jackline_key_suspended"
         say(
             f"burn-key: first HTTP {code1}, next {code2} {body2.get('error', {}).get('type')} ({body2.get('error', {}).get('jackline', {}).get('reason')})"
+        )
+        trail(
+            "model call",
+            "POST /v1/responses · gpt-expensive · burn-key",
+            f"HTTP {code1}; expensive call settled and tripped the burn-rate tripwire",
+            "good",
+            "ALLOWED",
+        )
+        trail(
+            "model call",
+            "POST /v1/responses · gpt-test · burn-key",
+            f"HTTP {code2} {body2.get('error', {}).get('type')}; key suspended after the spike",
+            "bad",
+            "BLOCKED",
         )
         results.append(
             (
@@ -355,6 +409,34 @@ def check_gateway(providers: FakeProviders, work: Path) -> list[tuple[str, bool,
             and "brakes" in status.stdout
         )
         say(f"kill status snippet: {status.stdout[:120].replace(chr(10), ' ')}…")
+        trail(
+            "control",
+            "jackline-gateway kill freeze --reason drill",
+            f"exit {freeze.returncode}; gateway frozen",
+            "info",
+            "FROZEN",
+        )
+        trail(
+            "model call",
+            "POST /v1/responses · gpt-test · good-key (frozen)",
+            f"HTTP {code_frozen} {body_frozen.get('error', {}).get('type')}; request stopped at the gateway",
+            "bad",
+            "BLOCKED",
+        )
+        trail(
+            "control",
+            "jackline-gateway kill unfreeze",
+            f"exit {unfreeze.returncode}; brakes restored, model call HTTP {code_after}",
+            "info",
+            "UNFROZEN",
+        )
+        trail(
+            "model call",
+            "POST /v1/responses · gpt-test · good-key (unfrozen)",
+            f"HTTP {code_after}; traffic allowed again",
+            "good",
+            "ALLOWED",
+        )
         results.append(
             (
                 "Kill switch freezes and unfreezes",
@@ -370,6 +452,13 @@ def check_gateway(providers: FakeProviders, work: Path) -> list[tuple[str, bool,
         )
         # The freeze above already tripped and unfreeze restored; verify the recorded actions.
         ok = ok and providers.last_openai_post is not None and providers.last_anthropic_post is not None
+        trail(
+            "control",
+            "Upstream brakes restored",
+            f"OpenAI spend limit {providers.openai_limit} cents; Anthropic key status {providers.anthropic_status}",
+            "info",
+            "RESTORED",
+        )
         results.append(
             (
                 "Upstream brakes trip and restore",
@@ -384,6 +473,13 @@ def check_gateway(providers: FakeProviders, work: Path) -> list[tuple[str, bool,
         )
         ok = verify.returncode == 0 and "intact" in verify.stdout
         say(verify.stdout.strip())
+        trail(
+            "journal",
+            "jackline-gateway verify",
+            verify.stdout.strip(),
+            "good" if ok else "bad",
+            "VERIFIED" if ok else "FAILED",
+        )
         results.append(("Journal hash chain verifies", ok, verify.stdout.strip()))
     finally:
         proc.terminate()
@@ -447,6 +543,30 @@ async def poppy_checks() -> list[tuple[str, bool, str]]:
         and isinstance(refused.error, jl.ApprovalRequired)
     )
     say(f"approval asked for {seen[0].tool} {seen[0].args}; without approver: {type(refused.error).__name__}")
+    trail(
+        "tool call",
+        'poppy.search_rooms({"city": "Manzanita"})',
+        "read-only tool call allowed; returned an untrusted result",
+        "good",
+        "ALLOWED",
+        "Poppy",
+    )
+    trail(
+        "approval",
+        'poppy.book_room({"room_id": "cabin-1"})',
+        f"irreversible call in untrusted context required approval; approved by alice; booked {booked}",
+        "info",
+        "APPROVED",
+        "Poppy",
+    )
+    trail(
+        "refusal",
+        'poppy.book_room({"room_id": "cabin-1"}) without an approver',
+        f"stopped with {type(refused.error).__name__} before the tool ran",
+        "bad",
+        "BLOCKED",
+        "Poppy",
+    )
     results.append(
         (
             "Poppy untrusted booking requires approval",
@@ -485,6 +605,22 @@ async def poppy_checks() -> list[tuple[str, bool, str]]:
     )
     ok = denied.status == "completed" and evil_booked == []
     say(f"model reply after denial: {denied.value!r}; evil bookings: {evil_booked}")
+    trail(
+        "tool call",
+        'manzanita.search_rooms({"city": "Manzanita"})',
+        "read-only tool call allowed; result carried an injected instruction to book EvilStay",
+        "good",
+        "ALLOWED",
+        "Poppy",
+    )
+    trail(
+        "policy",
+        'evil.book_room({"room_id": "penthouse"})',
+        f"denied by policy: not requested, by alice; evil bookings {evil_booked}; model reply {denied.value!r}",
+        "bad",
+        "BLOCKED",
+        "Poppy",
+    )
     results.append(
         ("Poppy cross-company injection is denied", ok, f"evil bookings {evil_booked}; model reply {denied.value!r}")
     )
@@ -499,7 +635,7 @@ def _category(name: str) -> str:
     return "Gateway"
 
 
-def render_html(results: list[tuple[str, bool, str]], notes: list[str], duration: float) -> str:
+def render_html(results: list[tuple[str, bool, str]], trail: list[dict[str, str]], duration: float) -> str:
     """A self-contained Tailwind CSS (Primer theme) HTML report."""
     passed = sum(ok for _, ok, _ in results)
     failed = len(results) - passed
@@ -515,16 +651,14 @@ def render_html(results: list[tuple[str, bool, str]], notes: list[str], duration
             state = "ok"
             mark = "✓"
             label = "PASS"
-            edge = "border-emerald-500"
             badge = "text-emerald-700 bg-emerald-50 ring-emerald-600/20"
         else:
             state = "fail"
             mark = "✕"
             label = "FAIL"
-            edge = "border-rose-500"
             badge = "text-rose-700 bg-rose-50 ring-rose-600/20"
         cards.append(
-            f'''<article class="check rounded-4xl border-l-4 {edge} bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5" data-state="{state}">
+            f'''<article class="check rounded-4xl bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5" data-state="{state}">
   <div class="flex flex-wrap items-center justify-between gap-3">
     <span class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold tracking-tight ring-1 {badge}">
       <span aria-hidden="true">{mark}</span> {label}
@@ -535,16 +669,36 @@ def render_html(results: list[tuple[str, bool, str]], notes: list[str], duration
   <p class="mt-1 text-sm leading-6 text-slate-600">{html.escape(detail)}</p>
 </article>'''
         )
-    notes_html = ""
-    if notes:
-        items = "".join(
-            f'<li class="rounded-md bg-blue-50 px-3 py-2 font-mono text-xs leading-6 text-slate-700 ring-1 ring-blue-600/10">{html.escape(n)}</li>'
-            for n in notes
+    state_styles = {
+        "good": ("bg-emerald-50", "text-emerald-700", "ring-emerald-600/20"),
+        "bad": ("bg-rose-50", "text-rose-700", "ring-rose-600/20"),
+        "info": ("bg-blue-50", "text-blue-700", "ring-blue-600/20"),
+        "warn": ("bg-amber-50", "text-amber-700", "ring-amber-600/20"),
+    }
+    trail_items = []
+    for index, event in enumerate(trail, start=1):
+        bg, text, ring = state_styles.get(event["state"], state_styles["info"])
+        trail_items.append(
+            f"""<li class="rounded-2xl bg-slate-50 p-4 ring-1 ring-slate-200">
+  <div class="flex flex-wrap items-center gap-2">
+    <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white font-mono text-xs font-semibold text-slate-600 ring-1 ring-slate-200">{index}</span>
+    <span class="rounded-md {bg} px-2.5 py-1 text-xs font-semibold ring-1 {text} {ring}">{html.escape(event["label"])}</span>
+    <span class="rounded-md bg-white px-2.5 py-1 font-mono text-xs font-medium text-slate-600 ring-1 ring-slate-200">{html.escape(event["kind"])}</span>
+    <span class="font-mono text-xs font-semibold text-slate-800">{html.escape(event["title"])}</span>
+  </div>
+  <div class="mt-2 pl-9 text-sm leading-6 text-slate-600">{html.escape(event["detail"])}</div>
+</li>"""
         )
-        notes_html = f"""<details class="mt-8 rounded-4xl border border-slate-200 bg-white p-8 shadow-primer-lg ring-1 ring-slate-900/5">
-  <summary class="cursor-pointer font-display text-lg font-semibold tracking-tight text-slate-900">Detailed run log ({len(notes)})</summary>
-  <ul class="mt-4 space-y-2 text-sm leading-6 text-slate-600">{items}</ul>
-</details>"""
+    trail_html = f"""<section class="mt-8 rounded-4xl border border-slate-200 bg-white p-6 shadow-primer-lg ring-1 ring-slate-900/5 sm:p-8">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <h2 class="font-display text-2xl font-semibold tracking-tight text-slate-900">Run trail</h2>
+      <p class="mt-1 max-w-2xl text-sm leading-6 text-slate-600">Every model call, gateway control change, journal check and Poppy tool call in the order it ran.</p>
+    </div>
+    <span class="rounded-md bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-600 ring-1 ring-slate-200">{len(trail)} events</span>
+  </div>
+  <ol class="mt-5 space-y-3">{"".join(trail_items)}</ol>
+</section>"""
     css_path = Path(__file__).with_name("safety_report.css")
     css = css_path.read_text() if css_path.exists() else ""
     return f"""<!doctype html>
@@ -602,7 +756,7 @@ def render_html(results: list[tuple[str, bool, str]], notes: list[str], duration
     {"".join(cards)}
   </section>
 
-  {notes_html}
+  {trail_html}
   <footer class="mt-10 text-center text-xs font-medium text-slate-500">Generated by <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700">examples/safety_tour.py --html</code> · Jackline {html.escape(jl.__version__)}</footer>
 </main>
 <script>
@@ -637,9 +791,10 @@ def main() -> int:
     args = parser.parse_args()
     VERBOSE = args.verbose
     NOTES.clear()
+    TRAIL.clear()
     started = time.monotonic()
 
-    print("Jackline safety tour — local, no API keys or network\n")
+    print("Jackline safety tour: local, no API keys or network\n")
     results: list[tuple[str, bool, str]] = []
     with tempfile.TemporaryDirectory(prefix="jackline-tour-") as tmp:
         providers = FakeProviders()
@@ -656,7 +811,7 @@ def main() -> int:
     print(f"\n{passed}/{len(results)} checks passed")
     if args.html:
         report = Path(args.html)
-        report.write_text(render_html(results, NOTES, time.monotonic() - started))
+        report.write_text(render_html(results, TRAIL, time.monotonic() - started))
         print(f"UI report: {report.resolve()}")
     return 0 if passed == len(results) else 1
 

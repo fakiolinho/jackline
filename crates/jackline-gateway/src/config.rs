@@ -54,6 +54,7 @@ struct RawConfig {
     upstream: Upstream,
     anthropic: Option<AnthropicUpstream>,
     gemini: Option<GeminiUpstream>,
+    bedrock: Option<BedrockUpstream>,
     #[serde(default)]
     auth: Auth,
     #[serde(default)]
@@ -87,6 +88,40 @@ struct RawConfig {
     tripwires: RawTripwires,
     #[serde(default)]
     brakes: crate::brake::BrakesConfig,
+    #[serde(default)]
+    approvals: ApprovalsConfig,
+    #[serde(default)]
+    otel: OtelConfig,
+}
+
+/// The `[approvals]` section: the webhook asked to approve tool calls whose
+/// policy says `otherwise = "approve"`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalsConfig {
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default = "default_approval_secret_env")]
+    pub webhook_secret_env: String,
+    #[serde(default = "default_approval_timeout")]
+    pub timeout_seconds: u64,
+}
+
+impl Default for ApprovalsConfig {
+    fn default() -> Self {
+        ApprovalsConfig {
+            webhook_url: None,
+            webhook_secret_env: default_approval_secret_env(),
+            timeout_seconds: default_approval_timeout(),
+        }
+    }
+}
+
+fn default_approval_secret_env() -> String {
+    "JACKLINE_APPROVAL_SECRET".into()
+}
+fn default_approval_timeout() -> u64 {
+    60
 }
 
 /// The `[refusals]` section: how a refused call reaches the client.
@@ -394,6 +429,161 @@ fn default_anthropic_key_env() -> String {
     "ANTHROPIC_API_KEY".into()
 }
 
+/// Where Bedrock's Converse API (`/model/{modelId}/converse` and
+/// `/converse-stream`) goes, and the AWS credentials the gateway signs with.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BedrockUpstream {
+    #[serde(default = "default_bedrock_region")]
+    pub region: String,
+    /// Defaults to `https://bedrock-runtime.{region}.amazonaws.com`.
+    pub base_url: Option<String>,
+    #[serde(default = "default_aws_access_key_env")]
+    pub access_key_env: String,
+    #[serde(default = "default_aws_secret_key_env")]
+    pub secret_key_env: String,
+    #[serde(default = "default_aws_session_token_env")]
+    pub session_token_env: String,
+}
+
+impl BedrockUpstream {
+    pub fn resolved_base_url(&self) -> String {
+        self.base_url
+            .clone()
+            .unwrap_or_else(|| format!("https://bedrock-runtime.{}.amazonaws.com", self.region))
+    }
+}
+
+fn default_bedrock_region() -> String {
+    "us-east-1".into()
+}
+fn default_aws_access_key_env() -> String {
+    "AWS_ACCESS_KEY_ID".into()
+}
+fn default_aws_secret_key_env() -> String {
+    "AWS_SECRET_ACCESS_KEY".into()
+}
+fn default_aws_session_token_env() -> String {
+    "AWS_SESSION_TOKEN".into()
+}
+
+/// The `[otel]` section: optional OpenTelemetry OTLP/HTTP export of one span
+/// and structured log records per gateway call (and tool-call events).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtelConfig {
+    /// Built-in wiring for a known backend. `generic` (the default) only
+    /// uses the endpoint, headers and project settings given here or in the
+    /// standard OTEL_* environment variables.
+    #[serde(default)]
+    pub preset: OtelPreset,
+    /// Base OTLP/HTTP endpoint, like `http://127.0.0.1:4318`. `/v1/traces`
+    /// and `/v1/logs` are appended. When unset, `endpoint_env` is read.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default = "default_otel_endpoint_env")]
+    pub endpoint_env: String,
+    /// Resource `service.name`. When unset, `service_name_env` is read,
+    /// then `jackline-gateway`.
+    #[serde(default)]
+    pub service_name: Option<String>,
+    #[serde(default = "default_otel_service_env")]
+    pub service_name_env: String,
+    /// OTLP payload format: `protobuf` (the standard HTTP default, and what
+    /// Phoenix accepts) or `json`.
+    #[serde(default)]
+    pub format: OtelFormat,
+    /// Export structured log records to `/v1/logs` as well as spans. The
+    /// default is true for generic/Braintrust and false for trace-only
+    /// backends (Phoenix, Langfuse, LangSmith, Opik, Weave, LangWatch).
+    #[serde(default)]
+    pub logs: Option<bool>,
+    /// Phoenix/OpenInference project name (`openinference.project.name`).
+    /// Falls back to PHOENIX_PROJECT, PHOENIX_PROJECT_NAME, then `jackline`.
+    #[serde(default)]
+    pub project_name: Option<String>,
+    #[serde(default = "default_otel_timeout")]
+    pub timeout_seconds: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OtelPreset {
+    #[default]
+    Generic,
+    Phoenix,
+    Langfuse,
+    Langsmith,
+    Opik,
+    Braintrust,
+    Weave,
+    Langwatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OtelFormat {
+    #[default]
+    Protobuf,
+    Json,
+}
+
+impl Default for OtelConfig {
+    fn default() -> Self {
+        OtelConfig {
+            preset: OtelPreset::Generic,
+            endpoint: None,
+            endpoint_env: default_otel_endpoint_env(),
+            service_name: None,
+            service_name_env: default_otel_service_env(),
+            format: OtelFormat::default(),
+            logs: None,
+            project_name: None,
+            timeout_seconds: default_otel_timeout(),
+        }
+    }
+}
+
+impl OtelConfig {
+    pub fn resolved_endpoint(&self) -> Option<String> {
+        self.endpoint
+            .clone()
+            .or_else(|| std::env::var(&self.endpoint_env).ok())
+            .or_else(|| std::env::var("PHOENIX_COLLECTOR_ENDPOINT").ok())
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn resolved_service_name(&self) -> String {
+        self.service_name
+            .clone()
+            .or_else(|| std::env::var(&self.service_name_env).ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "jackline-gateway".into())
+    }
+
+    pub fn resolved_project_name(&self) -> String {
+        self.project_name
+            .clone()
+            .or_else(|| std::env::var("PHOENIX_PROJECT").ok())
+            .or_else(|| std::env::var("PHOENIX_PROJECT_NAME").ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "jackline".into())
+    }
+}
+
+fn default_otel_endpoint_env() -> String {
+    "OTEL_EXPORTER_OTLP_ENDPOINT".into()
+}
+fn default_otel_service_env() -> String {
+    "OTEL_SERVICE_NAME".into()
+}
+fn default_otel_timeout() -> u64 {
+    5
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Auth {
@@ -482,6 +672,7 @@ pub struct Config {
     pub upstream: Upstream,
     pub anthropic: Option<AnthropicUpstream>,
     pub gemini: Option<GeminiUpstream>,
+    pub bedrock: Option<BedrockUpstream>,
     pub auth: Auth,
     pub budget_store: BudgetStoreConfig,
     pub payload_mode: PayloadMode,
@@ -497,6 +688,8 @@ pub struct Config {
     pub admin: AdminConfig,
     pub tripwires: TripwiresConfig,
     pub brakes: crate::brake::BrakesConfig,
+    pub approvals: ApprovalsConfig,
+    pub otel: OtelConfig,
 }
 
 fn micros(usd: f64, what: &str) -> Result<u64> {
@@ -594,6 +787,10 @@ impl Config {
                 "anthropic.base_url",
                 raw.anthropic.as_ref().map(|a| &a.base_url),
             ),
+            (
+                "bedrock.base_url",
+                raw.bedrock.as_ref().and_then(|b| b.base_url.as_ref()),
+            ),
         ] {
             if let Some(url) = url {
                 if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -602,6 +799,22 @@ impl Config {
             }
         }
         raw.brakes.validate()?;
+        if let Some(url) = raw.approvals.webhook_url.as_deref() {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                bail!("approvals.webhook_url must start with http:// or https://");
+            }
+        }
+        if raw.approvals.timeout_seconds == 0 {
+            bail!("approvals.timeout_seconds must be at least 1");
+        }
+        if let Some(url) = raw.otel.endpoint.as_deref() {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                bail!("otel.endpoint must start with http:// or https://");
+            }
+        }
+        if raw.otel.timeout_seconds == 0 {
+            bail!("otel.timeout_seconds must be at least 1");
+        }
         if raw.tripwires.window_seconds == 0 {
             bail!("tripwires.window_seconds must be at least 1");
         }
@@ -625,6 +838,7 @@ impl Config {
             upstream: raw.upstream,
             anthropic: raw.anthropic,
             gemini: raw.gemini,
+            bedrock: raw.bedrock,
             auth: raw.auth,
             budget_store: raw.budget_store,
             payload_mode: raw.payload_mode,
@@ -655,6 +869,8 @@ impl Config {
                 allowed_models: raw.tripwires.allowed_models,
             },
             brakes: raw.brakes,
+            approvals: raw.approvals,
+            otel: raw.otel,
         })
     }
 }
@@ -740,6 +956,80 @@ mod tests {
         assert_eq!(c.auth.keys.len(), 2);
         assert_eq!(c.auth.keys[1].run.as_deref(), Some("nightly"));
         assert!(Config::parse("journal = \"j\"\n[upstream]\nbase_url = \"https://x/v1\"\n[auth]\nkeys = [{ env = \"K\" }]").is_err());
+    }
+
+    #[test]
+    fn parses_bedrock_and_approvals() {
+        let c = Config::parse(
+            r#"
+            journal = "j.db"
+            [upstream]
+            base_url = "https://api.openai.com/v1"
+            [bedrock]
+            region = "eu-west-1"
+            [approvals]
+            webhook_url = "http://127.0.0.1:18999/approve"
+            timeout_seconds = 30
+            [policy.support]
+            allow_tools = ["refund_order"]
+            [policy.support.tool.refund_order]
+            requires_trusted = true
+            otherwise = "approve"
+            "#,
+        )
+        .unwrap();
+        let b = c.bedrock.unwrap();
+        assert_eq!(b.region, "eu-west-1");
+        assert_eq!(
+            b.resolved_base_url(),
+            "https://bedrock-runtime.eu-west-1.amazonaws.com"
+        );
+        assert_eq!(c.approvals.timeout_seconds, 30);
+        assert!(c.approvals.webhook_url.is_some());
+    }
+
+    #[test]
+    fn parses_otel_presets_and_format() {
+        for name in [
+            "phoenix",
+            "langfuse",
+            "langsmith",
+            "opik",
+            "braintrust",
+            "weave",
+            "langwatch",
+            "generic",
+        ] {
+            let c = Config::parse(&format!(
+                r#"
+                journal = "j.db"
+                [upstream]
+                base_url = "https://api.openai.com/v1"
+                [otel]
+                preset = "{name}"
+                project_name = "my-agent"
+                logs = false
+                format = "json"
+                "#
+            ))
+            .unwrap();
+            assert_eq!(c.otel.project_name.as_deref(), Some("my-agent"));
+            assert_eq!(c.otel.logs, Some(false));
+            assert_eq!(c.otel.format, OtelFormat::Json);
+        }
+        let c = Config::parse(
+            r#"
+            journal = "j.db"
+            [upstream]
+            base_url = "https://api.openai.com/v1"
+            [otel]
+            preset = "phoenix"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.otel.preset, OtelPreset::Phoenix);
+        assert_eq!(c.otel.format, OtelFormat::Protobuf);
+        assert_eq!(c.otel.logs, None);
     }
 
     #[test]

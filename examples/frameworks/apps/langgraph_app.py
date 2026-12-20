@@ -19,6 +19,19 @@ elif api == "anthropic":
     from langchain_anthropic import ChatAnthropic
 
     llm = ChatAnthropic(model=scenario.ANTHROPIC_MODEL, base_url=gw, api_key=key, streaming=stream, max_tokens=512)
+elif api == "bedrock":
+    from langchain_aws import ChatBedrockConverse
+
+    llm = ChatBedrockConverse(
+        model_id=scenario.BEDROCK_MODEL,
+        endpoint_url=gw,
+        region_name="us-east-1",
+        # The access key id is the gateway key; the gateway re-signs upstream.
+        aws_access_key_id=key,
+        aws_secret_access_key="jackline",
+        max_tokens=512,
+        streaming=stream,
+    )
 else:
     from langchain_google_genai import ChatGoogleGenerativeAI
 

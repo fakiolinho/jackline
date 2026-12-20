@@ -47,6 +47,10 @@ enum Command {
         /// Only what the guardrails stopped: refused spend, blocked tool calls, redactions.
         #[arg(long)]
         saves: bool,
+        /// A rich timeline for one run: model calls, tool calls, approvals,
+        /// latency and things that deserve attention.
+        #[arg(long)]
+        run: Option<String>,
     },
     /// Evidence for an auditor: post-quantum key exchange on agent egress.
     Evidence {
@@ -112,6 +116,17 @@ enum Command {
         #[arg(long, default_value = "jackline.toml")]
         config: PathBuf,
     },
+    /// Review and decide tool-call approvals held by the gateway.
+    Approvals {
+        #[command(subcommand)]
+        command: ApprovalsCommand,
+        /// The running gateway's base URL.
+        #[arg(long, global = true, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Environment variable holding the admin key.
+        #[arg(long, global = true, default_value = "JACKLINE_ADMIN_KEY")]
+        admin_key_env: String,
+    },
     /// Emergency kill switch: freeze the gateway or suspend one agent key.
     Kill {
         #[command(subcommand)]
@@ -122,6 +137,28 @@ enum Command {
         /// Environment variable holding the admin key.
         #[arg(long, global = true, default_value = "JACKLINE_ADMIN_KEY")]
         admin_key_env: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApprovalsCommand {
+    /// List pending and recent approval requests.
+    List,
+    /// Approve one exact pending call by its request id.
+    Approve {
+        id: String,
+        #[arg(long)]
+        by: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Deny one exact pending call by its request id.
+    Deny {
+        id: String,
+        #[arg(long)]
+        by: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
@@ -250,9 +287,21 @@ fn main() -> Result<()> {
             scope,
             json,
             saves,
+            run,
         } => {
             let path = journal_path(journal, &config)?;
             let j = Journal::open_read_only(&path)?;
+            if let Some(run_id) = run {
+                let rows = j.rows_since(0)?;
+                let approvals = j.approvals_for_run(&run_id)?;
+                let r = report::build_run(&rows, &approvals, &run_id);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&r)?);
+                } else {
+                    print!("{}", report::render_run(&r));
+                }
+                return Ok(());
+            }
             let from = server::now_ms().saturating_sub(report::parse_since(&since)?);
             let rows = j.rows_since(from)?;
             let r = report::build(&rows, scope.as_deref(), &since);
@@ -368,6 +417,30 @@ fn main() -> Result<()> {
             })?;
             println!("pruned {payloads} payloads and {calls} calls");
             Ok(())
+        }
+        Command::Approvals {
+            command,
+            url,
+            admin_key_env,
+        } => {
+            let (method, path, body) = match command {
+                ApprovalsCommand::List => (
+                    reqwest::Method::GET,
+                    "/jackline/v1/admin/approvals".to_string(),
+                    None,
+                ),
+                ApprovalsCommand::Approve { id, by, reason } => (
+                    reqwest::Method::POST,
+                    format!("/jackline/v1/admin/approvals/{id}/approve"),
+                    Some(serde_json::json!({"by": by, "reason": reason})),
+                ),
+                ApprovalsCommand::Deny { id, by, reason } => (
+                    reqwest::Method::POST,
+                    format!("/jackline/v1/admin/approvals/{id}/deny"),
+                    Some(serde_json::json!({"by": by, "reason": reason})),
+                ),
+            };
+            admin_call(&url, &admin_key_env, method, &path, body)
         }
         Command::Kill {
             command,

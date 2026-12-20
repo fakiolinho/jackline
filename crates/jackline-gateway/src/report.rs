@@ -715,3 +715,599 @@ mod tests {
         assert_eq!(group_of("p/org:1", None), "p");
     }
 }
+
+// ---------------------------------------------------------------- run timeline / log reader
+
+/// One tool's aggregated results in a run report.
+#[derive(Default)]
+struct ToolStat {
+    calls: u64,
+    blocked: u64,
+    approved: u64,
+    observed_roundtrip_ms: Vec<f64>,
+}
+
+fn pct4(v: &mut [f64]) -> Value {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let at = |p: f64| -> Option<f64> {
+        (!v.is_empty()).then(|| {
+            let i = ((v.len() as f64 - 1.0) * p).round() as usize;
+            (v[i] * 1000.0).round() / 1000.0
+        })
+    };
+    json!({"count": v.len(), "p50": at(0.5), "p95": at(0.95)})
+}
+
+/// A rich, per-run timeline assembled from the journal for a log reader:
+/// model calls, gateway latency, checked tool calls with observed roundtrip
+/// time, approvals, refusals and other things that deserve attention.
+pub fn build_run(rows: &[Row], approvals: &[crate::journal::ApprovalRow], run_id: &str) -> Value {
+    let mut run_rows: Vec<&Row> = rows.iter().filter(|r| r.run_id == run_id).collect();
+    run_rows.sort_by_key(|r| (r.started_ms, r.id));
+    let started_ms = run_rows
+        .iter()
+        .map(|r| r.started_ms)
+        .chain(approvals.iter().map(|a| a.requested_at_ms))
+        .min()
+        .unwrap_or(0);
+    let finished_ms = run_rows
+        .iter()
+        .filter_map(|r| r.finished_ms)
+        .max()
+        .or_else(|| approvals.iter().filter_map(|a| a.decided_at_ms).max())
+        .unwrap_or(started_ms);
+
+    let mut timeline: Vec<Value> = Vec::new();
+    let mut attention: Vec<Value> = Vec::new();
+    let mut tools: BTreeMap<String, ToolStat> = BTreeMap::new();
+    let mut verdicts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut tool_verdicts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut model_ms = Vec::new();
+    let mut overhead_ms = Vec::new();
+    let mut ttfb_ms = Vec::new();
+    let mut scopes = std::collections::BTreeSet::new();
+    let mut cost_micros = 0u64;
+    let (mut input_tokens, mut cached_tokens, mut output_tokens) = (0u64, 0u64, 0u64);
+    let mut unfinished = 0u64;
+
+    let note_attention =
+        |attention: &mut Vec<Value>, at_ms: u64, severity: &str, kind: &str, message: String| {
+            attention.push(json!({
+                "at_ms": at_ms,
+                "offset_ms": at_ms.saturating_sub(started_ms),
+                "severity": severity,
+                "kind": kind,
+                "message": message,
+            }));
+        };
+
+    for (idx, row) in run_rows.iter().enumerate() {
+        scopes.insert(row.scope.clone());
+        *verdicts.entry(row.verdict.clone()).or_default() += 1;
+        if let Some(tv) = &row.tool_verdict {
+            *tool_verdicts.entry(tv.clone()).or_default() += 1;
+        }
+        let cost = row.cost_micros.unwrap_or(0);
+        cost_micros += cost;
+        input_tokens += row.input_tokens.unwrap_or(0);
+        cached_tokens += row.cached_tokens.unwrap_or(0);
+        output_tokens += row.output_tokens.unwrap_or(0);
+        overhead_ms.push(row.overhead_us as f64 / 1000.0);
+        if let Some(t) = row.ttfb_ms {
+            ttfb_ms.push(t as f64);
+        }
+        let duration_ms = row.finished_ms.map(|f| f.saturating_sub(row.started_ms));
+        if let Some(d) = duration_ms {
+            model_ms.push(d as f64);
+        } else {
+            unfinished += 1;
+        }
+
+        let next_start = run_rows
+            .get(idx + 1)
+            .map(|r| r.started_ms)
+            .filter(|n| row.finished_ms.is_some_and(|f| *n >= f));
+        let findings: Vec<Value> = row
+            .tool_detail
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let mut tool_events = Vec::new();
+        for f in &findings {
+            let tool = f
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string();
+            let rule = f
+                .get("rule")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string();
+            let blocked = f.get("blocked").and_then(Value::as_bool).unwrap_or(false);
+            let message = f
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let call_id = f
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let class = f.get("class").and_then(Value::as_str).map(str::to_string);
+            let approval = f.get("approval").cloned();
+            let approval_status = approval
+                .as_ref()
+                .and_then(|a| a.get("status"))
+                .and_then(Value::as_str);
+            let observed = if !blocked && approval_status != Some("denied") {
+                next_start.and_then(|n| {
+                    row.finished_ms
+                        .map(|f| n.saturating_sub(f) as f64)
+                        .filter(|gap| *gap > 0.0)
+                })
+            } else {
+                None
+            };
+            let stat = tools.entry(tool.clone()).or_default();
+            stat.calls += 1;
+            if blocked {
+                stat.blocked += 1;
+            }
+            if approval_status == Some("approved") {
+                stat.approved += 1;
+            }
+            if let Some(gap) = observed {
+                stat.observed_roundtrip_ms.push(gap);
+            }
+            let at_ms = row.finished_ms.unwrap_or(row.started_ms);
+            let mut ev = json!({
+                "at_ms": at_ms,
+                "offset_ms": at_ms.saturating_sub(started_ms),
+                "type": "tool_call",
+                "tool": tool,
+                "call_id": call_id,
+                "rule": rule,
+                "blocked": blocked,
+                "message": message,
+                "observed_tool_roundtrip_ms": observed,
+            });
+            if let Some(c) = class {
+                ev["class"] = json!(c);
+            }
+            if let Some(a) = approval.clone() {
+                ev["approval"] = a;
+            }
+            tool_events.push(ev.clone());
+            timeline.push(ev);
+
+            if rule != "ok" && rule != "incomplete" {
+                if blocked {
+                    note_attention(
+                        &mut attention,
+                        at_ms,
+                        "danger",
+                        "tool_blocked",
+                        format!("tool {tool} blocked ({rule}): {message}"),
+                    );
+                } else if let Some(status) = approval_status {
+                    if status != "approved" {
+                        let by = approval
+                            .as_ref()
+                            .and_then(|a| a.get("by"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let reason = approval
+                            .as_ref()
+                            .and_then(|a| a.get("reason"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(&message);
+                        note_attention(
+                            &mut attention,
+                            at_ms,
+                            "danger",
+                            "approval_not_granted",
+                            format!("tool {tool} approval {status} by {by}: {reason}"),
+                        );
+                    }
+                }
+            } else if blocked {
+                note_attention(
+                    &mut attention,
+                    at_ms,
+                    "danger",
+                    "tool_blocked",
+                    format!("tool {tool} blocked: {message}"),
+                );
+            }
+            if rule == "incomplete" {
+                note_attention(
+                    &mut attention,
+                    at_ms,
+                    "warning",
+                    "incomplete_tool_call",
+                    format!("tool {tool} call wasn't complete: {message}"),
+                );
+            }
+        }
+
+        let mut event = json!({
+            "at_ms": row.started_ms,
+            "offset_ms": row.started_ms.saturating_sub(started_ms),
+            "type": "model_call",
+            "call_id": row.id,
+            "endpoint": row.endpoint,
+            "model": row.model,
+            "stream": row.stream,
+            "mode": row.mode,
+            "verdict": row.verdict,
+            "status": row.status,
+            "cost_usd": cost as f64 / 1_000_000.0,
+            "input_tokens": row.input_tokens,
+            "cached_tokens": row.cached_tokens,
+            "output_tokens": row.output_tokens,
+            "duration_ms": duration_ms,
+            "ttfb_ms": row.ttfb_ms,
+            "gateway_overhead_ms": (row.overhead_us as f64 / 1000.0 * 1000.0).round() / 1000.0,
+            "tool_calls": tool_events.len(),
+            "net_note": row.note,
+        });
+        if let Some(host) = &row.upstream_host {
+            event["upstream_host"] = json!(host);
+        }
+        if let Some(egress) = &row.egress {
+            event["egress"] = json!(egress);
+        }
+        timeline.push(event);
+
+        if row.verdict != "ok" && row.verdict != "unmetered" {
+            let severity = if row.verdict.starts_with("would_") {
+                "warning"
+            } else {
+                "danger"
+            };
+            note_attention(
+                &mut attention,
+                row.started_ms,
+                severity,
+                "model_verdict",
+                format!(
+                    "model call {} ({}) status {}: {}",
+                    row.verdict,
+                    row.model.as_deref().unwrap_or("?"),
+                    row.status.unwrap_or(0),
+                    row.note.as_deref().unwrap_or("")
+                ),
+            );
+        } else if row.status.is_some_and(|s| s >= 400) {
+            note_attention(
+                &mut attention,
+                row.started_ms,
+                "danger",
+                "provider_error",
+                format!("model call returned HTTP {}", row.status.unwrap_or(0)),
+            );
+        }
+        if row.finished_ms.is_none() {
+            note_attention(
+                &mut attention,
+                row.started_ms,
+                "warning",
+                "unfinished_call",
+                format!("model call {} never finished in the journal", row.id),
+            );
+        }
+        if row.egress.as_deref() == Some("not_pq") {
+            note_attention(
+                &mut attention,
+                row.started_ms,
+                "warning",
+                "egress_not_pq",
+                "provider connection did not use post-quantum key exchange".into(),
+            );
+        }
+        if let Some(detail) = row
+            .detail
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        {
+            if let Some(unmatched) = detail.get("unmatched_results").and_then(Value::as_array) {
+                if !unmatched.is_empty() {
+                    note_attention(
+                        &mut attention,
+                        row.started_ms,
+                        "warning",
+                        "unmatched_tool_results",
+                        format!(
+                            "tool results for calls this gateway never sent counted as untrusted: {}",
+                            unmatched
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut approval_list = Vec::new();
+    for a in approvals {
+        let wait_ms = a.decided_at_ms.map(|d| d.saturating_sub(a.requested_at_ms));
+        approval_list.push(json!({
+            "id": a.id,
+            "digest": a.digest,
+            "tool": a.tool,
+            "arguments": a.arguments,
+            "reason": a.reason,
+            "labels": a.labels,
+            "status": a.status,
+            "by": a.by,
+            "decision_reason": a.decision_reason,
+            "requested_at_ms": a.requested_at_ms,
+            "expires_at_ms": a.expires_at_ms,
+            "decided_at_ms": a.decided_at_ms,
+            "wait_ms": wait_ms,
+            "consumed_ms": a.consumed_ms,
+        }));
+        timeline.push(json!({
+            "at_ms": a.requested_at_ms,
+            "offset_ms": a.requested_at_ms.saturating_sub(started_ms),
+            "type": "approval_requested",
+            "id": a.id,
+            "tool": a.tool,
+            "arguments": a.arguments,
+            "reason": a.reason,
+            "expires_at_ms": a.expires_at_ms,
+        }));
+        if let Some(decided) = a.decided_at_ms {
+            timeline.push(json!({
+                "at_ms": decided,
+                "offset_ms": decided.saturating_sub(started_ms),
+                "type": "approval_decided",
+                "id": a.id,
+                "tool": a.tool,
+                "status": a.status,
+                "by": a.by,
+                "reason": a.decision_reason,
+                "wait_ms": wait_ms,
+            }));
+        }
+        if a.status != "approved" && a.status != "pending" {
+            note_attention(
+                &mut attention,
+                a.decided_at_ms.unwrap_or(a.requested_at_ms),
+                "danger",
+                "approval_not_granted",
+                format!(
+                    "approval {} for {} was {}: {}",
+                    a.id,
+                    a.tool,
+                    a.status,
+                    a.decision_reason.as_deref().unwrap_or("no reason recorded")
+                ),
+            );
+        } else if a.status == "pending" && a.expires_at_ms > crate::server::now_ms() {
+            note_attention(
+                &mut attention,
+                a.requested_at_ms,
+                "warning",
+                "approval_pending",
+                format!("approval {} for {} is still pending", a.id, a.tool),
+            );
+        }
+    }
+    timeline.sort_by_key(|e| e["at_ms"].as_u64().unwrap_or(0));
+    attention.sort_by_key(|e| e["at_ms"].as_u64().unwrap_or(0));
+
+    let tool_rows: Vec<Value> = tools
+        .into_iter()
+        .map(|(tool, mut s)| {
+            json!({
+                "tool": tool,
+                "calls": s.calls,
+                "blocked": s.blocked,
+                "allowed": s.calls.saturating_sub(s.blocked),
+                "approved": s.approved,
+                "observed_roundtrip_ms": pct4(&mut s.observed_roundtrip_ms),
+            })
+        })
+        .collect();
+
+    json!({
+        "run_id": run_id,
+        "scopes": scopes.into_iter().collect::<Vec<_>>(),
+        "started_ms": started_ms,
+        "finished_ms": finished_ms,
+        "duration_ms": finished_ms.saturating_sub(started_ms),
+        "status": if unfinished > 0 { "unfinished" } else { "completed" },
+        "calls": run_rows.len(),
+        "cost_usd": cost_micros as f64 / 1_000_000.0,
+        "tokens": {"input": input_tokens, "cached_input": cached_tokens, "output": output_tokens},
+        "model_verdicts": verdicts,
+        "tool_verdicts": tool_verdicts,
+        "latency_ms": {
+            "model_call": pct4(&mut model_ms),
+            "gateway_overhead": pct4(&mut overhead_ms),
+            "provider_ttfb": pct4(&mut ttfb_ms),
+        },
+        "tools": tool_rows,
+        "approvals": approval_list,
+        "attention": attention,
+        "timeline": timeline,
+    })
+}
+
+/// Plain-text rendering of `build_run` for the CLI log reader.
+pub fn render_run(v: &Value) -> String {
+    let mut out = String::new();
+    let sv = |v: &Value| v.as_str().unwrap_or("").to_string();
+    out.push_str(&format!("Run {}\n", v["run_id"].as_str().unwrap_or("?")));
+    let scopes = v["scopes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    out.push_str(&format!(
+        "Scope: {scopes} | {} model call(s) | ${:.6} | {} ms | {}\n",
+        v["calls"],
+        v["cost_usd"].as_f64().unwrap_or(0.0),
+        v["duration_ms"],
+        v["status"].as_str().unwrap_or("?")
+    ));
+    let map = |key: &str| {
+        v[key]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, n)| format!("{k}: {n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+    };
+    let mv = map("model_verdicts");
+    let tv = map("tool_verdicts");
+    if !mv.is_empty() {
+        out.push_str(&format!("Model verdicts: {mv}\n"));
+    }
+    if !tv.is_empty() {
+        out.push_str(&format!("Tool verdicts: {tv}\n"));
+    }
+    let pct = |name: &str| {
+        let l = &v["latency_ms"][name];
+        format!(
+            "{name}: count={} p50={}ms p95={}ms",
+            l["count"], l["p50"], l["p95"]
+        )
+    };
+    out.push_str(&format!(
+        "Latency: {}; {}; {}\n",
+        pct("model_call"),
+        pct("gateway_overhead"),
+        pct("provider_ttfb")
+    ));
+    out.push_str(&format!(
+        "Tokens: in {} (cached {}), out {}\n",
+        v["tokens"]["input"], v["tokens"]["cached_input"], v["tokens"]["output"]
+    ));
+
+    let attention = v["attention"].as_array().cloned().unwrap_or_default();
+    out.push_str(&format!("\nAttention ({})\n", attention.len()));
+    if attention.is_empty() {
+        out.push_str("  none\n");
+    }
+    for a in attention {
+        out.push_str(&format!(
+            "  +{:.3}s [{}] {}: {}\n",
+            a["offset_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+            a["severity"].as_str().unwrap_or("?"),
+            a["kind"].as_str().unwrap_or("?"),
+            a["message"].as_str().unwrap_or("")
+        ));
+    }
+
+    let tools = v["tools"].as_array().cloned().unwrap_or_default();
+    out.push_str(&format!("\nTool calls ({})\n", tools.len()));
+    if tools.is_empty() {
+        out.push_str("  none\n");
+    }
+    for t in tools {
+        let r = &t["observed_roundtrip_ms"];
+        let observed = if r["count"].as_u64().unwrap_or(0) == 0 {
+            "n/a".to_string()
+        } else {
+            format!("p50={}ms p95={}ms", r["p50"], r["p95"])
+        };
+        out.push_str(&format!(
+            "  {}: calls={} blocked={} allowed={} approved={} | observed roundtrip {} (n={})\n",
+            sv(&t["tool"]),
+            t["calls"],
+            t["blocked"],
+            t["allowed"],
+            t["approved"],
+            observed,
+            r["count"]
+        ));
+    }
+
+    let approvals = v["approvals"].as_array().cloned().unwrap_or_default();
+    out.push_str(&format!("\nApprovals ({})\n", approvals.len()));
+    if approvals.is_empty() {
+        out.push_str("  none\n");
+    }
+    for a in approvals {
+        out.push_str(&format!(
+            "  {} {} {} -> {} by {} wait={}ms reason={}\n",
+            sv(&a["id"]),
+            sv(&a["tool"]),
+            a["arguments"],
+            sv(&a["status"]),
+            sv(&a["by"]),
+            a["wait_ms"],
+            sv(&a["decision_reason"])
+        ));
+    }
+
+    let timeline = v["timeline"].as_array().cloned().unwrap_or_default();
+    out.push_str(&format!("\nTimeline ({})\n", timeline.len()));
+    for e in timeline {
+        let offset = e["offset_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
+        match e["type"].as_str().unwrap_or("") {
+            "model_call" => {
+                out.push_str(&format!(
+                    "  +{offset:.3}s model_call {} {} status={} verdict={} duration={}ms overhead={}ms cost=${:.6} tools={}\n",
+                    sv(&e["endpoint"]), sv(&e["model"]), e["status"], sv(&e["verdict"]),
+                    e["duration_ms"], e["gateway_overhead_ms"], e["cost_usd"].as_f64().unwrap_or(0.0), e["tool_calls"]
+                ));
+                if let Some(note) = e["net_note"].as_str().filter(|s| !s.is_empty()) {
+                    out.push_str(&format!("    note: {note}\n"));
+                }
+            }
+            "tool_call" => {
+                let approval = e["approval"]["status"]
+                    .as_str()
+                    .map(|s| format!(" approval={s}"))
+                    .unwrap_or_default();
+                let observed = e["observed_tool_roundtrip_ms"]
+                    .as_f64()
+                    .map(|ms| format!(" observed_roundtrip={ms}ms"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "  +{offset:.3}s tool_call {} rule={} blocked={}{}{} {}\n",
+                    sv(&e["tool"]),
+                    sv(&e["rule"]),
+                    e["blocked"],
+                    approval,
+                    observed,
+                    e["message"].as_str().unwrap_or("")
+                ));
+            }
+            "approval_requested" => {
+                out.push_str(&format!(
+                    "  +{offset:.3}s approval_requested {} for {} {}\n",
+                    sv(&e["id"]),
+                    sv(&e["tool"]),
+                    e["arguments"]
+                ));
+            }
+            "approval_decided" => {
+                out.push_str(&format!(
+                    "  +{offset:.3}s approval_decided {} for {} -> {} by {} wait={}ms\n",
+                    sv(&e["id"]),
+                    sv(&e["tool"]),
+                    sv(&e["status"]),
+                    sv(&e["by"]),
+                    e["wait_ms"]
+                ));
+            }
+            other => out.push_str(&format!("  +{offset:.3}s {other} {e}\n")),
+        }
+    }
+    out
+}

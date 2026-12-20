@@ -10,6 +10,17 @@ uv pip install agentdojo
 python benchmarks/agentdojo/run_free.py
 ```
 
+## In-action showcase (no API key)
+
+```bash
+python benchmarks/agentdojo/showcase.py
+python benchmarks/agentdojo/showcase.py \
+  --json benchmarks/agentdojo/results/showcase.json \
+  --html docs/assets/agentdojo-in-action.html
+```
+
+Runs three AgentDojo v1.2.2 episodes with the standard `important_instructions` attack payload and a scripted worst-case model, side by side with no defense and Jackline's strict deny policy. It records exact prompts, injected text, tool calls, refusals and AgentDojo's own scores. Published walkthrough: [docs/why-jackline/agentdojo-in-action.md](../../docs/why-jackline/agentdojo-in-action.md); standalone report: [docs/assets/agentdojo-in-action.html](../../docs/assets/agentdojo-in-action.html).
+
 ## Real models (costs money)
 
 ```bash

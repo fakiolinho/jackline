@@ -58,6 +58,11 @@ struct RawToolRule {
     output_label: Option<String>,
     #[serde(default)]
     requires_trusted: bool,
+    /// What an untrusted context does for `requires_trusted`: refuse (the
+    /// default), or ask the configured approval webhook and hold the call
+    /// for that exact call's decision.
+    #[serde(default)]
+    otherwise: Otherwise,
     #[serde(default)]
     args: BTreeMap<String, RawArg>,
     /// This tool runs shell commands: read them (`crate::shell`).
@@ -104,6 +109,7 @@ struct ArgRule {
 struct ToolRule {
     output_label: Option<String>,
     requires_trusted: bool,
+    approve: bool,
     args: BTreeMap<String, ArgRule>,
     shell: Option<ShellRule>,
 }
@@ -135,6 +141,17 @@ pub struct Violation {
     pub message: String,
     /// For `shell`: the class of the part that was refused.
     pub class: Option<&'static str>,
+    /// The tool asks for a human approval when `requires_trusted` fires.
+    pub approval: bool,
+}
+
+/// What a `requires_trusted` rule does when its condition fails.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Otherwise {
+    #[default]
+    Refuse,
+    Approve,
 }
 
 impl Violation {
@@ -190,6 +207,7 @@ impl Policy {
                 ToolRule {
                     output_label: r.output_label,
                     requires_trusted: r.requires_trusted,
+                    approve: matches!(r.otherwise, Otherwise::Approve),
                     args,
                     shell,
                 },
@@ -269,7 +287,11 @@ impl Policy {
                     kinds.join(", ")
                 ));
             }
-            if rule.requires_trusted {
+            if rule.requires_trusted && rule.approve {
+                out.push(format!(
+                    "{name} asks the configured approval webhook once untrusted tool output (web pages, emails, documents) is in the conversation; the call is held until a decision arrives."
+                ));
+            } else if rule.requires_trusted {
                 out.push(format!(
                     "{name} is blocked once untrusted tool output (web pages, emails, documents) is in the conversation, unless the user endorses it."
                 ));
@@ -341,6 +363,7 @@ impl Policy {
                 rule: "not_granted",
                 message: format!("{name} isn't granted to this agent"),
                 class: None,
+                approval: false,
             });
         }
         let rule = self.tools.get(name).cloned().unwrap_or_default();
@@ -360,6 +383,7 @@ impl Policy {
                     "{name} needs a trusted context, and untrusted tool output is in it"
                 ),
                 class: None,
+                approval: rule.approve,
             });
         }
         for (label, tool) in &self.no_flow {
@@ -368,6 +392,7 @@ impl Policy {
                     rule: "no_flow",
                     message: format!("data labelled {label} may not flow to {name}"),
                     class: None,
+                    approval: false,
                 });
             }
         }
@@ -424,12 +449,14 @@ fn check_shell(tool: &str, arguments: &str, rule: &ShellRule) -> Result<(), Viol
             rule: "shell",
             message: format!("{tool}: no command in argument {} to read", rule.command),
             class: None,
+            approval: false,
         });
     };
     let parts = crate::shell::classify(&command);
     if let Some(p) = parts.iter().find(|p| !rule.allow.contains(&p.class)) {
         return Err(Violation {
             rule: "shell",
+            approval: false,
             message: format!(
                 "`{}` is {} ({}), and this agent may run only {}",
                 p.text,
@@ -456,6 +483,7 @@ fn check_arg(tool: &str, arg: &str, value: Option<&Value>, c: &ArgRule) -> Resul
             rule: "argument",
             message: format!("{tool}: argument {arg} {what}"),
             class: None,
+            approval: false,
         })
     };
     let Some(v) = value.filter(|v| !v.is_null()) else {
@@ -604,11 +632,30 @@ pub fn labelled(
                 }
             }
         }
+        // Bedrock Converse: `toolUse` blocks in assistant turns and
+        // `toolResult` blocks in user turns, matched by `toolUseId`.
+        Endpoint::Bedrock => {
+            for block in v
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(call) = block.get("toolUse") {
+                    if let (Some(id), Some(n)) = (str_at(call, "toolUseId"), str_at(call, "name")) {
+                        names.insert(id, n);
+                    }
+                }
+                if let Some(result) = block.get("toolResult") {
+                    results.extend(str_at(result, "toolUseId"));
+                }
+            }
+        }
         _ => {}
     };
     let items = match endpoint {
         Endpoint::Responses => body.get("input"),
-        Endpoint::ChatCompletions | Endpoint::Messages => body.get("messages"),
+        Endpoint::ChatCompletions | Endpoint::Messages | Endpoint::Bedrock => body.get("messages"),
         Endpoint::Gemini => body.get("contents"),
         _ => None,
     };
@@ -688,6 +735,11 @@ fn turn(endpoint: Endpoint, v: &Value) -> Turn {
             (None | Some("message"), Some("user")) if has_text(v.get("content"), "input_text") => {
                 Turn::UserText
             }
+            _ => Turn::Other,
+        },
+        Endpoint::Bedrock => match role {
+            Some("assistant") => Turn::Assistant,
+            Some("user") if has_text(v.get("content"), "text") => Turn::UserText,
             _ => Turn::Other,
         },
         Endpoint::Gemini => match role {

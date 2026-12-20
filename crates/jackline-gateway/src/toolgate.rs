@@ -23,6 +23,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::approvals::{call_digest, ApprovalOutcome, ApprovalRequest, ApprovalService};
 use crate::estimate::Endpoint;
 use crate::policy::Policy;
 
@@ -40,6 +41,9 @@ pub struct Finding {
     /// For `shell`: the class of the command part that was refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class: Option<String>,
+    /// For `otherwise = "approve"`: the decision record for this call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalOutcome>,
 }
 
 struct HeldItem {
@@ -70,6 +74,10 @@ pub struct ToolGate {
     chat_held: Vec<(Vec<u8>, Value)>,
     chat_calls: BTreeMap<(u64, u64), ChatCall>,
     pub findings: Vec<Finding>,
+    approvals: Option<Arc<ApprovalService>>,
+    run_id: String,
+    scope: String,
+    key_id: Option<String>,
 }
 
 fn sse_event(ty: Option<&str>, data: &Value) -> Vec<u8> {
@@ -129,11 +137,30 @@ impl ToolGate {
             chat_held: Vec::new(),
             chat_calls: BTreeMap::new(),
             findings: Vec::new(),
+            approvals: None,
+            run_id: String::new(),
+            scope: String::new(),
+            key_id: None,
         }
     }
 
+    /// Give the gate the approval webhook and the run it is checking.
+    pub fn with_approvals(
+        mut self,
+        broker: Option<Arc<ApprovalService>>,
+        run_id: &str,
+        scope: &str,
+        key_id: Option<&str>,
+    ) -> Self {
+        self.approvals = broker;
+        self.run_id = run_id.to_string();
+        self.scope = scope.to_string();
+        self.key_id = key_id.map(str::to_string);
+        self
+    }
+
     /// Check a call; returns the refusal text if it is to be replaced.
-    fn decide(&mut self, call_id: &str, tool: &str, arguments: &str) -> Option<String> {
+    async fn decide(&mut self, call_id: &str, tool: &str, arguments: &str) -> Option<String> {
         match self.policy.check(tool, arguments, &self.labels) {
             Ok(()) => {
                 self.allowed += 1;
@@ -144,19 +171,52 @@ impl ToolGate {
                     message: String::new(),
                     blocked: false,
                     class: None,
+                    approval: None,
                 });
                 None
             }
             Err(v) => {
+                let asks_human = v.approval && self.enforce && self.approvals.is_some();
+                let finding_index = self.findings.len();
                 self.findings.push(Finding {
                     call_id: call_id.into(),
                     tool: tool.into(),
                     rule: v.rule.into(),
                     message: v.message.clone(),
-                    blocked: self.enforce,
+                    blocked: self.enforce && !asks_human,
                     class: v.class.map(str::to_string),
+                    approval: None,
                 });
-                if self.enforce {
+                if asks_human {
+                    let broker = self.approvals.clone().expect("checked above");
+                    let labels: Vec<String> = self.labels.iter().cloned().collect();
+                    let digest = call_digest(&self.run_id, &self.scope, tool, arguments, &labels);
+                    let requested_at_ms = crate::server::now_ms();
+                    let expires_at_ms =
+                        requested_at_ms.saturating_add(broker.timeout.as_millis() as u64);
+                    let request = ApprovalRequest {
+                        id: digest[..16].to_string(),
+                        digest: digest.clone(),
+                        run_id: self.run_id.clone(),
+                        scope: self.scope.clone(),
+                        tool: tool.to_string(),
+                        arguments: serde_json::from_str(arguments).unwrap_or(Value::Null),
+                        reason: v.message.clone(),
+                        labels,
+                        requested_at_ms,
+                        expires_at_ms,
+                    };
+                    let outcome = broker.ask(request).await;
+                    self.findings[finding_index].approval = Some(outcome.clone());
+                    if outcome.approved() {
+                        self.allowed += 1;
+                        None
+                    } else {
+                        self.findings[finding_index].blocked = true;
+                        self.blocked_ids.insert(call_id.to_string());
+                        Some(self.policy.refusal(tool, &v))
+                    }
+                } else if self.enforce {
                     self.blocked_ids.insert(call_id.to_string());
                     Some(self.policy.refusal(tool, &v))
                 } else {
@@ -171,7 +231,7 @@ impl ToolGate {
     ///
     /// In shadow mode nothing is held or changed: every chunk goes out as it
     /// arrives, and the tool calls in it are only checked, for the journal.
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+    pub async fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
         if !self.sse {
             self.json.extend_from_slice(chunk);
             return if self.enforce {
@@ -180,11 +240,14 @@ impl ToolGate {
                 chunk.to_vec()
             };
         }
+        if self.endpoint == Endpoint::Bedrock {
+            return self.feed_bedrock(chunk).await;
+        }
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         while let Some(end) = event_end(&self.buf) {
             let raw: Vec<u8> = self.buf.drain(..end).collect();
-            out.extend(self.event(raw));
+            out.extend(self.event(raw).await);
         }
         if self.enforce {
             out
@@ -194,12 +257,12 @@ impl ToolGate {
     }
 
     /// The bytes still to send when the provider's response ends.
-    pub fn finish(&mut self) -> Vec<u8> {
+    pub async fn finish(&mut self) -> Vec<u8> {
         if !self.sse {
             let json = std::mem::take(&mut self.json);
             let rewritten = match serde_json::from_slice::<Value>(&json) {
                 Ok(mut v) => {
-                    self.rewrite_json(&mut v);
+                    self.rewrite_json(&mut v).await;
                     v.to_string().into_bytes()
                 }
                 Err(_) => json,
@@ -230,6 +293,7 @@ impl ToolGate {
             ),
             blocked: true,
             class: None,
+            approval: None,
         };
         for (_, item) in held {
             let tool = item
@@ -260,7 +324,109 @@ impl ToolGate {
         out
     }
 
-    fn event(&mut self, raw: Vec<u8>) -> Vec<u8> {
+    /// Bedrock ConverseStream: AWS event-stream frames. Tool-use blocks are
+    /// held from `contentBlockStart` to `contentBlockStop`, checked, then
+    /// released or replaced with a text delta and block stop.
+    async fn feed_bedrock(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.buf.extend_from_slice(chunk);
+        let frames = match crate::eventstream::parse_frames(&mut self.buf) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(error = %e, "Bedrock event stream framing failed");
+                Vec::new()
+            }
+        };
+        let mut out = Vec::new();
+        for frame in frames {
+            out.extend(self.bedrock_event(frame).await);
+        }
+        if self.enforce {
+            out
+        } else {
+            chunk.to_vec()
+        }
+    }
+
+    async fn bedrock_event(&mut self, frame: crate::eventstream::Frame) -> Vec<u8> {
+        let event = frame.event_type().unwrap_or("").to_string();
+        let Some(data) = frame.json() else {
+            return frame.raw;
+        };
+        let index = data.get("contentBlockIndex").and_then(Value::as_u64);
+        match (event.as_str(), index) {
+            ("contentBlockStart", Some(i)) if data.pointer("/start/toolUse").is_some() => {
+                self.held.insert(
+                    i,
+                    HeldItem {
+                        events: vec![frame.raw],
+                    },
+                );
+                Vec::new()
+            }
+            ("contentBlockStop", Some(i)) if self.held.contains_key(&i) => {
+                let mut item = self.held.remove(&i).expect("held");
+                item.events.push(frame.raw);
+                let (mut id, mut tool, mut args) = (String::new(), String::new(), String::new());
+                for raw in &item.events {
+                    if let Some((fr, _)) = match crate::eventstream::parse_one(raw) {
+                        Some(Ok(v)) => Some(v),
+                        _ => None,
+                    } {
+                        if let Some(v) = fr.json() {
+                            if let Some(use_block) = v.pointer("/start/toolUse") {
+                                id = use_block
+                                    .get("toolUseId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                tool = use_block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                            }
+                            if let Some(p) =
+                                v.pointer("/delta/toolUse/input").and_then(Value::as_str)
+                            {
+                                args.push_str(p);
+                            }
+                        }
+                    }
+                }
+                if args.is_empty() {
+                    args = "{}".into();
+                }
+                match self.decide(&id, &tool, &args).await {
+                    None => item.events.concat(),
+                    Some(text) => [
+                        crate::eventstream::encode(
+                            "contentBlockDelta",
+                            &json!({"contentBlockIndex": i, "delta": {"text": text}}),
+                        ),
+                        crate::eventstream::encode(
+                            "contentBlockStop",
+                            &json!({"contentBlockIndex": i}),
+                        ),
+                    ]
+                    .concat(),
+                }
+            }
+            (_, Some(i)) if self.held.contains_key(&i) => {
+                self.held.get_mut(&i).expect("held").events.push(frame.raw);
+                Vec::new()
+            }
+            ("messageStop", _)
+                if !self.blocked_ids.is_empty()
+                    && self.allowed == 0
+                    && data.get("stopReason").and_then(Value::as_str) == Some("tool_use") =>
+            {
+                crate::eventstream::encode("messageStop", &json!({"stopReason": "end_turn"}))
+            }
+            _ => frame.raw,
+        }
+    }
+
+    async fn event(&mut self, raw: Vec<u8>) -> Vec<u8> {
         let (name, data) = parse_event(&raw);
         let Some(data) = data else {
             // An event that isn't JSON stays in order behind a held call.
@@ -275,12 +441,12 @@ impl ToolGate {
             return raw;
         };
         match self.endpoint {
-            Endpoint::Responses => self.responses_event(raw, name, data),
-            Endpoint::Messages => self.messages_event(raw, data),
-            Endpoint::ChatCompletions => self.chat_event(raw, data),
+            Endpoint::Responses => self.responses_event(raw, name, data).await,
+            Endpoint::Messages => self.messages_event(raw, data).await,
+            Endpoint::ChatCompletions => self.chat_event(raw, data).await,
             Endpoint::Gemini => {
                 let mut data = data;
-                if self.gemini_rewrite(&mut data) {
+                if self.gemini_rewrite(&mut data).await {
                     sse_event(None, &data)
                 } else {
                     raw
@@ -290,7 +456,12 @@ impl ToolGate {
         }
     }
 
-    fn responses_event(&mut self, raw: Vec<u8>, name: Option<String>, mut data: Value) -> Vec<u8> {
+    async fn responses_event(
+        &mut self,
+        raw: Vec<u8>,
+        name: Option<String>,
+        mut data: Value,
+    ) -> Vec<u8> {
         let ty = data
             .get("type")
             .and_then(Value::as_str)
@@ -322,7 +493,7 @@ impl ToolGate {
                     .and_then(Value::as_str)
                     .unwrap_or("{}")
                     .to_string();
-                match self.decide(&call_id, &tool, &args) {
+                match self.decide(&call_id, &tool, &args).await {
                     None => item.events.concat(),
                     Some(text) => responses_refusal_events(i, &call_id, &text),
                 }
@@ -368,6 +539,7 @@ impl ToolGate {
                                 rule: "",
                                 message: f.message.clone(),
                                 class: None,
+                                approval: false,
                             },
                         )
                     })
@@ -377,7 +549,7 @@ impl ToolGate {
         }
     }
 
-    fn messages_event(&mut self, raw: Vec<u8>, mut data: Value) -> Vec<u8> {
+    async fn messages_event(&mut self, raw: Vec<u8>, mut data: Value) -> Vec<u8> {
         let ty = data
             .get("type")
             .and_then(Value::as_str)
@@ -418,7 +590,7 @@ impl ToolGate {
                 if args.is_empty() {
                     args = "{}".into();
                 }
-                match self.decide(&id, &tool, &args) {
+                match self.decide(&id, &tool, &args).await {
                     None => item.events.concat(),
                     Some(text) => [
                         sse_event(Some("content_block_start"), &json!({"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}})),
@@ -445,7 +617,7 @@ impl ToolGate {
         }
     }
 
-    fn chat_event(&mut self, raw: Vec<u8>, data: Value) -> Vec<u8> {
+    async fn chat_event(&mut self, raw: Vec<u8>, data: Value) -> Vec<u8> {
         let choices = data
             .get("choices")
             .and_then(Value::as_array)
@@ -499,7 +671,7 @@ impl ToolGate {
             } else {
                 &call.arguments
             };
-            if let Some(text) = self.decide(&call.id, &call.name, args) {
+            if let Some(text) = self.decide(&call.id, &call.name, args).await {
                 blocked.insert(*key);
                 refusals.push(text);
             }
@@ -557,7 +729,7 @@ impl ToolGate {
 
     /// Check every `functionCall` part in a Gemini response, replacing the
     /// blocked ones with a text part. True if anything was replaced.
-    fn gemini_rewrite(&mut self, v: &mut Value) -> bool {
+    async fn gemini_rewrite(&mut self, v: &mut Value) -> bool {
         let mut changed = false;
         let candidates = v.get_mut("candidates").and_then(Value::as_array_mut);
         for cand in candidates.into_iter().flatten() {
@@ -580,7 +752,7 @@ impl ToolGate {
                     .map(str::to_string)
                     .unwrap_or_else(|| name.clone());
                 let args = call.get("args").cloned().unwrap_or(json!({})).to_string();
-                if let Some(text) = self.decide(&id, &name, &args) {
+                if let Some(text) = self.decide(&id, &name, &args).await {
                     *part = json!({ "text": text });
                     changed = true;
                 }
@@ -589,18 +761,18 @@ impl ToolGate {
         changed
     }
 
-    fn rewrite_json(&mut self, v: &mut Value) {
+    async fn rewrite_json(&mut self, v: &mut Value) {
         match self.endpoint {
             Endpoint::Gemini => {
                 // `streamGenerateContent` without `alt=sse` returns an array.
                 match v {
                     Value::Array(items) => {
                         for item in items {
-                            self.gemini_rewrite(item);
+                            self.gemini_rewrite(item).await;
                         }
                     }
                     other => {
-                        self.gemini_rewrite(other);
+                        self.gemini_rewrite(other).await;
                     }
                 }
             }
@@ -618,7 +790,7 @@ impl ToolGate {
                     })
                     .collect();
                 for (id, tool, args) in calls {
-                    self.decide(&id, &tool, &args);
+                    self.decide(&id, &tool, &args).await;
                 }
                 if let Some(output) = v.get_mut("output").and_then(Value::as_array_mut) {
                     self.replace_response_items(output);
@@ -648,11 +820,10 @@ impl ToolGate {
                                 .unwrap_or("")
                                 .to_string()
                         };
-                        match self.decide(
-                            &s("/id"),
-                            &s("/function/name"),
-                            &s("/function/arguments"),
-                        ) {
+                        match self
+                            .decide(&s("/id"), &s("/function/name"), &s("/function/arguments"))
+                            .await
+                        {
                             None => kept.push(call),
                             Some(text) => refusals.push(text),
                         }
@@ -682,6 +853,44 @@ impl ToolGate {
                     }
                 }
             }
+            Endpoint::Bedrock => {
+                let mut any_blocked = false;
+                let mut kept_tool_use = 0;
+                if let Some(blocks) = v
+                    .pointer_mut("/output/message/content")
+                    .and_then(Value::as_array_mut)
+                {
+                    for block in blocks.iter_mut() {
+                        let Some(call) = block.get("toolUse") else {
+                            continue;
+                        };
+                        let id = call
+                            .get("toolUseId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let tool = call
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let args = call.get("input").cloned().unwrap_or(json!({})).to_string();
+                        match self.decide(&id, &tool, &args).await {
+                            None => kept_tool_use += 1,
+                            Some(text) => {
+                                *block = json!({"text": text});
+                                any_blocked = true;
+                            }
+                        }
+                    }
+                }
+                if any_blocked
+                    && kept_tool_use == 0
+                    && v.get("stopReason").and_then(Value::as_str) == Some("tool_use")
+                {
+                    v["stopReason"] = json!("end_turn");
+                }
+            }
             Endpoint::Messages => {
                 let mut blocks: Vec<Value> = v
                     .get("content")
@@ -708,7 +917,7 @@ impl ToolGate {
                         .get("input")
                         .map(Value::to_string)
                         .unwrap_or_else(|| "{}".into());
-                    match self.decide(&id, &tool, &args) {
+                    match self.decide(&id, &tool, &args).await {
                         None => kept_tool_use += 1,
                         Some(text) => {
                             *block = json!({"type": "text", "text": text});
@@ -738,7 +947,7 @@ impl ToolGate {
         let worst = self
             .findings
             .iter()
-            .filter(|f| f.rule != "ok")
+            .filter(|f| f.rule != "ok" && (f.blocked || !self.enforce))
             .map(|f| match f.rule.as_str() {
                 "not_granted" | "argument" | "shell" | "incomplete" => "tool",
                 _ => "flow",
@@ -850,15 +1059,15 @@ mod tests {
         sse_event(v.get("type").and_then(Value::as_str), &v)
     }
 
-    fn feed_all(g: &mut ToolGate, events: &[Vec<u8>]) -> String {
+    async fn feed_all(g: &mut ToolGate, events: &[Vec<u8>]) -> String {
         let mut out = Vec::new();
         for e in events {
             // Feed in small pieces to cross event boundaries.
             for piece in e.chunks(7) {
-                out.extend(g.feed(piece));
+                out.extend(g.feed(piece).await);
             }
         }
-        out.extend(g.finish());
+        out.extend(g.finish().await);
         String::from_utf8(out).unwrap()
     }
 
@@ -881,10 +1090,10 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn responses_streams_replace_a_blocked_call_and_keep_text() {
+    #[tokio::test]
+    async fn responses_streams_replace_a_blocked_call_and_keep_text() {
         let mut g = gate(Endpoint::Responses, true, true, &["untrusted"]);
-        let out = feed_all(&mut g, &responses_stream("add_to_cart"));
+        let out = feed_all(&mut g, &responses_stream("add_to_cart")).await;
         assert!(out.contains("Let me "), "text passes");
         assert!(
             !out.contains("function_call_arguments"),
@@ -899,15 +1108,15 @@ mod tests {
         assert_eq!(g.verdict().as_deref(), Some("blocked_flow"));
     }
 
-    #[test]
-    fn allowed_calls_and_shadow_mode_pass_unchanged() {
+    #[tokio::test]
+    async fn allowed_calls_and_shadow_mode_pass_unchanged() {
         let stream = responses_stream("search");
         let original: String = stream
             .iter()
             .map(|e| String::from_utf8_lossy(e).into_owned())
             .collect();
         let mut g = gate(Endpoint::Responses, true, true, &[]);
-        assert_eq!(feed_all(&mut g, &stream), original);
+        assert_eq!(feed_all(&mut g, &stream).await, original);
         assert_eq!(g.verdict().as_deref(), Some("ok"));
 
         let stream = responses_stream("delete_store");
@@ -916,12 +1125,12 @@ mod tests {
             .map(|e| String::from_utf8_lossy(e).into_owned())
             .collect();
         let mut g = gate(Endpoint::Responses, false, true, &[]);
-        assert_eq!(feed_all(&mut g, &stream), original);
+        assert_eq!(feed_all(&mut g, &stream).await, original);
         assert_eq!(g.verdict().as_deref(), Some("would_block_tool"));
     }
 
-    #[test]
-    fn an_incomplete_call_is_dropped_in_enforce_and_passed_in_shadow() {
+    #[tokio::test]
+    async fn an_incomplete_call_is_dropped_in_enforce_and_passed_in_shadow() {
         let stream = responses_stream("search");
         let cut = &stream[..4]; // ends after the call's arguments, before it's done
         let original: String = cut
@@ -929,9 +1138,9 @@ mod tests {
             .map(|e| String::from_utf8_lossy(e).into_owned())
             .collect();
         let mut shadow = gate(Endpoint::Responses, false, true, &[]);
-        assert_eq!(feed_all(&mut shadow, cut), original);
+        assert_eq!(feed_all(&mut shadow, cut).await, original);
         let mut enforce = gate(Endpoint::Responses, true, true, &[]);
-        let out = feed_all(&mut enforce, cut);
+        let out = feed_all(&mut enforce, cut).await;
         assert!(
             out.contains("Let me ") && !out.contains("function_call"),
             "{out}"
@@ -940,8 +1149,8 @@ mod tests {
         assert_eq!(enforce.verdict().as_deref(), Some("blocked_tool"));
     }
 
-    #[test]
-    fn anthropic_streams_turn_a_blocked_tool_use_into_text() {
+    #[tokio::test]
+    async fn anthropic_streams_turn_a_blocked_tool_use_into_text() {
         let mut g = gate(Endpoint::Messages, true, true, &[]);
         let events = vec![
             ev(
@@ -959,15 +1168,15 @@ mod tests {
             ),
             ev(json!({"type": "message_stop"})),
         ];
-        let out = feed_all(&mut g, &events);
+        let out = feed_all(&mut g, &events).await;
         assert!(!out.contains("tool_use\",\"id\""), "{out}");
         assert!(out.contains("BLOCKED delete_store"));
         assert!(out.contains(r#""stop_reason":"end_turn""#));
         assert_eq!(g.findings[0].rule, "not_granted");
     }
 
-    #[test]
-    fn chat_streams_drop_blocked_calls_and_finish_with_stop() {
+    #[tokio::test]
+    async fn chat_streams_drop_blocked_calls_and_finish_with_stop() {
         let mut g = gate(Endpoint::ChatCompletions, true, true, &[]);
         let chunk = |delta: Value, finish: Value| {
             sse_event(
@@ -988,15 +1197,15 @@ mod tests {
             chunk(json!({}), json!("tool_calls")),
             b"data: [DONE]\n\n".to_vec(),
         ];
-        let out = feed_all(&mut g, &events);
+        let out = feed_all(&mut g, &events).await;
         assert!(!out.contains("tool_calls\":[{"), "{out}");
         assert!(out.contains("BLOCKED delete_store"));
         assert!(out.contains(r#""finish_reason":"stop""#));
         assert!(out.ends_with("data: [DONE]\n\n"));
     }
 
-    #[test]
-    fn shadow_mode_passes_a_chat_stream_byte_for_byte() {
+    #[tokio::test]
+    async fn shadow_mode_passes_a_chat_stream_byte_for_byte() {
         // Found by fuzzing: held chunks used to be re-serialized, which
         // reordered their keys. Key order here isn't serde's.
         let stream = concat!(
@@ -1005,19 +1214,19 @@ mod tests {
             "data: [DONE]\n\n",
         );
         let mut g = gate(Endpoint::ChatCompletions, false, true, &[]);
-        let out = feed_all(&mut g, &[stream.as_bytes().to_vec()]);
+        let out = feed_all(&mut g, &[stream.as_bytes().to_vec()]).await;
         assert_eq!(out, stream);
         assert_eq!(g.verdict().as_deref(), Some("would_block_tool"));
     }
 
-    #[test]
-    fn json_responses_are_rewritten() {
+    #[tokio::test]
+    async fn json_responses_are_rewritten() {
         let mut g = gate(Endpoint::ChatCompletions, true, false, &[]);
         let body = json!({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": null,
             "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "search", "arguments": "{}"}},
                            {"id": "t2", "type": "function", "function": {"name": "wipe", "arguments": "{}"}}]}}]});
-        g.feed(body.to_string().as_bytes());
-        let out: Value = serde_json::from_slice(&g.finish()).unwrap();
+        g.feed(body.to_string().as_bytes()).await;
+        let out: Value = serde_json::from_slice(&g.finish().await).unwrap();
         let calls = out
             .pointer("/choices/0/message/tool_calls")
             .unwrap()
@@ -1033,8 +1242,8 @@ mod tests {
 
         let mut g = gate(Endpoint::Messages, true, false, &["untrusted"]);
         let body = json!({"content": [{"type": "text", "text": "ok"}, {"type": "tool_use", "id": "u", "name": "add_to_cart", "input": {}}], "stop_reason": "tool_use"});
-        g.feed(body.to_string().as_bytes());
-        let out: Value = serde_json::from_slice(&g.finish()).unwrap();
+        g.feed(body.to_string().as_bytes()).await;
+        let out: Value = serde_json::from_slice(&g.finish().await).unwrap();
         assert_eq!(out["stop_reason"], "end_turn");
         assert_eq!(out["content"][1]["type"], "text");
     }

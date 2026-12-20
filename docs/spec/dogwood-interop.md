@@ -1,6 +1,7 @@
 # Reading Dogwood rules in Jackline (assessment)
 
 **Status:** Assessment, 2026-12-05. Nothing here is built.
+**Decision (2026-12-20):** not adopted. Jackline keeps one native TOML policy model: shell-command classes, labels, exact-call approvals, shadow-mode accounting and provider-stream tool rewriting are first-class there (see [Writing gateway policies](../guides/policy.md)). A Cedar/Dogwood front end is left as a future integration only if a design partner needs AWS policy portability; the assessment below is kept for that decision.
 **Question:** should Jackline read tool rules written in Dogwood, the open-source policy language AWS Greenlight and AgentCore Policy use, so teams write their rules once and enforce them on AWS and through Jackline?
 **Read:** the Dogwood repository README, its `Cargo.toml` and language crate README, and the docs site's landing page and guide to temporal expressions. Not read: the formal specification, the API guide, the CLI and provider chapters, the licence file itself and the changelog. Anything below marked *unverified* needs checking against those before building.
 
