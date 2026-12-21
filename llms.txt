@@ -2,7 +2,7 @@
 
 > A safety line for AI agents. A Python library with a Rust kernel. Every LLM call, tool call, approval and sub-agent goes through the kernel, which enforces budgets, capabilities, data-flow policy and human approvals, and writes a hash-chained journal so runs can be replayed offline and resumed safely after a crash. Status: early prototype (milestone 5 of 5 in progress). Not for production use.
 
-Install from source: `uv venv && uv pip install maturin && maturin develop`. Import as `import jackline as jl`. Everything is async.
+Install with `pip install jackline` (or build from source: `uv venv && uv pip install maturin && maturin develop`). Import as `import jackline as jl`. Everything is async.
 
 ## The shape of a Jackline program
 
@@ -122,7 +122,7 @@ jl.journal.entries("run-id", journal="runs.db")
 
 ## CLI
 
-`jackline runs`, `jackline show RUN`, `jackline explain RUN root#3`, `jackline replay module:agent RUN`, `jackline verify module:agent` (CI), `jackline check PATH`. All take `--journal PATH` and `--json`, placed before the command: `jackline --journal runs.db show RUN`.
+`jackline runs`, `jackline show RUN`, `jackline explain RUN root#3`, `jackline replay module:agent RUN`, `jackline verify module:agent` (CI), `jackline policy simulate --policy FILE` (prototype), `jackline check PATH`. All take `--journal PATH` and `--json`, placed before the command: `jackline --journal runs.db show RUN`.
 
 ## TypeScript
 

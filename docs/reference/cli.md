@@ -18,6 +18,7 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`replay MODULE:FUNCTION RUN`](#jackline-replay) | Replay a run offline. |
 | [`verify MODULE:FUNCTION`](#jackline-verify) | Replay every finished run, for CI. |
 | [`saves [--since 7d]`](#jackline-saves) | What the guardrails stopped: refused calls, denials, duplicate actions prevented. |
+| [`policy simulate`](../guides/policy-simulation.md) | Re-evaluate a candidate policy over the calls a journal recorded (prototype). |
 | [`check PATH...`](#jackline-check) | Lint agent code for non-determinism and unmediated calls. |
 
 ## Global options

@@ -10,7 +10,7 @@ A Python library with a Rust kernel that every LLM call, tool call, approval and
 
 ### Is it production-ready?
 
-No. Jackline is an early prototype (milestone M5, alpha, version `0.1.0-dev`). It isn't on PyPI yet; you install it from source. It has a full Python test suite and runs in CI on Linux and macOS, but it has had no external security review, the MCP adapter has only been tested against fakes, and real-model evaluation so far is one small smoke test. Try it, read the [security model](security-model.md), and don't make it your only control.
+No. Jackline is pre-1.0 and not yet ready for production (see the [road to production](production-readiness.md)). The Python package is published on PyPI, the Rust crates on crates.io and the TypeScript package on npm (the Windows npm native package is still pending). It has a full test suite and runs in CI on Linux, macOS and Windows, with nightly real-provider checks, but it has had no external security review and has not yet been used on production traffic. Try it, read the [security model](security-model.md), and don't make it your only control.
 
 ### Which Python versions and platforms does it support?
 
@@ -18,7 +18,7 @@ Python 3.11 or later. CI tests on Linux and macOS and builds wheels for Linux (x
 
 ### Is there TypeScript support?
 
-Not yet. The kernel is a pure Rust state machine with no I/O, designed so other bindings stay thin; a Node binding (napi-rs) over the same kernel is planned after Python. Nothing for TypeScript exists in the repository today.
+Yes. The TypeScript package uses the same Rust kernel through napi-rs and is published as `jackline` on npm for Node.js 20+. See the [TypeScript guide](typescript/index.md) and [API differences from Python](typescript/api.md). The Windows native npm package is still pending.
 
 ### What licence is it under?
 

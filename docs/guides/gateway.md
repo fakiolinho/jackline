@@ -176,6 +176,8 @@ Send these headers with each request:
 |---|---|---|
 | `X-Jackline-Scope` | Budget path, most general first: `platform/org:12/store:345/conv:abc` | `default` |
 | `X-Jackline-Run` | Run ID; requests with the same ID are one run in the journal | A new ID per request |
+| `X-Jackline-Agent` | Optional agent label (up to 256 characters) recorded on the call for run-tree reporting | unset |
+| `X-Jackline-Parent-Run` | Optional parent run ID (up to 256 characters) for a child run; `report --run` rolls up direct children | unset |
 | `X-Jackline-Mode` | `shadow` turns an enforcing gateway to shadow for this request; it can't turn shadow into enforce | The config's mode |
 
 A call is charged to every scope on its path that a budget matches. In a pattern, `name:*` matches any `name:<id>`, and `*` matches any segment. Limits:
@@ -846,7 +848,7 @@ Timeline (2)
   +0.012s tool_call refund_order rule=requires_trusted blocked=true refund_order needs a trusted context, and untrusted tool output is in it
 ```
 
-The report joins the call journal (`calls`), checked tool findings (`tool_detail`), approvals (`approvals`) and stored metadata: per-model-call latency and cost, Jackline overhead, tool calls by tool with blocked/approved counts and observed roundtrip latency, approval requests with wait time and decision, and an **Attention** list for dangers and potential issues (refused or would-refuse budgets, blocked tools, denied or timed-out approvals, unmatched tool results, provider errors, unfinished calls, non-post-quantum connections). Use it right after a run, or feed `--json` into your own analysis.
+The report joins the call journal (`calls`), checked tool findings (`tool_detail`), approvals (`approvals`) and stored metadata: per-model-call latency and cost, Jackline overhead, tool calls by tool with blocked/approved counts and observed roundtrip latency, approval requests with wait time and decision, agents and the parent/child run tree (from `X-Jackline-Agent` and `X-Jackline-Parent-Run`, with calls and cost per child run), and an **Attention** list for dangers and potential issues (refused or would-refuse budgets, blocked tools, denied or timed-out approvals, unmatched tool results, provider errors, unfinished calls, non-post-quantum connections). Use it right after a run, or feed `--json` into your own analysis.
 
 ### Conversation traces
 

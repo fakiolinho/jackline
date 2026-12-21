@@ -4,11 +4,14 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-21
+
 ### Added
 
 - **Gateway: multi-agent identity and run-tree reporting.** `X-Jackline-Agent` and `X-Jackline-Parent-Run` headers are validated and recorded in the call detail, protected by the journal hash chain. `report --run` includes the run's agents, parent run and direct child-run rollups (calls and cost), in JSON and text output.
 - **Gateway: conversation traces.** `jackline-gateway trace --run RUN [--json]` reconstructs a run's dialogue from stored full request and response payloads: system/user/assistant/tool messages, new context per turn, tool calls and results, policy findings, approvals and responses. Parses JSON and streamed Responses, Chat Completions, Messages, Gemini and Bedrock transcripts; reports missing payloads in hashed/none modes and sets `context_changed` when a client edits earlier history.
 - **Swarm suite: AutoGen Swarm, OpenAI Swarm and Agency Swarm.** `examples/swarms/run.py` runs three two-agent retail flows through the gateway with a scripted model: triage searches an untrusted knowledge base, hands off to a refunds agent, and the injected refund is refused before execution. Each library uses its own handoff mechanism and keys that stand for both scope and run ID; all three run Chat Completions JSON and streamed, AutoGen Swarm also runs Anthropic Messages JSON and streamed, and Agency Swarm runs OpenAI Responses JSON. The runner checks each refused call and verifies the journal. `--real` runs the supported real OpenAI and Anthropic matrix under a hard $0.50 gateway budget in the nightly Real APIs workflow; AutoGen Anthropic real calls and OpenAI Swarm real streaming are documented known gaps, still covered by the local scripted suite.
+- **Policy simulation (prototype).** `jackline policy simulate --policy FILE` re-evaluates a candidate policy over the calls a journal recorded, without a model or tool call. It reports allow/approval/refuse counts, runs blocked or sent to a human, the top reasons, and whether the recorded policy reproduces its own decisions. Exact for `requires_trusted` without `args` and `approve_if_untrusted`; argument-level rules are reported as skipped because journal format 1 does not record per-argument labels for calls that ran. `examples/policy_simulate_demo.py` records ten runs and simulates a strict and a tuned policy.
 
 ### Fixed
 
@@ -52,7 +55,7 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 - **Personal agents (Poppy) adapter.** `jackline.poppy` reads a company's Poppy `poppy.json` discovery metadata and registers its scoped operations as Jackline tools: `scope_hints` choose tool effects and approval rules, company results are labelled untrusted with a `company:<domain>` tag, and advertised channel/auth rules (`web.disabled`, missing APIs/company agent, `auth.disabled`, browser sign-in) are checked when tools are registered. Adds `examples/poppy_personal_agent_demo.py` (injected cross-company booking denied; `web.disabled` web tool refused) and a guide with a personal-agent scope convention and gateway policy template for per-user/company/session budgets and tool lists.
 
 - **Gateway: optional upstream brake hooks.** `[brakes.openai]` sets an OpenAI organization or project hard spend limit (and per-gateway-key project limits) via the Admin API; `[brakes.anthropic]` deactivates Anthropic API keys (and per-gateway-key keys) with `status = "inactive"` via the Admin API. Gateway freeze trips every configured target, suspending one key trips only its mappings, automatic tripwire suspensions trip mappings in the background, and unfreeze/resume restores the saved previous limit/status (or deletes a limit that didn't exist). Admin keys stay in environment variables, prior state and holds persist in the journal's `upstream_brakes` table, and upstream failures never block local freeze/suspend; results show in the admin response, `status.brakes`, logs and metrics. Tested against fake admin APIs.
-- **Policy simulation (prototype).** `jackline policy simulate --policy FILE` re-evaluates a candidate policy over the calls a journal recorded, without a model or tool call. It reports allow/approval/refuse counts, runs blocked or sent to a human, the top reasons, and whether the recorded policy reproduces its own decisions. Exact for `requires_trusted` without `args` and `approve_if_untrusted`; argument-level rules are reported as skipped because journal format 1 does not record per-argument labels for calls that ran. `examples/policy_simulate_demo.py` records ten runs and simulates a strict and a tuned policy.
+
 ## [0.5.1] - 2026-12-08
 
 ### Added
