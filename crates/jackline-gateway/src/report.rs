@@ -766,6 +766,8 @@ pub fn build_run(rows: &[Row], approvals: &[crate::journal::ApprovalRow], run_id
     let mut overhead_ms = Vec::new();
     let mut ttfb_ms = Vec::new();
     let mut scopes = std::collections::BTreeSet::new();
+    let mut agents = std::collections::BTreeSet::new();
+    let mut root_parent: Option<String> = None;
     let mut cost_micros = 0u64;
     let (mut input_tokens, mut cached_tokens, mut output_tokens) = (0u64, 0u64, 0u64);
     let mut unfinished = 0u64;
@@ -807,6 +809,26 @@ pub fn build_run(rows: &[Row], approvals: &[crate::journal::ApprovalRow], run_id
             .get(idx + 1)
             .map(|r| r.started_ms)
             .filter(|n| row.finished_ms.is_some_and(|f| *n >= f));
+        let row_detail: Option<Value> = row
+            .detail
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let row_agent = row_detail
+            .as_ref()
+            .and_then(|d| d.get("agent"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let row_parent = row_detail
+            .as_ref()
+            .and_then(|d| d.get("parent_run"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(a) = &row_agent {
+            agents.insert(a.clone());
+        }
+        if let Some(p) = &row_parent {
+            let _ = root_parent.get_or_insert_with(|| p.clone());
+        }
         let findings: Vec<Value> = row
             .tool_detail
             .as_deref()
@@ -876,6 +898,12 @@ pub fn build_run(rows: &[Row], approvals: &[crate::journal::ApprovalRow], run_id
             });
             if let Some(c) = class {
                 ev["class"] = json!(c);
+            }
+            if let Some(a) = &row_agent {
+                ev["agent"] = json!(a);
+            }
+            if let Some(p) = &row_parent {
+                ev["parent_run"] = json!(p);
             }
             if let Some(a) = approval.clone() {
                 ev["approval"] = a;
@@ -953,6 +981,8 @@ pub fn build_run(rows: &[Row], approvals: &[crate::journal::ApprovalRow], run_id
             "gateway_overhead_ms": (row.overhead_us as f64 / 1000.0 * 1000.0).round() / 1000.0,
             "tool_calls": tool_events.len(),
             "net_note": row.note,
+            "agent": row_agent,
+            "parent_run": row_parent,
         });
         if let Some(host) = &row.upstream_host {
             event["upstream_host"] = json!(host);
@@ -1103,6 +1133,52 @@ pub fn build_run(rows: &[Row], approvals: &[crate::journal::ApprovalRow], run_id
     timeline.sort_by_key(|e| e["at_ms"].as_u64().unwrap_or(0));
     attention.sort_by_key(|e| e["at_ms"].as_u64().unwrap_or(0));
 
+    let mut children: std::collections::BTreeMap<
+        String,
+        (u64, u64, std::collections::BTreeSet<String>, u64, u64),
+    > = std::collections::BTreeMap::new();
+    for r in rows {
+        let Some(d) = r
+            .detail
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        else {
+            continue;
+        };
+        if d.get("parent_run").and_then(Value::as_str) != Some(run_id) {
+            continue;
+        }
+        let entry = children.entry(r.run_id.clone()).or_insert((
+            0,
+            0,
+            std::collections::BTreeSet::new(),
+            r.started_ms,
+            r.started_ms,
+        ));
+        entry.0 += 1;
+        entry.1 += r.cost_micros.unwrap_or(0);
+        if let Some(a) = d.get("agent").and_then(Value::as_str) {
+            entry.2.insert(a.to_string());
+        }
+        entry.3 = entry.3.min(r.started_ms);
+        entry.4 = entry.4.max(r.finished_ms.unwrap_or(r.started_ms));
+    }
+    let child_runs: Vec<Value> = children
+        .into_iter()
+        .map(
+            |(child_id, (calls, cost, child_agents, started, finished))| {
+                json!({
+                    "run_id": child_id,
+                    "agents": child_agents.into_iter().collect::<Vec<_>>(),
+                    "calls": calls,
+                    "cost_usd": cost as f64 / 1_000_000.0,
+                    "started_ms": started,
+                    "finished_ms": finished,
+                })
+            },
+        )
+        .collect();
+
     let tool_rows: Vec<Value> = tools
         .into_iter()
         .map(|(tool, mut s)| {
@@ -1119,6 +1195,9 @@ pub fn build_run(rows: &[Row], approvals: &[crate::journal::ApprovalRow], run_id
 
     json!({
         "run_id": run_id,
+        "parent_run": root_parent,
+        "agents": agents.into_iter().collect::<Vec<_>>(),
+        "children": child_runs,
         "scopes": scopes.into_iter().collect::<Vec<_>>(),
         "started_ms": started_ms,
         "finished_ms": finished_ms,
@@ -1160,6 +1239,41 @@ pub fn render_run(v: &Value) -> String {
         v["duration_ms"],
         v["status"].as_str().unwrap_or("?")
     ));
+    if let Some(parent) = v["parent_run"].as_str() {
+        out.push_str(&format!("Parent run: {parent}\n"));
+    }
+    let agents = v["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    if !agents.is_empty() {
+        out.push_str(&format!("Agents: {}\n", agents.join(", ")));
+    }
+    if let Some(children) = v["children"].as_array().filter(|c| !c.is_empty()) {
+        out.push_str(&format!("Children ({})\n", children.len()));
+        for child in children {
+            let names = child["agents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "  {}: {} call(s), ${:.6}{}\n",
+                child["run_id"].as_str().unwrap_or("?"),
+                child["calls"],
+                child["cost_usd"].as_f64().unwrap_or(0.0),
+                if names.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{names}]")
+                }
+            ));
+        }
+    }
     let map = |key: &str| {
         v[key]
             .as_object()
