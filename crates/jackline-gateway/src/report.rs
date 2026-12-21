@@ -1061,6 +1061,20 @@ pub fn build_run(rows: &[Row], approvals: &[crate::journal::ApprovalRow], run_id
                     );
                 }
             }
+            if let Some(reason) = detail
+                .get("previous_response_unresolved")
+                .and_then(Value::as_str)
+            {
+                note_attention(
+                    &mut attention,
+                    row.started_ms,
+                    "warning",
+                    "previous_response_unresolved",
+                    format!(
+                        "Responses continuation couldn't be resolved ({reason}); its stored context and labels aren't visible to the gateway"
+                    ),
+                );
+            }
         }
     }
 

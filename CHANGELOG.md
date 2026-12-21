@@ -4,6 +4,10 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- **Gateway: Responses API stored continuations.** Each response row records the provider's response id, output tool calls, context labels and conversation token bounds in the hash-chained journal. `previous_response_id` and its earlier chain resolve for the same scope, so `function_call_output` results keep their tool's `output_label` (and `no_flow` rules fire), stored labels carry forward, and the worst-case input reservation includes the stored conversation. `strict_history` treats an unknown or unresolvable previous response as `untrusted`, and `report --run` raises a `previous_response_unresolved` warning.
+
 ## [0.8.0] - 2026-12-21
 
 ### Added

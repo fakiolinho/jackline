@@ -559,6 +559,21 @@ pub fn labelled(
     client_labels: &[String],
     seen: Option<&HashSet<String>>,
 ) -> Labelled {
+    labelled_with_stored(policy, endpoint, body, endorsed, client_labels, seen, None)
+}
+
+/// `labelled`, with tool calls recovered from the gateway's journal for a
+/// Responses API `previous_response_id` chain. Stored calls take precedence
+/// over names supplied in the request body.
+pub fn labelled_with_stored(
+    policy: &Policy,
+    endpoint: Endpoint,
+    body: &Value,
+    endorsed: &HashSet<String>,
+    client_labels: &[String],
+    seen: Option<&HashSet<String>>,
+    stored_calls: Option<&HashMap<String, String>>,
+) -> Labelled {
     let mut names: HashMap<String, String> = HashMap::new();
     let mut results: Vec<String> = Vec::new();
     let mut visit = |v: &Value| match endpoint {
@@ -693,7 +708,10 @@ pub fn labelled(
         // A result whose call isn't in the request can't be attributed, and
         // one whose call the gateway never sent may be forged: both are
         // untrusted.
-        let label = match names.get(&id) {
+        let tool = stored_calls
+            .and_then(|m| m.get(&id))
+            .or_else(|| names.get(&id));
+        let label = match tool {
             Some(tool) if !forged => policy.output_label(tool).map(str::to_string),
             _ => Some(UNTRUSTED.to_string()),
         };

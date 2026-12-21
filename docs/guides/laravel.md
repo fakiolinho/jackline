@@ -69,7 +69,7 @@ OPENAI_STORE=false
 Important:
 
 - `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` in Laravel are **gateway keys**, not provider keys. The provider key stays in the gateway.
-- Set `OPENAI_STORE=false`. Laravel AI stores Responses API runs and continues with `previous_response_id` by default; the gateway then sees only the latest tool result, so it can't tell which tool produced it. The safe fallback treats every result as untrusted, but specific labels such as `secret:customer` and the input cost bound are lost. With `OPENAI_STORE=false`, Laravel sends the full history each turn and labels work as intended (tracked as [#87](https://github.com/fakiolinho/jackline/issues/87)).
+- **Stored responses:** Laravel AI stores Responses API runs and continues with `previous_response_id` by default. The gateway resolves the previous response and its chain from its journal (same scope), so tool results keep their labels (for example `secret:customer`), stored labels carry forward and the reservation includes the stored input bound. With `strict_history`, a previous response the gateway didn't record counts as `untrusted` and appears in `report --run`. `OPENAI_STORE=false` makes Laravel send the full history each turn instead; use it if the continuation may go through a different gateway that doesn't share the journal.
 - If your app also uses `openai-php/laravel`, set `OPENAI_BASE_URL=http://127.0.0.1:18080/v1` and point its key at the gateway too; otherwise that client bypasses the gateway.
 
 Clear config cache after changing `.env`:
@@ -247,7 +247,7 @@ The quickstart copies the `SupportAgent`, tool classes and an Artisan command in
 
 ## Notes and limits
 
-- **Stored responses:** always set `OPENAI_STORE=false` for now (issue [#87](https://github.com/fakiolinho/jackline/issues/87)).
+- **Stored responses:** supported when the same gateway journal recorded the previous response. `report --run` raises a `previous_response_unresolved` warning for a continuation the gateway cannot resolve; under `strict_history` it counts as untrusted.
 - **Gemini:** Laravel AI's Gemini driver uses the Interactions API; the gateway doesn't route it yet ([#86](https://github.com/fakiolinho/jackline/issues/86)). Use OpenAI or Anthropic providers in Laravel AI for now.
 - **Tool policy is at the HTTP boundary.** Laravel still runs the tools; Jackline blocks or approves the tool call before Laravel sees it. Do not let the same Laravel code call provider SDKs directly outside the configured providers, or it bypasses the gateway. For hard egress control run Laravel in a container whose only outbound path is the gateway/egress proxy.
 - **Laravel queues:** set a fresh `X-Jackline-Run` per job turn; scope budgets per tenant/user/job so retries can't spend forever.

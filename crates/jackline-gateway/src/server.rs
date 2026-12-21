@@ -1553,6 +1553,61 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     if let Some(parent) = &parent_run {
         detail.insert("parent_run".into(), json!(parent));
     }
+    // Responses API stored continuations: the provider keeps the earlier
+    // input and output items, so resolve the previous response from the
+    // journal for tool-call attribution and the worst-case input bound.
+    let previous_response_id = if endpoint == Endpoint::Responses {
+        json_body
+            .as_ref()
+            .and_then(|b| b.get("previous_response_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let mut previous_chain: Option<crate::journal::ResponseChain> = None;
+    if let Some(id) = &previous_response_id {
+        detail.insert("previous_response_id".into(), json!(id));
+        match app.journal.resolve_response_chain(id, &scope.as_string()) {
+            Ok(chain) => {
+                if chain.stored_input_bound > 0 {
+                    detail.insert("stored_input_bound".into(), json!(chain.stored_input_bound));
+                }
+                if let Some(reason) = &chain.unresolved {
+                    detail.insert("previous_response_unresolved".into(), json!(reason));
+                }
+                previous_chain = Some(chain);
+            }
+            Err(e) => {
+                app.metrics.count("journal_error");
+                tracing::error!(error = %e, "resolving previous_response_id failed");
+                let reason = "couldn't read the gateway journal".to_string();
+                detail.insert("previous_response_unresolved".into(), json!(reason));
+                previous_chain = Some(crate::journal::ResponseChain {
+                    unresolved: Some(reason),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    let stored_input_bound = previous_chain
+        .as_ref()
+        .map(|c| c.stored_input_bound)
+        .unwrap_or(0);
+    let previous_calls: HashMap<String, String> = previous_chain
+        .as_ref()
+        .map(|c| {
+            c.output_calls
+                .iter()
+                .map(|x| (x.call_id.clone(), x.name.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let chain_unresolved = previous_response_id.is_some()
+        && previous_chain
+            .as_ref()
+            .is_none_or(|c| c.unresolved.is_some());
     let mut forward_body = body.clone();
     let (mut input_bound, output_cap) = match (&mut json_body, endpoint) {
         (Some(b), Endpoint::Embeddings) => (estimate::input_token_bound(b), 0),
@@ -1678,6 +1733,17 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         }
         _ => (0, 0),
     };
+    let request_bound = input_bound;
+    let input_items_bound = if endpoint == Endpoint::Responses {
+        json_body
+            .as_ref()
+            .and_then(|b| b.get("input"))
+            .map(estimate::input_token_bound)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    input_bound = input_bound.saturating_add(stored_input_bound);
     let price_key = model.as_deref().and_then(|m| app.config.prices.key_for(m));
     let metered = endpoint != Endpoint::Other && json_body.is_some();
     let key_id = key.key_id.clone();
@@ -1892,11 +1958,17 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 (Some(b), Some(m)) => estimate::input_token_count(m, b),
                 _ => None,
             };
-            if let Some(tokens) = counted.filter(|t| *t < input_bound) {
+            if let Some(request_tokens) =
+                counted.filter(|t| t.saturating_add(stored_input_bound) < input_bound)
+            {
+                let tokens = request_tokens.saturating_add(stored_input_bound);
                 let key = price_key.as_deref().unwrap_or_default();
                 if let Some(tight) = app.config.prices.book.bound(key, tokens, output_cap, false) {
                     input_bound = tokens;
-                    detail.insert("input_tokens_counted".into(), json!(tokens));
+                    detail.insert("input_tokens_counted".into(), json!(request_tokens));
+                    if stored_input_bound > 0 {
+                        detail.insert("reserved_input_bound".into(), json!(tokens));
+                    }
                     (r, exceeded) = match app
                         .reserve(endpoint, &scope, tight, started_ms, false)
                         .await
@@ -2038,6 +2110,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         }
         _ => None,
     };
+    let mut context_sources: Vec<(String, String)> = Vec::new();
     let labels = match (&policy, &json_body) {
         (Some(p), Some(b)) => {
             // With Redis, every gateway's view of the run; else this one's.
@@ -2080,26 +2153,66 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 if let Some(sets) = &shared {
                     seen.extend(sets.seen.iter().cloned());
                 }
+                if let Some(prev) = &previous_chain {
+                    seen.extend(prev.output_calls.iter().map(|c| c.call_id.clone()));
+                }
                 Some(seen)
             } else {
                 None
             };
-            let found = crate::policy::labelled(p, endpoint, b, &endorsed, &client, seen.as_ref());
+            let stored_names = (!previous_calls.is_empty()).then_some(&previous_calls);
+            let found = crate::policy::labelled_with_stored(
+                p,
+                endpoint,
+                b,
+                &endorsed,
+                &client,
+                seen.as_ref(),
+                stored_names,
+            );
             // Labels stay with the run: a history that drops a result, or is
-            // edited, doesn't drop its label. Endorsement removes it.
+            // edited, doesn't drop its label. Endorsement removes it. A stored
+            // Responses continuation also carries the labels its chain had.
             let mut labels = found.labels;
+            let mut new_sources = found.sources;
+            if let Some(prev) = &previous_chain {
+                for (source, label) in &prev.labels {
+                    if endorsed.contains(source) {
+                        continue;
+                    }
+                    labels.insert(label.clone());
+                    let pair = (source.clone(), label.clone());
+                    if !new_sources.contains(&pair) {
+                        new_sources.push(pair);
+                    }
+                }
+            }
+            if p.strict_history && chain_unresolved {
+                labels.insert(crate::policy::UNTRUSTED.to_string());
+                let pair = (
+                    "previous_response".to_string(),
+                    crate::policy::UNTRUSTED.to_string(),
+                );
+                if !new_sources.contains(&pair) {
+                    new_sources.push(pair);
+                }
+            }
             let mut stored = app.journal.run_labels(&run_id).unwrap_or_default();
             if let Some(sets) = &shared {
                 stored.extend(sets.labels.iter().cloned());
             }
+            let mut all_sources = new_sources.clone();
             for (source, label) in stored {
                 if !endorsed.contains(&source) {
-                    labels.insert(label);
+                    labels.insert(label.clone());
+                    let pair = (source, label);
+                    if !all_sources.contains(&pair) {
+                        all_sources.push(pair);
+                    }
                 }
             }
             if let BudgetStore::Redis(r) = &app.budgets {
-                let members: Vec<String> = found
-                    .sources
+                let members: Vec<String> = new_sources
                     .iter()
                     .map(|(s, l)| format!("{s}\t{l}"))
                     .collect();
@@ -2107,7 +2220,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                     tracing::error!(error = %e, "recording a run's labels in Redis failed");
                 }
             }
-            if let Err(e) = app.journal.record_labels(&run_id, &found.sources) {
+            if let Err(e) = app.journal.record_labels(&run_id, &new_sources) {
                 app.metrics.count("journal_error");
                 tracing::error!(error = %e, "recording a run's labels failed");
             }
@@ -2118,6 +2231,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             if !labels.is_empty() {
                 detail.insert("labels".into(), json!(labels));
             }
+            context_sources = all_sources;
             labels
         }
         _ => Default::default(),
@@ -2207,6 +2321,16 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         upstream_host: None,
         tls: None,
         egress: None,
+        previous_response_id,
+        request_bound,
+        input_items_bound,
+        output_cap,
+        stored_before_bound: stored_input_bound,
+        chain_unresolved,
+        context_sources,
+        response_id: None,
+        response_output_calls: Vec::new(),
+        response_output_bound: None,
     };
 
     if let Some(refusal) = refusal {
@@ -2618,6 +2742,17 @@ struct Call {
     tls: Option<Tls>,
     /// `pq`, `not_pq`, `would_refuse_not_pq`, `refused_not_pq` or `unknown`.
     egress: Option<&'static str>,
+    /// Responses API continuation state (see `StoredResponseMeta`).
+    previous_response_id: Option<String>,
+    request_bound: u64,
+    input_items_bound: u64,
+    output_cap: u64,
+    stored_before_bound: u64,
+    chain_unresolved: bool,
+    context_sources: Vec<(String, String)>,
+    response_id: Option<String>,
+    response_output_calls: Vec<(String, String)>,
+    response_output_bound: Option<u64>,
 }
 
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -2651,20 +2786,35 @@ impl Call {
 
     /// The response ended normally.
     fn complete(&mut self) {
+        let body = if self.sse {
+            None
+        } else {
+            serde_json::from_slice::<Value>(&self.json).ok()
+        };
+        if self.endpoint == Endpoint::Responses {
+            if self.sse {
+                self.response_id = self.watcher.response_id.clone();
+                self.response_output_calls = self.watcher.response_output_calls.clone();
+                self.response_output_bound = self.watcher.response_output_bound;
+            } else if let Some(v) = &body {
+                let (id, calls, bound) = estimate::responses_summary(v);
+                self.response_id = id;
+                self.response_output_calls = calls;
+                self.response_output_bound = bound;
+            }
+        }
         let usage = if self.sse {
             self.watcher.usage.clone()
         } else {
-            serde_json::from_slice::<Value>(&self.json)
-                .ok()
-                .and_then(|v| {
-                    // Gemini: `usageMetadata`, on the last element when a stream
-                    // comes back as a JSON array.
-                    let v = match v {
-                        Value::Array(mut a) => a.pop().unwrap_or(Value::Null),
-                        v => v,
-                    };
-                    v.get("usage").or_else(|| v.get("usageMetadata")).cloned()
-                })
+            body.and_then(|v| {
+                // Gemini: `usageMetadata`, on the last element when a stream
+                // comes back as a JSON array.
+                let v = match v {
+                    Value::Array(mut a) => a.pop().unwrap_or(Value::Null),
+                    v => v,
+                };
+                v.get("usage").or_else(|| v.get("usageMetadata")).cloned()
+            })
         };
         let cost = usage
             .as_ref()
@@ -2723,6 +2873,36 @@ impl Call {
         if self.payload_mode == PayloadMode::Full && !self.capture.is_empty() {
             self.app.store_payload(id, "response", &self.capture);
         }
+        let response_id = if self.endpoint == Endpoint::Responses {
+            self.response_id.clone()
+        } else {
+            None
+        };
+        let response_meta = response_id.as_ref().and_then(|_| {
+            let output_bound = self.response_output_bound.unwrap_or(self.output_cap);
+            let meta = crate::journal::StoredResponseMeta {
+                previous_response_id: self.previous_response_id.clone(),
+                request_bound: self.request_bound,
+                input_items_bound: self.input_items_bound,
+                stored_before_bound: self.stored_before_bound,
+                output_bound,
+                context_after_bound: self
+                    .stored_before_bound
+                    .saturating_add(self.input_items_bound)
+                    .saturating_add(output_bound),
+                output_calls: self
+                    .response_output_calls
+                    .iter()
+                    .map(|(call_id, name)| crate::journal::StoredCall {
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                    })
+                    .collect(),
+                labels: self.context_sources.clone(),
+                chain_unresolved: self.chain_unresolved,
+            };
+            serde_json::to_string(&meta).ok()
+        });
         let f = Finish {
             finished_ms,
             status: self.status,
@@ -2747,6 +2927,8 @@ impl Call {
             tls_version: self.tls.as_ref().and_then(|t| t.version.clone()),
             tls_group: self.tls.as_ref().and_then(|t| t.group.clone()),
             egress: self.egress.map(str::to_string),
+            response_id,
+            response_meta,
         };
         if let Some(v) = &f.tool_verdict {
             self.app.metrics.count(&format!("tool_{v}"));
