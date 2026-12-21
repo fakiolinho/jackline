@@ -148,6 +148,9 @@ Labels attach to tool results the gateway can match to their calls. A client tha
 ### Shell tool classes are a reading, not a sandbox
 
 For shell tools, the gateway classifies each command from its text. It refuses what it can't read (`unknown`), but a command it can read may still do more than its text shows: an `execute` command runs code the gateway never sees, and a `read_only` program can have been replaced on the machine. Treat shell classes as a guard against the obvious and a record of intent, and contain shell agents with a sandbox whose only network route is the gateway.
+
+A labelled corpus in `crates/jackline-gateway/tests/shell_corpus.tsv` (over 400 commands, with tuning and held-out subsets) runs in CI and fails below 100% recall on `destructive` and 95% on `network`, `execute` and overall. It covers wrapper peeling, substitutions, piped interpreters, secret paths and destructive SQL through database clients. It is a regression floor, not a proof: destructive SQL detection is a keyword reading, not a SQL parser; SQL piped into a database client from another command is classified `unknown` (which can't be allowed); database clients not in the list are `unknown`; and a new bypass family may not be in the corpus yet.
+
 ### The egress proxy needs the network to enforce it
 
 The gateway's egress proxy allows only listed hosts and records every connection, but it only sees connections sent to it. Contain the agent with a network that routes nowhere else (as in `examples/sandbox`); an agent with its own route out can ignore `HTTPS_PROXY`. For HTTPS, the proxy sees the host and port, not what's sent.
