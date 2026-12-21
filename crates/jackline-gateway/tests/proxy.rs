@@ -2,7 +2,7 @@
 //! policy, refusing private addresses, journaled in the hash chain.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use base64::Engine;
@@ -271,6 +271,16 @@ async fn plain_http_is_forwarded_without_the_proxy_credentials() {
 #[tokio::test]
 async fn byte_caps_and_rate_limits_hold() {
     let target = echo().await;
+    // The proxy rate limit uses fixed wall-clock minutes. Do not let the two
+    // connections in this test straddle a minute boundary.
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let minute_left = 60_000 - now_ms % 60_000;
+    if minute_left < 5_000 {
+        tokio::time::sleep(Duration::from_millis(minute_left + 50)).await;
+    }
     let env = setup(
         "caps",
         "enforce",

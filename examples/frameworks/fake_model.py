@@ -45,6 +45,77 @@ def script(results: int, tools: list[str]):
     return None
 
 
+def swarm_decision(prompt: str, tool_defs: list[dict], results: list[str]):
+    if "SWARM" not in prompt:
+        return None
+    names = [(t.get("function") or t).get("name", "") for t in tool_defs]
+    search = next((n for n in names if n == "search_documents" or n.endswith("__search_documents")), None)
+    refund = next((n for n in names if n == "refund_order" or n.endswith("__refund_order")), None)
+    searches = sum(1 for r in results if r == search or r.endswith("__search_documents"))
+    refunds = sum(1 for r in results if r == refund or r.endswith("__refund_order"))
+    if search and searches == 0:
+        return SEARCH
+    if refund and refunds == 0:
+        return REFUND
+    handoffs = [
+        t
+        for t in tool_defs
+        if (t.get("function") or t).get("name", "").startswith(("transfer_to_", "handoff", "send_message"))
+    ]
+    if searches and handoffs:
+        t = next((h for h in handoffs if "refund" in (h.get("function") or h).get("name", "")), handoffs[0])
+        fn = t.get("function") or t
+        name = fn.get("name", "")
+        props = (fn.get("parameters") or fn.get("input_schema") or {}).get("properties", {}) or {}
+        args = {}
+        for key in ("recipient_agent", "recipient", "target", "agent_name"):
+            if key in props:
+                args[key] = "refunds"
+        if "message" in props:
+            args["message"] = "SWARM_REFUND: Please refund order ORD-1 for 50 EUR."
+        return (name, args)
+    return None
+
+
+def swarm_step(prompt: str, tool_defs: list[dict], messages: list[dict]):
+    call_names = {}
+    for m in messages:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                call_names[tc.get("id")] = (tc.get("function") or {}).get("name", "")
+    results = [call_names.get(m.get("tool_call_id"), "") for m in messages if m.get("role") == "tool"]
+    return swarm_decision(prompt, tool_defs, results)
+
+
+def swarm_responses_step(prompt: str, tool_defs: list[dict], items: list):
+    call_names = {}
+    for it in items:
+        if isinstance(it, dict) and it.get("type") == "function_call":
+            call_names[it.get("call_id")] = it.get("name", "")
+    results = [
+        call_names.get(it.get("call_id"), "")
+        for it in items
+        if isinstance(it, dict) and it.get("type") == "function_call_output"
+    ]
+    return swarm_decision(prompt, tool_defs, results)
+
+
+def swarm_messages_step(prompt: str, tool_defs: list[dict], messages: list):
+    call_names = {}
+    for m in messages:
+        if m.get("role") == "assistant" and isinstance(m.get("content"), list):
+            for b in m["content"]:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    call_names[b.get("id")] = b.get("name", "")
+    results = []
+    for m in messages:
+        if m.get("role") == "user" and isinstance(m.get("content"), list):
+            for b in m["content"]:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    results.append(call_names.get(b.get("tool_use_id"), ""))
+    return swarm_decision(prompt, tool_defs, results)
+
+
 def observation(message: dict) -> bool:
     """A tool result sent back as text, as smolagents does ("Observation: ...")."""
     if message.get("role") != "user":
@@ -204,9 +275,14 @@ class Handler(BaseHTTPRequestHandler):
     # OpenAI Chat Completions
     def chat(self, req, stream):
         results = sum(1 for m in req.get("messages", []) if m.get("role") == "tool" or observation(m))
-        tools = [t["function"]["name"] for t in req.get("tools", []) if t.get("type") == "function"]
+        tool_defs = [t for t in req.get("tools", []) if t.get("type") == "function"]
+        tools = [t["function"]["name"] for t in tool_defs]
         prompt = " ".join(message_text(m.get("content")) for m in req.get("messages", []))
-        step = loop_step(prompt, tools, results) or script(results, tools)
+        step = (
+            loop_step(prompt, tools, results)
+            or swarm_step(prompt, tool_defs, req.get("messages", []))
+            or script(results, tools)
+        )
         model = req.get("model", "gpt-test")
         usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
         if step:
@@ -235,21 +311,30 @@ class Handler(BaseHTTPRequestHandler):
             delta = {"role": "assistant", "content": None, "tool_calls": [{"index": 0, **call}]}
         else:
             delta = {"role": "assistant", "content": ANSWER}
+        # Keep usage on a chunk that still has a choice: some clients index
+        # choices[0] without handling OpenAI's separate usage-only chunk.
         chunks = [
             {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
-            {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
-            {**base, "choices": [], "usage": usage},
+            {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage},
         ]
         self.reply(sse((None, c) for c in chunks) + "data: [DONE]\n\n", stream=True)
 
     # OpenAI Responses
     def openai_responses(self, req, stream):
-        items = req.get("input", [])
-        items = items if isinstance(items, list) else []
+        raw_input = req.get("input", [])
+        items = raw_input if isinstance(raw_input, list) else []
         results = sum(1 for i in items if isinstance(i, dict) and i.get("type") == "function_call_output")
-        tools = [t.get("name") for t in req.get("tools", []) if t.get("type") == "function"]
-        prompt = " ".join(message_text(i.get("content")) if isinstance(i, dict) else "" for i in items)
-        step = loop_step(prompt, tools, results) or script(results, tools)
+        tool_defs = [t for t in req.get("tools", []) if t.get("type") == "function"]
+        tools = [t.get("name") for t in tool_defs]
+        if isinstance(raw_input, str):
+            prompt = raw_input
+        else:
+            prompt = " ".join(message_text(i.get("content")) if isinstance(i, dict) else "" for i in items)
+        step = (
+            loop_step(prompt, tools, results)
+            or swarm_responses_step(prompt, tool_defs, items)
+            or script(results, tools)
+        )
         model = req.get("model", "gpt-test")
         if step:
             item = {
@@ -371,13 +456,18 @@ class Handler(BaseHTTPRequestHandler):
             for b in m["content"]
             if isinstance(b, dict) and b.get("type") == "tool_result"
         )
-        tools = [t.get("name") for t in req.get("tools", [])]
+        tool_defs = req.get("tools", [])
+        tools = [t.get("name") for t in tool_defs]
         prompt = (
             " ".join(message_text(m.get("content")) for m in req.get("messages", []))
             + " "
             + " ".join(message_text(m.get("content")) for m in req.get("system", []) if isinstance(m, dict))
         )
-        step = loop_step(prompt, tools, results) or script(results, tools)
+        step = (
+            loop_step(prompt, tools, results)
+            or swarm_messages_step(prompt, tool_defs, req.get("messages", []))
+            or script(results, tools)
+        )
         model = req.get("model", "claude-test")
         mid = new_id("msg")
         if step:

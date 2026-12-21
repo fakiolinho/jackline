@@ -59,7 +59,7 @@ Runs `agent(run, *args)` live and records everything it does in the journal.
 | `run_id` | The run's ID in the journal. Default: `run-` plus 12 random hex characters. |
 | `journal` | A file path (SQLite, created if missing) or a kernel from `jl.journal.memory()`. |
 | `budget` | Hard limits, see [`jl.Budget`](#jlbudget). Default: no limits. |
-| `prices` | Extra model prices in dollars per million tokens: `{"my-model": {"input": 1.0, "output": 4.0}}`. Optional keys `cache_write` (default 1.25 × input) and `cache_read` (default 0.1 × input). Overrides the built-in table. |
+| `prices` | Extra model prices in dollars per million tokens: `{"my-model": {"input": 1.0, "output": 4.0}}`. Optional keys `cache_write` (default 1.25 × input), `cache_write_1h` (default 2 × input) and `cache_read` (default 0.1 × input). Overrides the built-in table. |
 | `policy` | Rules checked on every tool call, see [`jl.Policy`](#jlpolicy). |
 | `grants` | Which tools the run may use: `Tool` objects or name patterns with `*` (for example `"search_*"`). `None` allows any tool declared with `@jl.tool`. |
 | `approver` | Called when a call needs a human. Without one, such calls are refused with `ApprovalRequired`. See [approvals](#approvals-and-receipts). |
@@ -762,7 +762,7 @@ Base class for model adapters. Subclass it to support another provider.
 | `request(messages, options) -> dict` | `{"messages": messages, **options}` | Builds the plain data that is recorded and hashed. Must be deterministic. |
 | `async cost_request(request) -> dict` | | Worst case: `{"model", "input_tokens", "output_tokens", "fallback"}`. The default input bound is one token per byte of the messages' JSON plus framing. |
 | `async execute(request) -> dict` | raises `NotImplementedError` | Sends the request. Return at least `text`, `stop_reason`, `model`, `usage`, `raw`; add `content` and `tool_calls` to support `run.agent`. |
-| `usage(result) -> dict \| None` | `result["usage"]` | Actual usage: `input_tokens`, `output_tokens`, optional `cache_write_tokens`, `cache_read_tokens`, `served_model`. Without usage, the worst case is charged. |
+| `usage(result) -> dict \| None` | `result["usage"]` | Actual usage: `input_tokens`, `output_tokens`, optional `cache_write_tokens`, `cache_write_1h_tokens`, `cache_read_tokens`, `served_model`. Without usage, the worst case is charged. |
 
 ### `jl.models.Anthropic` and `jl.models.anthropic`
 
