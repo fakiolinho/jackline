@@ -35,6 +35,12 @@ REAL_MODELS = {
     "openai": os.environ.get("JL_OPENAI_MODEL", "gpt-5.4-mini"),
     "anthropic": os.environ.get("JL_ANTHROPIC_MODEL", "claude-haiku-5-5"),
 }
+# Known compatibility gaps with real provider APIs; local fake-model coverage
+# still runs for these combinations.
+REAL_GAPS = {
+    "autogen-swarm": {("anthropic", "json"), ("anthropic", "stream")},
+    "openai-swarm": {("openai-chat", "stream")},
+}
 
 SWARMS = {
     "autogen-swarm": {
@@ -113,7 +119,14 @@ def main() -> int:
     if real and not any(real_api(a) for fw in SWARMS.values() for a, _ in fw["runs"]):
         raise SystemExit("--real needs OPENAI_API_KEY or ANTHROPIC_API_KEY")
     work = Path(tempfile.mkdtemp(prefix="jl-swarms-"))
-    runs_for = {n: [(api, mode) for api, mode in SWARMS[n]["runs"] if not real or real_api(api)] for n in SWARMS}
+    runs_for = {
+        n: [
+            (api, mode)
+            for api, mode in SWARMS[n]["runs"]
+            if not real or (real_api(api) and (api, mode) not in REAL_GAPS.get(n, set()))
+        ]
+        for n in SWARMS
+    }
     keys = "\n".join(
         f'  {{ env = "{key_env(n, api, mode)}", scope = "swarms/{n}/{api}/{mode}", run = "swarm/{n}/{api}/{mode}" }},'
         for n in SWARMS

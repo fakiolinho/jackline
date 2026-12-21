@@ -55,6 +55,8 @@ OPENAI_API_KEY=... ANTHROPIC_API_KEY=... python examples/swarms/run.py --real
 
 It uses the cheap default models `gpt-5.4-mini` and `claude-haiku-5-5` (override with `JL_OPENAI_MODEL` / `JL_ANTHROPIC_MODEL`), routes every request through the gateway with gateway keys only, and sets a hard daily budget on the shared `swarms` scope (`JL_SWARM_BUDGET_USD`, default `$0.50`) plus a step limit. It runs only the provider/API combinations whose key is present. A real model may choose not to call the refund tool; that is reported as `ok (the model didn't try the refund)` rather than a failure, while a refund that actually ran is always a failure. The nightly [Real APIs workflow](https://github.com/fakiolinho/jackline/blob/main/.github/workflows/real-api.yml) runs this after the framework suite.
 
+Two real-provider combinations are currently skipped by `--real` and remain covered by the local scripted suite: AutoGen Swarm on Anthropic Messages (AutoGen's Anthropic client produces an empty text content block that Anthropic rejects) and OpenAI Swarm streaming (the gateway injects `stream_options.include_usage`, and real OpenAI's usage-only chunk breaks OpenAI Swarm's stream parser).
+
 ## Keep one run across agents
 
 A handoff must stay in the same Jackline run so the label and budget follow the conversation. The suite gives each swarm key both a scope and a fixed run ID:
