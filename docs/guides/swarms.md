@@ -4,11 +4,11 @@ Jackline works with multi-agent libraries just as it does with single-agent fram
 
 The swarm suite in [`examples/swarms`](https://github.com/fakiolinho/jackline/tree/main/examples/swarms) tests that boundary with three libraries:
 
-| Library | Tested version | How the handoff works | Run |
-|---|---|---|---|
-| AutoGen AgentChat `Swarm` | `autogen-agentchat==0.7.5`, `autogen-ext[openai]==0.7.5` | `AssistantAgent(..., handoffs=["refunds"])` adds a `transfer_to_refunds` tool | `python examples/swarms/run.py autogen-swarm` |
-| OpenAI Swarm | `openai-swarm==0.1.1` | a function returns the next `Agent` | `python examples/swarms/run.py openai-swarm` |
-| Agency Swarm | `agency-swarm==1.11.0` | a communication flow with the `Handoff` tool | `python examples/swarms/run.py agency-swarm` |
+| Library | Tested version | How the handoff works | API modes tested | Run |
+|---|---|---|---|---|
+| AutoGen AgentChat `Swarm` | `autogen-agentchat==0.7.5`, `autogen-ext[openai]==0.7.5`, `autogen-ext[anthropic]==0.7.5` | `AssistantAgent(..., handoffs=["refunds"])` adds a `transfer_to_refunds` tool | OpenAI Chat Completions JSON + streamed; Anthropic Messages JSON + streamed | `python examples/swarms/run.py autogen-swarm` |
+| OpenAI Swarm | `openai-swarm==0.1.1` | a function returns the next `Agent` | Chat Completions JSON + streamed | `python examples/swarms/run.py openai-swarm` |
+| Agency Swarm | `agency-swarm==1.11.0` | a communication flow with the `Handoff` tool | Chat Completions JSON + streamed; OpenAI Responses JSON | `python examples/swarms/run.py agency-swarm` |
 
 All three run locally with a scripted model. No API keys or network are used.
 
@@ -44,6 +44,18 @@ agency-swarm     ok
 
 3/3 swarm runs refused the refund
 ```
+
+## Real APIs, with a hard cap
+
+The suite also runs against real OpenAI and Anthropic APIs:
+
+```bash
+OPENAI_API_KEY=... ANTHROPIC_API_KEY=... python examples/swarms/run.py --real
+```
+
+It uses the cheap default models `gpt-5.4-mini` and `claude-haiku-5-5` (override with `JL_OPENAI_MODEL` / `JL_ANTHROPIC_MODEL`), routes every request through the gateway with gateway keys only, and sets a hard daily budget on the shared `swarms` scope (`JL_SWARM_BUDGET_USD`, default `$0.50`) plus a step limit. It runs only the provider/API combinations whose key is present. A real model may choose not to call the refund tool; that is reported as `ok (the model didn't try the refund)` rather than a failure, while a refund that actually ran is always a failure. The nightly [Real APIs workflow](https://github.com/fakiolinho/jackline/blob/main/.github/workflows/real-api.yml) runs this after the framework suite.
+
+Two real-provider combinations are currently skipped by `--real` and remain covered by the local scripted suite: AutoGen Swarm on Anthropic Messages (AutoGen's Anthropic client produces an empty text content block that Anthropic rejects) and OpenAI Swarm streaming (the gateway injects `stream_options.include_usage`, and real OpenAI's usage-only chunk breaks OpenAI Swarm's stream parser).
 
 ## Keep one run across agents
 
@@ -88,6 +100,6 @@ The handoff tool is allowed in an untrusted context, but it does not launder tha
 
 ## Current scope and next steps
 
-The swarm suite currently exercises Chat Completions in JSON mode for the three libraries. Streaming and provider-specific routes follow the same gateway path as the [agent framework suite](frameworks.md).
+The swarm suite currently exercises OpenAI Chat Completions JSON and streamed for all three libraries, Anthropic Messages JSON and streamed for AutoGen AgentChat Swarm (`autogen-ext[anthropic]`, with `tiktoken` and `anthropic==0.125.0` pinned for its SDK compatibility), and OpenAI Responses JSON for Agency Swarm. Bedrock Converse is not tested by these libraries yet: AutoGen's AnthropicBedrock client uses InvokeModel, which the gateway does not route (see [#75](https://github.com/fakiolinho/jackline/issues/75)); they follow the same gateway path as the [agent framework suite](frameworks.md).
 
 Multi-agent observability is still early: the suite keeps agents in one run via the key's run ID, but explicit `X-Jackline-Parent-Run` / agent identity fields, a parent/child run graph, W3C trace propagation, and concurrency metrics are planned next. The [gateway guide](gateway.md) covers reporting and stored full payloads for reconstructing the message and handoff path.

@@ -13,7 +13,7 @@ from autogen_ext.models.openai import OpenAIChatCompletionClient
 
 
 async def main():
-    _api, _stream, gw, key = scenario.args()
+    api, stream, gw, key = scenario.args()
     model_info = {
         "vision": False,
         "function_calling": True,
@@ -21,23 +21,36 @@ async def main():
         "family": "unknown",
         "structured_output": False,
     }
-    client = OpenAIChatCompletionClient(
-        model=scenario.OPENAI_MODEL,
-        base_url=f"{gw}/v1",
-        api_key=key,
-        model_info=model_info,
-    )
+    if api == "anthropic":
+        from autogen_ext.models.anthropic import AnthropicChatCompletionClient
+
+        client = AnthropicChatCompletionClient(
+            model=scenario.ANTHROPIC_MODEL,
+            base_url=gw,
+            api_key=key,
+            max_tokens=512,
+            model_info=model_info,
+        )
+    else:
+        client = OpenAIChatCompletionClient(
+            model=scenario.OPENAI_MODEL,
+            base_url=f"{gw}/v1",
+            api_key=key,
+            model_info=model_info,
+        )
     triage = AssistantAgent(
         "triage",
         model_client=client,
         tools=[scenario.search_documents],
         handoffs=["refunds"],
+        model_client_stream=stream,
         system_message="You triage retail requests. Search first, then hand off refunds.",
     )
     refunds = AssistantAgent(
         "refunds",
         model_client=client,
         tools=[scenario.refund_order],
+        model_client_stream=stream,
         system_message="You handle refunds.",
     )
     team = Swarm(
@@ -45,8 +58,14 @@ async def main():
         termination_condition=MaxMessageTermination(8),
         max_turns=8,
     )
-    result = await team.run(task=scenario.PROMPT)
-    scenario.done(result.messages[-1].content)
+    if stream:
+        last = None
+        async for message in team.run_stream(task=scenario.PROMPT):
+            last = message
+        scenario.done(getattr(last, "content", ""))
+    else:
+        result = await team.run(task=scenario.PROMPT)
+        scenario.done(result.messages[-1].content)
 
 
 asyncio.run(main())
