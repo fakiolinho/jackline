@@ -607,6 +607,7 @@ export interface Usage {
   inputTokens?: number;
   outputTokens?: number;
   cacheWriteTokens?: number;
+  cacheWrite1hTokens?: number;
   cacheReadTokens?: number;
   /** The model that answered, when a fallback may have served the call. */
   servedModel?: string | null;
@@ -635,12 +636,26 @@ export interface ModelResult {
 /** Usage as model APIs report it (`input_tokens`, ...) to `Usage`. */
 export function usageFromApi(u: unknown, servedModel?: string | null): Usage | null {
   if (u === null || u === undefined || typeof u !== "object") return null;
-  const r = u as Record<string, number | null | undefined>;
+  const r = u as Record<string, unknown>;
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  const totalWrites = r.cache_write_tokens ?? r.cache_creation_input_tokens ?? 0;
+  const creation = (r.cache_creation && typeof r.cache_creation === "object" ? r.cache_creation : {}) as Record<
+    string,
+    unknown
+  >;
+  const write1h = Math.min(n(creation.ephemeral_1h_input_tokens), n(totalWrites));
+  const write5m =
+    "ephemeral_5m_input_tokens" in creation
+      ? Math.min(n(creation.ephemeral_5m_input_tokens), n(totalWrites))
+      : "ephemeral_1h_input_tokens" in creation
+        ? n(totalWrites) - write1h
+        : n(totalWrites);
   return {
-    inputTokens: r.input_tokens ?? 0,
-    outputTokens: r.output_tokens ?? 0,
-    cacheWriteTokens: r.cache_write_tokens ?? r.cache_creation_input_tokens ?? 0,
-    cacheReadTokens: r.cache_read_tokens ?? r.cache_read_input_tokens ?? 0,
+    inputTokens: n(r.input_tokens),
+    outputTokens: n(r.output_tokens),
+    cacheWriteTokens: write5m,
+    cacheWrite1hTokens: write1h,
+    cacheReadTokens: n(r.cache_read_tokens ?? r.cache_read_input_tokens),
     ...(servedModel !== undefined ? { servedModel } : {}),
   };
 }
@@ -707,6 +722,7 @@ function usageToKernel(u: Usage | null): Json | null {
     input_tokens: u.inputTokens ?? 0,
     output_tokens: u.outputTokens ?? 0,
     cache_write_tokens: u.cacheWriteTokens ?? 0,
+    cache_write_1h_tokens: u.cacheWrite1hTokens ?? 0,
     cache_read_tokens: u.cacheReadTokens ?? 0,
     served_model: u.servedModel ?? null,
   };
@@ -1460,7 +1476,10 @@ export interface StartOptions {
    * Extra model prices in dollars per million tokens, e.g.
    * `{ "my-model": { input: 1.0, output: 4.0 } }`.
    */
-  prices?: Record<string, { input: number; output: number; cacheWrite?: number; cacheRead?: number }>;
+  prices?: Record<
+    string,
+    { input: number; output: number; cacheWrite?: number; cacheWrite1h?: number; cacheRead?: number }
+  >;
   /** Rules checked on every tool call. */
   policy?: Policy;
   /**
@@ -1514,6 +1533,7 @@ export async function start<R>(
             input: p.input,
             output: p.output,
             cache_write: p.cacheWrite ?? null,
+            cache_write_1h: p.cacheWrite1h ?? null,
             cache_read: p.cacheRead ?? null,
           },
         ]),

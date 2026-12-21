@@ -632,6 +632,10 @@ fn default_keys_env() -> String {
 #[serde(deny_unknown_fields)]
 pub struct UsdPrice {
     pub input: f64,
+    /// Defaults to 1.25x input (Anthropic's 5-minute cache write rate).
+    pub cache_write: Option<f64>,
+    /// Defaults to 2x input (Anthropic's 1-hour cache write rate).
+    pub cache_write_1h: Option<f64>,
     /// Defaults to the input price.
     pub cached_input: Option<f64>,
     #[serde(default)]
@@ -725,8 +729,14 @@ impl Config {
                 Price {
                     input,
                     output: micros(p.output, "output price")?,
-                    // OpenAI doesn't charge extra to write its cache.
-                    cache_write: input,
+                    cache_write: match p.cache_write {
+                        Some(c) => micros(c, "cache write price")?,
+                        None => input / 4 * 5,
+                    },
+                    cache_write_1h: Some(match p.cache_write_1h {
+                        Some(c) => micros(c, "1-hour cache write price")?,
+                        None => input.saturating_mul(2),
+                    }),
                     cache_read: match p.cached_input {
                         Some(c) => micros(c, "cached input price")?,
                         None => input,
@@ -1041,6 +1051,9 @@ mod tests {
             (p.input, p.cache_read, p.output),
             (1_250_000, 125_000, 10_000_000)
         );
+        // Cache writes default to 1.25x input (5-minute) and 2x input (1-hour).
+        assert_eq!(p.cache_write, 1_562_500);
+        assert_eq!(p.cache_write_1h(), 2_500_000);
         assert_eq!(c.budgets[0].usd_micros_per_day, Some(2_000_000));
         assert_eq!(c.budgets[0].calls_per_minute, Some(60));
         // No [auth] table: keys come from the default variable, auth stays on.

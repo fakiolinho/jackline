@@ -86,7 +86,7 @@ usd = 0.25
 steps = 12
 ```
 
-Check the prices against the provider's pricing page: the gateway charges by them.
+Check the prices against the provider's pricing page: the gateway charges by them. Optional `cache_write` and `cache_write_1h` fields set the 5-minute and 1-hour cache write prices; they default to 1.25× and 2× `input` (Anthropic's rates), and `cached_input` defaults to `input`. Anthropic `cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` are settled at their respective rates, and the worst-case reservation uses the higher 1-hour write rate.
 
 ### Several gateways
 
@@ -188,7 +188,7 @@ A call is charged to every scope on its path that a budget matches. In a pattern
 | `calls_per_minute` | Calls | The current minute |
 | `seconds` | Time since the run's first call | Each run (`X-Jackline-Run`) |
 
-**The worst case.** Before a call, the gateway reserves its input bound times the input price, plus the output cap times the output price. The output cap is `max_output_tokens` (Responses), `max_completion_tokens` or `max_tokens` times `n` (Chat Completions), or `max_tokens` (Messages). The input bound first counts every byte of text in the request, which is fast but overestimates about fourfold. If that would break a money limit, the gateway counts the input again with the model's own tokenizer (OpenAI models) before deciding; Anthropic's tokenizer isn't public, so Claude models keep the byte bound. Images get an allowance of 2,500 tokens each and files 100,000, instead of their base64 text. When a Responses or Chat Completions request sets no cap, enforce mode adds `default_max_output_tokens` to it, since without a cap the worst case has no limit. (The Messages API always requires `max_tokens`.)
+**The worst case.** Before a call, the gateway reserves its input bound times the highest cache-write price (the 1-hour rate by default), plus the output cap times the output price. The output cap is `max_output_tokens` (Responses), `max_completion_tokens` or `max_tokens` times `n` (Chat Completions), or `max_tokens` (Messages). The input bound first counts every byte of text in the request, which is fast but overestimates about fourfold. If that would break a money limit, the gateway counts the input again with the model's own tokenizer (OpenAI models) before deciding; Anthropic's tokenizer isn't public, so Claude models keep the byte bound. Images get an allowance of 2,500 tokens each and files 100,000, instead of their base64 text. When a Responses or Chat Completions request sets no cap, enforce mode adds `default_max_output_tokens` to it, since without a cap the worst case has no limit. (The Messages API always requires `max_tokens`.)
 
 A streamed Chat Completions call reports its usage only if the request sets `stream_options.include_usage`. Enforce mode adds it, which adds one last chunk with an empty `choices` list to the stream; the official SDKs handle it. Shadow mode never changes requests, so in shadow such a stream is charged its reservation and marked as estimated.
 
@@ -847,6 +847,17 @@ Timeline (2)
 ```
 
 The report joins the call journal (`calls`), checked tool findings (`tool_detail`), approvals (`approvals`) and stored metadata: per-model-call latency and cost, Jackline overhead, tool calls by tool with blocked/approved counts and observed roundtrip latency, approval requests with wait time and decision, and an **Attention** list for dangers and potential issues (refused or would-refuse budgets, blocked tools, denied or timed-out approvals, unmatched tool results, provider errors, unfinished calls, non-post-quantum connections). Use it right after a run, or feed `--json` into your own analysis.
+
+### Conversation traces
+
+When `payload_mode = "full"` stores the redacted request and response payloads, `jackline-gateway trace --run RUN` reconstructs the dialogue around each model call: system, user, assistant and tool messages, new context added since the previous turn, tool calls and results, gateway policy findings, approvals and response text. Streamed Responses, Chat Completions and Messages responses are parsed too; other streamed shapes show a marker if the raw payload is not decoded.
+
+```bash
+jackline-gateway trace --config jackline.toml --run conv-77
+jackline-gateway trace --config jackline.toml --run conv-77 --json
+```
+
+Each message is marked `*` when it is new in that call's context. If an earlier message was edited or removed compared with the previous call, the trace sets `context_changed` in JSON so you can inspect what the client rewrote. In `hashed` or `none` payload mode, or after erasure/retention pruning, the trace reports missing payloads and shows metadata only; it never stores or invents hidden chain-of-thought. Payloads are redacted before storage according to the gateway's `[redaction]` rules, and `erase`/retention remove them without breaking the journal chain.
 
 ## Metrics and health
 

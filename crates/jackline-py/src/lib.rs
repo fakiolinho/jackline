@@ -250,6 +250,9 @@ fn prices_from(obj: Option<&Bound<'_, PyAny>>) -> PyResult<PriceBook> {
                 input,
                 output,
                 cache_write: micro(&p, "cache_write")?.unwrap_or(input / 4 * 5),
+                cache_write_1h: Some(
+                    micro(&p, "cache_write_1h")?.unwrap_or(input.saturating_mul(2)),
+                ),
                 cache_read: micro(&p, "cache_read")?.unwrap_or(input / 10),
                 long_context: None,
             },
@@ -282,6 +285,7 @@ fn usage_from(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<(Usage, Option<
         input_tokens: opt_u64(&v, "input_tokens")?.unwrap_or(0),
         output_tokens: opt_u64(&v, "output_tokens")?.unwrap_or(0),
         cache_write_tokens: opt_u64(&v, "cache_write_tokens")?.unwrap_or(0),
+        cache_write_1h_tokens: opt_u64(&v, "cache_write_1h_tokens")?.unwrap_or(0),
         cache_read_tokens: opt_u64(&v, "cache_read_tokens")?.unwrap_or(0),
     };
     Ok(Some((

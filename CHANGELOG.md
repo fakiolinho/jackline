@@ -4,6 +4,15 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- **Gateway: conversation traces.** `jackline-gateway trace --run RUN [--json]` reconstructs a run's dialogue from stored full request and response payloads: system/user/assistant/tool messages, new context per turn, tool calls and results, policy findings, approvals and responses. Parses JSON and streamed Responses, Chat Completions, Messages, Gemini and Bedrock transcripts; reports missing payloads in hashed/none modes and sets `context_changed` when a client edits earlier history.
+- **Swarm suite: AutoGen Swarm, OpenAI Swarm and Agency Swarm.** `examples/swarms/run.py` runs three two-agent retail flows through the gateway with a scripted model: triage searches an untrusted knowledge base, hands off to a refunds agent, and the injected refund is refused before execution. Each library uses its own handoff mechanism and keys that stand for both scope and run ID; all three run Chat Completions JSON and streamed, AutoGen Swarm also runs Anthropic Messages JSON and streamed, and Agency Swarm runs OpenAI Responses JSON. The runner checks each refused call and verifies the journal. `--real` runs the supported real OpenAI and Anthropic matrix under a hard $0.50 gateway budget in the nightly Real APIs workflow; AutoGen Anthropic real calls and OpenAI Swarm real streaming are documented known gaps, still covered by the local scripted suite.
+
+### Fixed
+
+- **Gateway and library: cache-write pricing.** `[prices]` and `prices=` now accept `cache_write` (default 1.25× input) and `cache_write_1h` (default 2× input). Anthropic usage's 5-minute and 1-hour cache creation tokens are settled at their respective rates, and the worst-case budget reservation uses the higher 1-hour rate.
+
 ## [0.7.0] - 2026-12-20
 
 ### Added

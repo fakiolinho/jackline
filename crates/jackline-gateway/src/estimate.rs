@@ -223,6 +223,7 @@ pub fn usage_from(endpoint: Endpoint, usage: &Value) -> Option<Usage> {
                 input_tokens: input - cached,
                 output_tokens: n(usage.get("output_tokens")?)?,
                 cache_write_tokens: 0,
+                cache_write_1h_tokens: 0,
                 cache_read_tokens: cached,
             })
         }
@@ -237,6 +238,7 @@ pub fn usage_from(endpoint: Endpoint, usage: &Value) -> Option<Usage> {
                 input_tokens: input - cached,
                 output_tokens: n(usage.get("completion_tokens")?)?,
                 cache_write_tokens: 0,
+                cache_write_1h_tokens: 0,
                 cache_read_tokens: cached,
             })
         }
@@ -244,19 +246,36 @@ pub fn usage_from(endpoint: Endpoint, usage: &Value) -> Option<Usage> {
             input_tokens: n(usage.get("prompt_tokens")?)?,
             ..Usage::default()
         }),
-        // Anthropic reports cache writes and reads apart from `input_tokens`.
-        Endpoint::Messages => Some(Usage {
-            input_tokens: n(usage.get("input_tokens")?)?,
-            output_tokens: n(usage.get("output_tokens")?)?,
-            cache_write_tokens: usage
+        // Anthropic reports cache writes and reads apart from `input_tokens`,
+        // with a 5-minute and 1-hour split when `cache_creation` is present.
+        Endpoint::Messages => {
+            let total_writes = usage
                 .get("cache_creation_input_tokens")
                 .and_then(n)
-                .unwrap_or(0),
-            cache_read_tokens: usage
-                .get("cache_read_input_tokens")
-                .and_then(n)
-                .unwrap_or(0),
-        }),
+                .unwrap_or(0);
+            let ephemeral_1h = usage
+                .pointer("/cache_creation/ephemeral_1h_input_tokens")
+                .and_then(n);
+            let ephemeral_5m = usage
+                .pointer("/cache_creation/ephemeral_5m_input_tokens")
+                .and_then(n);
+            let write_1h = ephemeral_1h.unwrap_or(0).min(total_writes);
+            let write_5m = match (ephemeral_5m, ephemeral_1h) {
+                (Some(five), _) => five.min(total_writes),
+                (None, Some(_)) => total_writes.saturating_sub(write_1h),
+                (None, None) => total_writes,
+            };
+            Some(Usage {
+                input_tokens: n(usage.get("input_tokens")?)?,
+                output_tokens: n(usage.get("output_tokens")?)?,
+                cache_write_tokens: write_5m,
+                cache_write_1h_tokens: write_1h,
+                cache_read_tokens: usage
+                    .get("cache_read_input_tokens")
+                    .and_then(n)
+                    .unwrap_or(0),
+            })
+        }
         // Gemini counts cached tokens inside the prompt, and thinking tokens
         // apart from the candidates; both are billed as output.
         Endpoint::Gemini => {
@@ -271,6 +290,7 @@ pub fn usage_from(endpoint: Endpoint, usage: &Value) -> Option<Usage> {
                 output_tokens: usage.get("candidatesTokenCount").and_then(n).unwrap_or(0)
                     + usage.get("thoughtsTokenCount").and_then(n).unwrap_or(0),
                 cache_write_tokens: 0,
+                cache_write_1h_tokens: 0,
                 cache_read_tokens: cached,
             })
         }
@@ -283,6 +303,7 @@ pub fn usage_from(endpoint: Endpoint, usage: &Value) -> Option<Usage> {
                 input_tokens: input,
                 output_tokens: n(usage.get("outputTokens")?)?,
                 cache_write_tokens: usage.get("cacheWriteInputTokens").and_then(n).unwrap_or(0),
+                cache_write_1h_tokens: 0,
                 cache_read_tokens: cached,
             })
         }
@@ -591,6 +612,45 @@ mod tests {
                 model: "us.anthropic.claude:0".into(),
                 stream: true
             })
+        );
+    }
+
+    #[test]
+    fn anthropic_usage_splits_5m_and_1h_cache_writes() {
+        let u = json!({
+            "input_tokens": 100,
+            "cache_creation_input_tokens": 60,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 40,
+                "ephemeral_1h_input_tokens": 20,
+            },
+            "cache_read_input_tokens": 10,
+            "output_tokens": 5,
+        });
+        let usage = usage_from(Endpoint::Messages, &u).unwrap();
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.cache_write_tokens,
+                usage.cache_write_1h_tokens,
+                usage.cache_read_tokens,
+                usage.output_tokens,
+            ),
+            (100, 40, 20, 10, 5)
+        );
+        // Without the breakdown, all writes count as 5-minute writes.
+        let usage = usage_from(
+            Endpoint::Messages,
+            &json!({
+                "input_tokens": 100,
+                "cache_creation_input_tokens": 60,
+                "output_tokens": 5,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            (usage.cache_write_tokens, usage.cache_write_1h_tokens),
+            (60, 0)
         );
     }
 
