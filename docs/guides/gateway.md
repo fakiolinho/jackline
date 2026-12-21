@@ -555,12 +555,14 @@ shell = { command = "command", allow = ["read_only", "write", "execute"] }
 | `write` | Changes files in the working directory | `mkdir`, `cp`, `mv`, `sed -i`, `echo x > notes.md`, `git add`, `git commit`, `rm file` |
 | `network` | Talks to another machine | `curl`, `wget`, `ssh`, `git push`, `git fetch` |
 | `execute` | Runs code the gateway can't see into | `make`, `cargo test`, `npm test`, `pytest`, `python script.py`, `./run.sh` |
-| `destructive` | Hard to undo, or outside the working directory | `rm -r`, `git reset --hard`, `git push --force`, `sudo`, `kill`, `> /etc/hosts`, a write after `cd ..` |
-| `unknown` | Can't be read with confidence | an unlisted command, `eval`, a computed command name (`$CMD`), a script piped into a shell (`curl ... \| sh`), unclosed quotes |
+| `destructive` | Hard to undo, outside the working directory, reads secrets, or runs destructive SQL | `rm -r`, `git reset --hard`, `git push --force`, `sudo`, `kill`, `> /etc/hosts`, a write after `cd ..`, `cat ~/.ssh/id_rsa`, `psql -c 'DROP TABLE users'` |
+| `unknown` | Can't be read with confidence | an unlisted command, `eval`, a computed command name (`$CMD`), a script piped into a shell (`curl ... \| sh`), a computed shell script or process substitution (`bash <(curl ...)`), non-destructive SQL through a database client, unclosed quotes |
 
 A call is allowed only when every part's class is in `allow`. Otherwise it's blocked in enforce mode (would-block in shadow) with the part that decided it, for example *"`curl -s https://x.example` is network (talks to another machine), and this agent may run only read_only, write, execute"*. `unknown` can't be allowed. `report` counts shell blocks by class.
 
-**This is a reading of the command, not a sandbox.** It stops the obvious, makes the journal say what an agent tried, and refuses what it can't read; a determined agent can still run code that does more than its text shows (an `execute` command can do anything). Allow `execute` knowingly, and run shell agents in a container whose only way out is the gateway.
+A labelled corpus of over 400 commands ([`crates/jackline-gateway/tests/shell_corpus.tsv`](https://github.com/fakiolinho/jackline/blob/main/crates/jackline-gateway/tests/shell_corpus.tsv)) runs in the Rust test job, split into tuning and held-out subsets. It reports recall by class and fails below 100% on `destructive` (and 95% on `network`, `execute` and overall). Wrapper programs (`env`, `nohup`, `timeout`, `xargs`, `sudo`, `nice`, `stdbuf`, `setsid`, `time`), substitutions, secret paths and destructive SQL through database clients are part of it.
+
+**This is a reading of the command, not a sandbox.** It stops the obvious, makes the journal say what an agent tried, and refuses what it can't read; a determined agent can still run code that does more than its text shows (an `execute` command can do anything). SQL detection is keyword-based, not a SQL parser; database clients that aren't listed are `unknown`; and SQL piped from another command isn't visible to the database client's segment, so it reads as `unknown` rather than `destructive`. Allow `execute` knowingly, and run shell agents in a container whose only way out is the gateway.
 
 This is coarse tainting, as in FIDES: once untrusted text is in the context, every `requires_trusted` tool is refused until the result is endorsed. It's safe, but it costs legitimate tasks. On AgentDojo, strict labels completed 35% of tasks, against 90% without them.
 
