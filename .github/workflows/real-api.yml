@@ -58,3 +58,8 @@ jobs:
       - name: Run the suite against the real APIs
         if: steps.keys.outputs.run == 'true'
         run: python3 examples/frameworks/run.py --real
+      - name: Run the swarm suite against the real APIs
+        if: steps.keys.outputs.run == 'true'
+        env:
+          JL_SWARM_BUDGET_USD: "0.50"
+        run: python3 examples/swarms/run.py --real

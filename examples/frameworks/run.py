@@ -161,6 +161,11 @@ def real_config(text: str) -> str:
         '[anthropic]\nbase_url = "https://api.anthropic.com/v1"',
         1,
     )
+    # A real model may issue many tool calls in one response, so a 3-model-call
+    # cap can be satisfied without a fourth call. Use one call for the real
+    # budget-stop check so the next response (even to summarize tool results)
+    # is refused deterministically.
+    text = text.replace('scope = "budget/*"\nsteps = 3', 'scope = "budget/*"\nsteps = 1')
     # OpenAI models aren't in the gateway's built-in prices (per 1M tokens,
     # from openai.com/api/pricing, December 2026).
     prices = """
@@ -259,6 +264,10 @@ def main() -> int:
         # upstream's key; runs for a provider without one are skipped.
         providers = {k: "unset" for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY") if not os.environ.get(k)}
         providers["GEMINI_API_KEY"] = "unset"
+        # The config always has a [bedrock] section, even though the real suite
+        # doesn't use Bedrock; keep dummy AWS credentials so the gateway starts.
+        providers["JL_FAKE_AWS_ACCESS_KEY"] = "AKIDFAKE"
+        providers["JL_FAKE_AWS_SECRET_KEY"] = "fake-secret"
     env = {**os.environ, **providers, **keys}
 
     procs = (
