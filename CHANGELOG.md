@@ -4,6 +4,8 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-21
+
 ### Added
 
 - **Gateway: labelled shell-command corpus and recall floors.** `crates/jackline-gateway/tests/shell_corpus.tsv` holds 441 labelled commands (tuning and held-out subsets, seeded from warship-harness plus wrapper, substitution, piped-interpreter, secret-path and database-CLI bypass families). The corpus test reports recall by class and fails below 100% `destructive` and 95% `network`, `execute` and overall. Fixes found by the corpus: `setsid` and `time` wrapper peeling, `su`/`su -c` handling, secret paths (`~/.ssh`, `.env`, cloud credentials, `/etc/shadow`) as destructive, destructive SQL through database clients as destructive, computed shell scripts/process substitution as unknown, and `find` `-exec` writes outside the working directory as destructive.
