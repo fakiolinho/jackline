@@ -17,7 +17,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const FORMAT: &str = "jackline-gateway-2";
 
@@ -77,17 +77,77 @@ pub struct Finish {
     /// `pq`, `not_pq`, `would_refuse_not_pq`, `refused_not_pq` or `unknown`;
     /// `None` if the call wasn't forwarded.
     pub egress: Option<String>,
+    /// The Responses API response id the provider returned, when there is one.
+    pub response_id: Option<String>,
+    /// Responses continuation metadata, as JSON (see `StoredResponseMeta`).
+    pub response_meta: Option<String>,
+}
+
+/// One tool call in a Responses API response's output.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct StoredCall {
+    pub call_id: String,
+    pub name: String,
+}
+
+/// What the gateway records for a Responses API stored response so a later
+/// `previous_response_id` can be resolved without keeping the payload text.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StoredResponseMeta {
+    /// The previous response this call continued, if any.
+    pub previous_response_id: Option<String>,
+    /// Byte-based input bound for the full request body of this call.
+    pub request_bound: u64,
+    /// Byte-based bound for just this request's `input` items.
+    pub input_items_bound: u64,
+    /// Bound for the stored conversation before this call's input.
+    pub stored_before_bound: u64,
+    /// Bound for this response's output items.
+    pub output_bound: u64,
+    /// Bound for the whole stored conversation after this response: previous
+    /// context + this input + this output.
+    pub context_after_bound: u64,
+    /// Tool calls this response returned.
+    pub output_calls: Vec<StoredCall>,
+    /// `(source, label)` pairs in context when this call was checked.
+    pub labels: Vec<(String, String)>,
+    /// A previous response in the chain wasn't known to this gateway, so the
+    /// context bound and labels are incomplete.
+    #[serde(default)]
+    pub chain_unresolved: bool,
+}
+
+/// A stored response row looked up by its provider response id.
+#[derive(Debug, Clone)]
+pub struct StoredResponse {
+    pub call_id: i64,
+    pub run_id: String,
+    pub scope: String,
+    pub meta: StoredResponseMeta,
+}
+
+/// The part of a `previous_response_id` chain the gateway can replay.
+#[derive(Debug, Clone, Default)]
+pub struct ResponseChain {
+    pub output_calls: Vec<StoredCall>,
+    pub labels: Vec<(String, String)>,
+    /// Bound for the stored conversation before the next call's input.
+    pub stored_input_bound: u64,
+    /// Why the chain is incomplete, if it is.
+    pub unresolved: Option<String>,
 }
 
 /// Columns added after `FORMAT` was fixed. They are hashed only when set, so
 /// rows written before them keep their hashes, and setting or clearing one
 /// later still breaks the chain.
-const LATER_COLUMNS: [&str; 5] = [
+const LATER_COLUMNS: [&str; 7] = [
     "upstream_host",
     "tls_version",
     "tls_group",
     "egress",
     "key_id",
+    "response_id",
+    "response_meta",
 ];
 
 /// A call the gateway stopped in the middle of, closed at the next start.
@@ -485,7 +545,7 @@ impl Journal {
                 input_tokens = ?6, cached_tokens = ?7, output_tokens = ?8, ttfb_ms = ?9,
                 response_hash = ?10, note = ?11, fseq = ?12, prev_hash = ?13,
                 tool_verdict = ?14, tool_detail = ?15, upstream_host = ?16, tls_version = ?17,
-                tls_group = ?18, egress = ?19
+                tls_group = ?18, egress = ?19, response_id = ?20, response_meta = ?21
              WHERE id = ?1",
             params![
                 id,
@@ -507,6 +567,8 @@ impl Journal {
                 f.tls_version,
                 f.tls_group,
                 f.egress,
+                f.response_id,
+                f.response_meta,
             ],
         )?;
         let hash = row_hash(&tx, id)?;
@@ -616,9 +678,9 @@ impl Journal {
                 tls_group: r.get(25)?,
                 egress: r.get(26)?,
                 key_id: r.get(27)?,
-                hash: r.get(28)?,
-                stream: r.get::<_, Option<bool>>(29)?.unwrap_or(false),
-                note: r.get(30)?,
+                hash: r.get(30)?,
+                stream: r.get::<_, Option<bool>>(31)?.unwrap_or(false),
+                note: r.get(32)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1142,6 +1204,100 @@ impl Journal {
             params![at_ms as i64, row_id],
         )?;
         Ok(n > 0)
+    }
+
+    /// A Responses API response this gateway returned, by provider id.
+    pub fn response(&self, response_id: &str) -> Result<Option<StoredResponse>> {
+        if !self.later_columns.contains(&"response_id")
+            || !self.later_columns.contains(&"response_meta")
+        {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().expect("journal lock");
+        let row = conn
+            .query_row(
+                "SELECT id, run_id, scope, response_meta FROM calls
+                 WHERE response_id = ?1 AND response_meta IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                params![response_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, run_id, scope, meta)) = row else {
+            return Ok(None);
+        };
+        let meta: StoredResponseMeta = serde_json::from_str(&meta).unwrap_or_default();
+        Ok(Some(StoredResponse {
+            call_id: id,
+            run_id,
+            scope,
+            meta,
+        }))
+    }
+
+    /// Resolve a Responses API `previous_response_id` and its earlier chain.
+    /// Only responses recorded by this gateway for the same scope resolve.
+    pub fn resolve_response_chain(&self, response_id: &str, scope: &str) -> Result<ResponseChain> {
+        let mut chain = ResponseChain::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut next = Some(response_id.to_string());
+        let mut first = true;
+        while let Some(id) = next.take() {
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            match self.response(&id)? {
+                Some(response) => {
+                    if response.scope != scope {
+                        chain.unresolved = Some(format!(
+                            "response {id} was recorded for scope {}",
+                            response.scope
+                        ));
+                        break;
+                    }
+                    if first {
+                        chain.stored_input_bound = response.meta.context_after_bound;
+                    }
+                    if response.meta.chain_unresolved && chain.unresolved.is_none() {
+                        chain.unresolved = Some(
+                            "an earlier response in the chain wasn't recorded by this gateway"
+                                .into(),
+                        );
+                    }
+                    for call in response.meta.output_calls {
+                        if !chain.output_calls.iter().any(|c| c.call_id == call.call_id) {
+                            chain.output_calls.push(call);
+                        }
+                    }
+                    for pair in response.meta.labels {
+                        if !chain.labels.contains(&pair) {
+                            chain.labels.push(pair);
+                        }
+                    }
+                    next = response.meta.previous_response_id;
+                }
+                None => {
+                    if first {
+                        chain.unresolved =
+                            Some(format!("response {id} isn't in this gateway's journal"));
+                    } else if chain.unresolved.is_none() {
+                        chain.unresolved = Some(format!(
+                            "earlier response {id} isn't in this gateway's journal"
+                        ));
+                    }
+                    break;
+                }
+            }
+            first = false;
+        }
+        Ok(chain)
     }
 
     /// The tool call ids this gateway sent to the client in a run's responses.

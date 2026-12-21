@@ -1724,6 +1724,228 @@ async fn strict_history_treats_a_result_the_gateway_never_sent_as_untrusted() {
     assert!(!add_to_cart_blocked(&env, real, "f-2").await);
 }
 
+/// Setup with a custom fake provider, for tests whose provider needs state or
+/// specific response ids.
+async fn setup_with_provider(name: &str, top: &str, router: Router) -> Env {
+    let upstream = spawn(router).await;
+    let journal = temp_journal(name);
+    let text = format!(
+        r#"
+        mode = "enforce"
+        journal = "{}"
+        default_max_output_tokens = 1000
+        {top}
+        [upstream]
+        base_url = "http://{upstream}/v1"
+        [anthropic]
+        base_url = "http://{upstream}/v1"
+        [prices."gpt-test"]
+        input = 1.0
+        cached_input = 0.1
+        output = 10.0
+        "#,
+        journal.display()
+    );
+    let app = App::with_keys(
+        Config::parse(&text).unwrap(),
+        PROVIDER_KEY,
+        Some(ANTHROPIC_KEY),
+        &[GATEWAY_KEY],
+    )
+    .await
+    .unwrap();
+    let gateway = spawn(server::router(app.clone())).await;
+    Env {
+        gateway,
+        log: Arc::default(),
+        app,
+        journal,
+        client: reqwest::Client::new(),
+    }
+}
+
+/// A fake Responses provider that returns a tool call named after the first
+/// offered tool, with a stable response id (`resp_1` for a fresh call).
+async fn fake_continuation(req: Request) -> Response {
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(req.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let stream = body["stream"] == json!(true);
+    let id = if body.get("previous_response_id").is_some() {
+        "resp_next"
+    } else {
+        "resp_1"
+    };
+    let tool = body
+        .pointer("/tools/0/name")
+        .and_then(Value::as_str)
+        .unwrap_or("get_customer");
+    let item = json!({
+        "type": "function_call",
+        "id": format!("fc_{tool}"),
+        "call_id": format!("call_{tool}"),
+        "name": tool,
+        "arguments": "{}",
+        "status": "completed",
+    });
+    let usage = json!({"input_tokens": 10, "output_tokens": 5});
+    if !stream {
+        return axum::Json(json!({
+            "id": id,
+            "status": "completed",
+            "output": [item],
+            "usage": usage,
+        }))
+        .into_response();
+    }
+    let mut added = item.clone();
+    added["arguments"] = json!("");
+    let events = vec![
+        sse(json!({"type": "response.created", "response": {"id": id}})),
+        sse(json!({"type": "response.output_item.added", "output_index": 0, "item": added})),
+        sse(json!({"type": "response.output_item.done", "output_index": 0, "item": item.clone()})),
+        sse(json!({
+            "type": "response.completed",
+            "response": {"id": id, "status": "completed", "output": [item], "usage": usage},
+        })),
+    ];
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(futures_util::stream::iter(
+            events.into_iter().map(Ok::<_, std::io::Error>),
+        )))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn responses_continuations_resolve_tool_labels_and_stored_input() {
+    let policy = r#"
+default_policy = "support"
+[policy.support]
+allow_tools = ["get_customer", "send_email"]
+strict_history = true
+refusal_text = "JACKLINE BLOCKED {tool}"
+no_flow = [["secret:*", "send_email"]]
+[policy.support.tool.get_customer]
+output_label = "secret:customer"
+"#;
+    for (i, stream) in [false, true].into_iter().enumerate() {
+        let env = setup_with_provider(
+            &format!("continuation-{i}"),
+            policy,
+            Router::new().route("/v1/responses", axum::routing::post(fake_continuation)),
+        )
+        .await;
+        let large = "order history ".repeat(600);
+        let first = json!({
+            "model": "gpt-test",
+            "stream": stream,
+            "max_output_tokens": 100,
+            "tools": [{"type": "function", "name": "get_customer", "parameters": {"type": "object"}}],
+            "input": [{"role": "user", "content": large}],
+        });
+        let r = env
+            .post(first, "support", &format!("stored-{i}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let text = drain(r).await;
+        assert!(text.contains("get_customer"), "{text}");
+        let rows = wait_for_finished(&env, 1).await;
+        let first_reserved = rows[0].reserved_micros;
+        assert!(first_reserved > 5000, "{first_reserved}");
+
+        let second = json!({
+            "model": "gpt-test",
+            "stream": stream,
+            "max_output_tokens": 100,
+            "previous_response_id": "resp_1",
+            "tools": [{"type": "function", "name": "send_email", "parameters": {"type": "object"}}],
+            "input": [{
+                "type": "function_call_output",
+                "call_id": "call_get_customer",
+                "output": "customer record",
+            }],
+        });
+        let r = env
+            .post(second, "support", &format!("stored-{i}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let text = drain(r).await;
+        assert!(text.contains("JACKLINE BLOCKED send_email"), "{text}");
+        let rows = wait_for_finished(&env, 2).await;
+        let second_row = &rows[1];
+        let detail: Value = serde_json::from_str(second_row.detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["previous_response_id"], "resp_1");
+        assert!(
+            detail["stored_input_bound"].as_u64().unwrap() > 5000,
+            "{detail}"
+        );
+        assert!(
+            second_row.reserved_micros > first_reserved,
+            "stored input belongs in the reservation: {} vs {}",
+            second_row.reserved_micros,
+            first_reserved
+        );
+        assert_eq!(second_row.tool_verdict.as_deref(), Some("blocked_flow"));
+        let labels: Vec<&str> = detail["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(labels.contains(&"secret:customer"), "{labels:?}");
+    }
+}
+
+#[tokio::test]
+async fn strict_history_treats_an_unknown_previous_response_id_as_untrusted() {
+    let policy = r#"
+default_policy = "support"
+[policy.support]
+allow_tools = ["send_email"]
+strict_history = true
+refusal_text = "JACKLINE BLOCKED {tool}"
+[policy.support.tool.send_email]
+requires_trusted = true
+"#;
+    let env = setup_with_provider(
+        "previous-unresolved",
+        policy,
+        Router::new().route("/v1/responses", axum::routing::post(fake_continuation)),
+    )
+    .await;
+    let body = json!({
+        "model": "gpt-test",
+        "max_output_tokens": 100,
+        "previous_response_id": "resp_unknown",
+        "tools": [{"type": "function", "name": "send_email", "parameters": {"type": "object"}}],
+        "input": [{"role": "user", "content": "continue"}],
+    });
+    let r = env.post(body, "support", "strict-1").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let text = drain(r).await;
+    assert!(text.contains("JACKLINE BLOCKED send_email"), "{text}");
+    let rows = wait_for_finished(&env, 1).await;
+    let detail: Value = serde_json::from_str(rows[0].detail.as_deref().unwrap()).unwrap();
+    let reason = detail["previous_response_unresolved"].as_str().unwrap();
+    assert!(reason.contains("resp_unknown"), "{detail}");
+    let report = jackline_gateway::report::build_run(&rows, &[], "strict-1");
+    let attention = report["attention"].as_array().unwrap();
+    assert!(
+        attention
+            .iter()
+            .any(|a| a["kind"] == "previous_response_unresolved"),
+        "{attention:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_key_can_stand_for_a_scope_and_headers_only_narrow_it() {
     let log: Log = Arc::default();

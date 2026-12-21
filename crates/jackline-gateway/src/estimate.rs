@@ -311,6 +311,34 @@ pub fn usage_from(endpoint: Endpoint, usage: &Value) -> Option<Usage> {
     }
 }
 
+/// The id, function_call items and an input-token bound for the output of a
+/// Responses API response object.
+pub fn responses_summary(v: &Value) -> (Option<String>, Vec<(String, String)>, Option<u64>) {
+    let id = v
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let output = v.get("output").and_then(Value::as_array);
+    let mut calls = Vec::new();
+    if let Some(items) = output {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                if let (Some(call_id), Some(name)) = (
+                    item.get("call_id").and_then(Value::as_str),
+                    item.get("name").and_then(Value::as_str),
+                ) {
+                    if !call_id.is_empty() {
+                        calls.push((call_id.to_string(), name.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let bound = output.map(|items| input_token_bound(&Value::Array(items.clone())));
+    (id, calls, bound)
+}
+
 /// Watches an event stream as it passes through and keeps the final usage.
 /// Server-sent events are split on blank lines; only `data:` lines are read.
 /// Chunks are never held back: this only reads them.
@@ -332,6 +360,11 @@ pub struct StreamWatcher {
     /// `completed`, `incomplete` or `failed`, from the final event.
     pub final_status: Option<String>,
     pub events: u64,
+    /// Responses API: the provider's response id, output tool calls and a
+    /// bound for its output items (used for `previous_response_id`).
+    pub response_id: Option<String>,
+    pub response_output_calls: Vec<(String, String)>,
+    pub response_output_bound: Option<u64>,
 }
 
 const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
@@ -345,6 +378,9 @@ impl StreamWatcher {
             usage: None,
             final_status: None,
             events: 0,
+            response_id: None,
+            response_output_calls: Vec::new(),
+            response_output_bound: None,
         }
     }
 
@@ -431,9 +467,28 @@ impl StreamWatcher {
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
         match self.endpoint {
             Endpoint::Responses => {
+                if let Some(id) = v
+                    .pointer("/response/id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.response_id = Some(id.to_string());
+                }
                 if let Some(status) = ty.strip_prefix("response.") {
                     if matches!(status, "completed" | "incomplete" | "failed") {
                         self.final_status = Some(status.to_string());
+                        if let Some(resp) = v.get("response") {
+                            let (id, calls, bound) = responses_summary(resp);
+                            if id.is_some() {
+                                self.response_id = id;
+                            }
+                            if !calls.is_empty() {
+                                self.response_output_calls = calls;
+                            }
+                            if bound.is_some() {
+                                self.response_output_bound = bound;
+                            }
+                        }
                         if let Some(u) = v.pointer("/response/usage").filter(|u| !u.is_null()) {
                             self.usage = Some(u.clone());
                         }

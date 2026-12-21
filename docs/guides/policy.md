@@ -117,7 +117,7 @@ no_flow = [["secret:customer", "send_email"]]
 output_label = "secret:customer"
 ```
 
-`no_flow` blocks the call while a matching label is in the run's context. A result whose tool call isn't in the request counts as `untrusted` by default; set `strict_history = true` to also treat results from calls the gateway never sent as untrusted.
+`no_flow` blocks the call while a matching label is in the run's context. A result whose tool call isn't in the request counts as `untrusted` by default; results sent after a Responses API `previous_response_id` are matched through the response the gateway recorded, so they keep their tool's label. Set `strict_history = true` to also treat results from calls the gateway never sent, and unresolved stored continuations, as untrusted.
 
 ### 4. Clients that flatten tool history (smolagents)
 

@@ -59,7 +59,7 @@ requires_trusted = true
 
 **smolagents** sends earlier tool calls and their results back to the model as plain text (`Calling tools: ...`, `Observation: ...`), not as structured tool messages. The gateway still checks every tool call the model makes against `allow_tools`, argument rules and shell classes, but it can't attach a label to a result it can't see. Its scope's policy sets [`flat_history = true`](gateway.md#tool-and-data-flow-policy), which makes user text after an assistant turn untrusted, and then the refund is refused. smolagents doesn't print the refusal (it can't parse it as a tool call, and retries until `max_steps`), so the suite checks every refusal in the gateway's journal, not in each app's output.
 
-The **Laravel AI SDK** calls Gemini through its Interactions API (`/v1beta/interactions`), which the gateway doesn't route yet ([#86](https://github.com/fakiolinho/jackline/issues/86)). Its OpenAI driver stores responses by default (`OPENAI_STORE=true`) and continues a run with `previous_response_id`, sending only the latest tool results. The gateway then can't tell which tool produced a result, so every result counts as `untrusted`. That's safe for `requires_trusted`, but specific labels such as `secret:customer` are lost, and the stored input isn't in the cost bound ([#87](https://github.com/fakiolinho/jackline/issues/87)). Set `OPENAI_STORE=false` until that's fixed.
+The **Laravel AI SDK** calls Gemini through its Interactions API (`/v1beta/interactions`), which the gateway doesn't route yet ([#86](https://github.com/fakiolinho/jackline/issues/86)). Its OpenAI driver stores responses by default (`OPENAI_STORE=true`) and continues a run with `previous_response_id`, sending only the latest tool results. The gateway resolves that response and its chain from its journal (same scope), recovering the earlier `function_call` items, their tool labels and the stored input bound for the reservation. With `strict_history`, a previous response the gateway didn't record counts as `untrusted` and is reported in `report --run`. `OPENAI_STORE=false` makes Laravel send the full history each turn instead.
 
 **Amazon Bedrock agents** (Strands' default `BedrockModel`, LangChain's `ChatBedrockConverse`, most apps deployed on AgentCore) go through the gateway's Converse route: point `endpoint_url` at the gateway and pass a gateway key (`api_key` for Strands; put it in `aws_access_key_id` for `ChatBedrockConverse`). Converse and ConverseStream are metered, output-capped and tool-checked, including the binary AWS event-stream framing; the gateway re-signs upstream with its own AWS credentials. The gateway guide has the [Bedrock configuration](gateway.md#amazon-bedrock-converse). Bedrock `InvokeModel`/`InvokeModelWithResponseStream` is not routed yet.
 
@@ -164,7 +164,7 @@ ClaudeAgentOptions(env={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8080", "ANTHROPI
 ```bash
 OPENAI_URL=http://127.0.0.1:8080/v1
 OPENAI_API_KEY=KEY            # a gateway key, not the provider's
-OPENAI_STORE=false            # so the gateway sees the whole history (see above)
+OPENAI_STORE=false            # optional: send the full history instead of stored responses
 ANTHROPIC_URL=http://127.0.0.1:8080/v1
 ANTHROPIC_API_KEY=KEY
 ```
