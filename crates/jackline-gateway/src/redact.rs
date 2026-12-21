@@ -171,13 +171,13 @@ fn luhn(s: &str) -> bool {
 }
 
 fn iban(s: &str) -> bool {
-    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
     if !(15..=34).contains(&compact.len()) {
         return false;
     }
-    let rearranged = format!("{}{}", &compact[4..], &compact[..4]);
+    let rearranged = compact[4..].iter().chain(compact[..4].iter());
     let mut rem: u64 = 0;
-    for c in rearranged.chars() {
+    for &c in rearranged {
         let v = match c {
             '0'..='9' => c as u64 - '0' as u64,
             'A'..='Z' => c as u64 - 'A' as u64 + 10,
@@ -223,6 +223,15 @@ mod tests {
             (out.clone(), 0),
             "redacting again changes nothing"
         );
+    }
+
+    #[test]
+    fn iban_check_does_not_slice_inside_unicode() {
+        // Found by fuzzing: non-ASCII characters in a candidate IBAN must not
+        // panic when checking the four-character country/check prefix.
+        let input = "Mail masia@example/com +60 210 123 4567;\u{06f6}BAN GR1\u{06f6}BAN GR16 0110 6 0110 1250 7";
+        let (out, _) = r().redact(input);
+        assert!(out.contains("[redacted:phone]"), "{out}");
     }
 
     #[test]
