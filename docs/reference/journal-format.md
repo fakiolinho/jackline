@@ -260,8 +260,10 @@ kernel format: `payloads`, `erasures` (its own hash-chained log),
 `upstream_brakes`, `approvals`, plus a `calls` view that exposes gateway entries
 in the gateway's row shape. Old gateway-only journals (format
 `jackline-gateway-2`, with a `calls` table and a different row chain) are
-refused until a migration command is added; start a new journal after
-upgrading.
+refused; `jackline-gateway migrate --journal old.db --out new.db` verifies the
+old calls, heads and erasure log, then writes them in the shared format (call
+ids and timestamps preserved; payloads, erasures, labels, approvals and
+controls copied) without changing the source.
 
 ## Canonical encoding
 

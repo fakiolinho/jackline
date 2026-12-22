@@ -88,6 +88,16 @@ enum Command {
         #[arg(long, default_value = "jackline.toml")]
         config: PathBuf,
     },
+    /// Move an old gateway journal (`jackline-gateway-2`) to the shared
+    /// Jackline run journal format in a new file.
+    Migrate {
+        /// The old journal file to read.
+        #[arg(long)]
+        journal: PathBuf,
+        /// The new journal file to create; it must not exist yet.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Delete stored prompts and outputs for a scope (and the scopes under it)
     /// or a run. The erasure is recorded; the hash chains stay verifiable.
     Erase {
@@ -510,6 +520,19 @@ fn main() -> Result<()> {
                 ),
             };
             admin_call(&url, &admin_key_env, method, &path, body)
+        }
+        Command::Migrate { journal, out } => {
+            let s = jackline_gateway::journal::migrate_legacy(&journal, &out)?;
+            println!(
+                "migrated {} calls in {} runs, {} payloads, {} erasures and {} approvals to {}",
+                s.calls,
+                s.runs,
+                s.payloads,
+                s.erasures,
+                s.approvals,
+                out.display()
+            );
+            Ok(())
         }
         Command::Describe {
             config,

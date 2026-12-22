@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use anyhow::{bail, Context, Result};
 use jackline_core::entry::{BudgetConfig, CallIdentity, CostVector, EffectClass, Entry, Outcome};
 use jackline_core::pricing::PriceBook;
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -477,78 +478,14 @@ impl Journal {
             append_entry(
                 &tx,
                 &s.run_id,
-                Entry::RunStarted {
-                    input: json!({"gateway": true, "scope": s.scope, "endpoint": s.endpoint}),
-                    code_version: None,
-                    jackline_version: env!("CARGO_PKG_VERSION").into(),
-                    started_at_ms: s.started_ms,
-                    budget: BudgetConfig::default(),
-                    price_table: "gateway".into(),
-                    prices: PriceBook::default(),
-                    policy: Default::default(),
-                    allowed_tools: None,
-                    approvals_enabled: false,
-                },
+                run_started_entry(s.started_ms, &s.scope, &s.endpoint),
                 self.key.as_ref(),
             )?;
         }
-        let target = match &s.model {
-            Some(m) => format!("{}:{m}", s.endpoint),
-            None => s.endpoint.clone(),
-        };
-        let args = json!({
-            "gateway_call": true,
-            "scope": s.scope,
-            "endpoint": s.endpoint,
-            "model": s.model,
-            "price_key": s.price_key,
-            "stream": s.stream,
-            "mode": s.mode,
-            "key_id": s.key_id,
-            "verdict": s.verdict,
-            "detail": s.detail,
-            "reserved_micros": s.reserved_micros,
-            "input_bound": s.input_bound,
-            "output_cap": s.output_cap,
-            "request_hash": s.request_hash,
-            "overhead_us": s.overhead_us,
-            "payload_mode": s.payload_mode,
-            "started_ms": s.started_ms,
-        });
-        let digest = jackline_core::canonical::hex(&jackline_core::canonical::digest(&json!({
-            "kind": "gateway_call",
-            "target": target,
-            "args": args,
-        })));
-        let identity_key = blake3::hash(format!("{}\0gateway#{call_seq}", s.run_id).as_bytes())
-            .to_hex()
-            .to_string();
         append_entry(
             &tx,
             &s.run_id,
-            Entry::Intent {
-                effect_id: id as u64,
-                identity: CallIdentity {
-                    task_path: "gateway".into(),
-                    seq: call_seq as u64,
-                },
-                effect_kind: "gateway_call".into(),
-                target,
-                args,
-                digest,
-                effect_class: EffectClass::ReadOnly,
-                idempotency_key: identity_key[..32].to_string(),
-                mocked: false,
-                account: 0,
-                cost_bound: CostVector {
-                    usd_micros: s.reserved_micros,
-                    input_tokens: s.input_bound,
-                    output_tokens: s.output_cap,
-                    steps: 0,
-                },
-                call_label: None,
-                capability: None,
-            },
+            intent_entry(&s.run_id, id, call_seq, s),
             self.key.as_ref(),
         )?;
         tx.commit()?;
@@ -580,45 +517,7 @@ impl Journal {
         if already.is_some() {
             bail!("call {id} was already finished");
         }
-        let value = json!({
-            "gateway_call": true,
-            "finished_ms": f.finished_ms,
-            "status": f.status,
-            "cost_micros": f.cost_micros,
-            "estimated": f.estimated,
-            "input_tokens": f.input_tokens,
-            "cached_tokens": f.cached_tokens,
-            "output_tokens": f.output_tokens,
-            "ttfb_ms": f.ttfb_ms,
-            "response_hash": f.response_hash,
-            "note": f.note,
-            "tool_verdict": f.tool_verdict,
-            "tool_detail": f.tool_detail,
-            "upstream_host": f.upstream_host,
-            "tls_version": f.tls_version,
-            "tls_group": f.tls_group,
-            "egress": f.egress,
-            "response_id": f.response_id,
-            "response_meta": f.response_meta,
-        });
-        append_entry(
-            &tx,
-            &run_id,
-            Entry::Result {
-                effect_id: id as u64,
-                outcome: Outcome::Ok { value },
-                cost: CostVector {
-                    usd_micros: f.cost_micros.unwrap_or(0),
-                    input_tokens: f.input_tokens.unwrap_or(0),
-                    output_tokens: f.output_tokens.unwrap_or(0),
-                    steps: 1,
-                },
-                overshoot: false,
-                oversized: false,
-                labels: None,
-            },
-            self.key.as_ref(),
-        )?;
+        append_entry(&tx, &run_id, result_entry(id, f), self.key.as_ref())?;
         tx.commit()?;
         Ok(())
     }
@@ -1854,6 +1753,115 @@ fn unknown_field(stored: &Value, known: &Value, path: &str) -> Option<String> {
     }
 }
 
+fn run_started_entry(started_ms: u64, scope: &str, endpoint: &str) -> Entry {
+    Entry::RunStarted {
+        input: json!({"gateway": true, "scope": scope, "endpoint": endpoint}),
+        code_version: None,
+        jackline_version: env!("CARGO_PKG_VERSION").into(),
+        started_at_ms: started_ms,
+        budget: BudgetConfig::default(),
+        price_table: "gateway".into(),
+        prices: PriceBook::default(),
+        policy: Default::default(),
+        allowed_tools: None,
+        approvals_enabled: false,
+    }
+}
+
+fn intent_entry(run_id: &str, id: i64, call_seq: i64, s: &Start) -> Entry {
+    let target = match &s.model {
+        Some(m) => format!("{}:{m}", s.endpoint),
+        None => s.endpoint.clone(),
+    };
+    let args = json!({
+        "gateway_call": true,
+        "scope": s.scope,
+        "endpoint": s.endpoint,
+        "model": s.model,
+        "price_key": s.price_key,
+        "stream": s.stream,
+        "mode": s.mode,
+        "key_id": s.key_id,
+        "verdict": s.verdict,
+        "detail": s.detail,
+        "reserved_micros": s.reserved_micros,
+        "input_bound": s.input_bound,
+        "output_cap": s.output_cap,
+        "request_hash": s.request_hash,
+        "overhead_us": s.overhead_us,
+        "payload_mode": s.payload_mode,
+        "started_ms": s.started_ms,
+    });
+    let digest = jackline_core::canonical::hex(&jackline_core::canonical::digest(&json!({
+        "kind": "gateway_call",
+        "target": target,
+        "args": args,
+    })));
+    let identity_key = blake3::hash(format!("{run_id}\0gateway#{call_seq}").as_bytes())
+        .to_hex()
+        .to_string();
+    Entry::Intent {
+        effect_id: id as u64,
+        identity: CallIdentity {
+            task_path: "gateway".into(),
+            seq: call_seq as u64,
+        },
+        effect_kind: "gateway_call".into(),
+        target,
+        args,
+        digest,
+        effect_class: EffectClass::ReadOnly,
+        idempotency_key: identity_key[..32].to_string(),
+        mocked: false,
+        account: 0,
+        cost_bound: CostVector {
+            usd_micros: s.reserved_micros,
+            input_tokens: s.input_bound,
+            output_tokens: s.output_cap,
+            steps: 0,
+        },
+        call_label: None,
+        capability: None,
+    }
+}
+
+fn result_entry(id: i64, f: &Finish) -> Entry {
+    let value = json!({
+        "gateway_call": true,
+        "finished_ms": f.finished_ms,
+        "status": f.status,
+        "cost_micros": f.cost_micros,
+        "estimated": f.estimated,
+        "input_tokens": f.input_tokens,
+        "cached_tokens": f.cached_tokens,
+        "output_tokens": f.output_tokens,
+        "ttfb_ms": f.ttfb_ms,
+        "response_hash": f.response_hash,
+        "note": f.note,
+        "tool_verdict": f.tool_verdict,
+        "tool_detail": f.tool_detail,
+        "upstream_host": f.upstream_host,
+        "tls_version": f.tls_version,
+        "tls_group": f.tls_group,
+        "egress": f.egress,
+        "response_id": f.response_id,
+        "response_meta": f.response_meta,
+    });
+    Entry::Result {
+        effect_id: id as u64,
+        outcome: Outcome::Ok { value },
+        cost: CostVector {
+            usd_micros: f.cost_micros.unwrap_or(0),
+            input_tokens: f.input_tokens.unwrap_or(0),
+            output_tokens: f.output_tokens.unwrap_or(0),
+            steps: 1,
+        },
+        overshoot: false,
+        oversized: false,
+        labels: None,
+    }
+}
+
 /// Append one gateway entry to its run's kernel-format chain and move the
 /// run's head (signed when a journal key is set), in the caller's transaction.
 fn append_entry(
@@ -1903,6 +1911,583 @@ fn append_entry(
         ],
     )?;
     Ok(stored)
+}
+
+/// What a legacy gateway journal migration wrote.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MigrateSummary {
+    pub calls: u64,
+    pub runs: u64,
+    pub payloads: u64,
+    pub erasures: u64,
+    pub approvals: u64,
+}
+
+const LEGACY_LATER_COLUMNS: [&str; 7] = [
+    "upstream_host",
+    "tls_version",
+    "tls_group",
+    "egress",
+    "key_id",
+    "response_id",
+    "response_meta",
+];
+
+const LEGACY_CALL_COLUMNS: [&str; 37] = [
+    "id",
+    "run_id",
+    "seq",
+    "started_ms",
+    "finished_ms",
+    "scope",
+    "endpoint",
+    "model",
+    "price_key",
+    "stream",
+    "mode",
+    "verdict",
+    "detail",
+    "reserved_micros",
+    "input_bound",
+    "output_cap",
+    "request_hash",
+    "overhead_us",
+    "payload_mode",
+    "status",
+    "cost_micros",
+    "estimated",
+    "input_tokens",
+    "cached_tokens",
+    "output_tokens",
+    "ttfb_ms",
+    "response_hash",
+    "note",
+    "tool_verdict",
+    "tool_detail",
+    "upstream_host",
+    "tls_version",
+    "tls_group",
+    "egress",
+    "key_id",
+    "response_id",
+    "response_meta",
+];
+
+struct OldCall {
+    id: i64,
+    run_id: String,
+    seq: i64,
+    started_ms: i64,
+    scope: String,
+    endpoint: String,
+    model: Option<String>,
+    price_key: Option<String>,
+    stream: bool,
+    mode: String,
+    verdict: String,
+    detail: Option<String>,
+    reserved_micros: i64,
+    input_bound: i64,
+    output_cap: i64,
+    request_hash: String,
+    overhead_us: i64,
+    payload_mode: String,
+    key_id: Option<String>,
+    finish: Option<Finish>,
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+fn legacy_columns(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('calls')")?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(cols)
+}
+
+fn legacy_row_hash(conn: &Connection, id: i64) -> Result<String> {
+    let mut stmt = conn.prepare("SELECT * FROM calls WHERE id = ?1")?;
+    let names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(FORMAT.as_bytes());
+    stmt.query_row(params![id], |r| {
+        for (i, name) in names.iter().enumerate() {
+            if name == "hash" {
+                continue;
+            }
+            let v: SqlValue = r.get(i)?;
+            if matches!(v, SqlValue::Null) && LEGACY_LATER_COLUMNS.contains(&name.as_str()) {
+                continue;
+            }
+            let text = match v {
+                SqlValue::Null => "\u{0}null".to_string(),
+                SqlValue::Integer(n) => format!("i{n}"),
+                SqlValue::Real(f) => format!("f{f}"),
+                SqlValue::Text(t) => format!("t{t}"),
+                SqlValue::Blob(b) => format!("b{}", hex::encode(b)),
+            };
+            hasher.update(name.as_bytes());
+            hasher.update(&(text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
+        Ok(())
+    })?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn verify_legacy_conn(conn: &Connection, key: Option<&[u8; 32]>) -> Result<Vec<String>> {
+    let mut problems = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, run_id, fseq, prev_hash, hash FROM calls
+         WHERE fseq IS NOT NULL ORDER BY run_id, fseq",
+    )?;
+    let rows: Vec<(i64, String, i64, String, Option<String>)> = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut last: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    for (_, run, fseq, _, hash) in &rows {
+        last.insert(
+            run.clone(),
+            (*fseq as u64, hash.clone().unwrap_or_default()),
+        );
+    }
+    let mut prev: Option<(String, i64, String)> = None;
+    for (id, run, fseq, prev_hash, hash) in rows {
+        let expected_prev = match &prev {
+            Some((r, n, h)) if *r == run => {
+                if fseq != n + 1 {
+                    problems.push(format!("run {run}: call {id} skips position {}", n + 1));
+                }
+                h.clone()
+            }
+            _ => {
+                if fseq != 0 {
+                    problems.push(format!("run {run}: the chain doesn't start at 0"));
+                }
+                String::new()
+            }
+        };
+        if prev_hash != expected_prev {
+            problems.push(format!(
+                "run {run}: call {id} doesn't link to the call before it"
+            ));
+        }
+        let actual = legacy_row_hash(conn, id)?;
+        if hash.as_deref() != Some(actual.as_str()) {
+            problems.push(format!(
+                "run {run}: call {id} was changed after it was written"
+            ));
+        }
+        prev = Some((run, fseq, hash.unwrap_or_default()));
+    }
+    let heads: Vec<(String, i64, String, Option<Vec<u8>>)> = if table_exists(conn, "run_heads")? {
+        let mut stmt = conn.prepare("SELECT run_id, fseq, hash, mac FROM run_heads")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    } else {
+        Vec::new()
+    };
+    let mut runs: BTreeSet<String> = last.keys().cloned().collect();
+    runs.extend(heads.iter().map(|h| h.0.clone()));
+    for run in runs {
+        let head = heads
+            .iter()
+            .find(|h| h.0 == run)
+            .map(|(_, s, h, m)| (*s as u64, h.as_bytes(), m.as_deref()));
+        let l = last.get(&run).map(|(s, h)| (*s, h.as_bytes()));
+        if let Some(p) = jackline_core::seal::check_head(key, &run, head, l) {
+            problems.push(p);
+        }
+    }
+    if table_exists(conn, "erasures")? {
+        let mut stmt = conn.prepare(
+            "SELECT id, at_ms, reason, filter, payloads, calls, prev_hash, hash
+             FROM erasures ORDER BY id",
+        )?;
+        let erasures: Vec<ErasureRow> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut prev = String::new();
+        for (id, at, reason, filter, payloads, calls, prev_hash, hash) in erasures {
+            if prev_hash != prev {
+                problems.push(format!(
+                    "erasure {id} doesn't link to the erasure before it"
+                ));
+            }
+            if erasure_hash(&prev_hash, at, &reason, &filter, payloads, calls) != hash {
+                problems.push(format!("erasure {id} was changed after it was written"));
+            }
+            prev = hash;
+        }
+    }
+    Ok(problems)
+}
+
+fn read_legacy_calls(conn: &Connection) -> Result<Vec<OldCall>> {
+    let have = legacy_columns(conn)?;
+    let exprs: Vec<String> = LEGACY_CALL_COLUMNS
+        .iter()
+        .map(|c| {
+            if have.iter().any(|h| h == c) {
+                (*c).to_string()
+            } else {
+                format!("NULL AS {c}")
+            }
+        })
+        .collect();
+    let sql = format!(
+        "SELECT {} FROM calls ORDER BY run_id, seq, id",
+        exprs.join(", ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| {
+        let finished_ms: Option<i64> = r.get(4)?;
+        let stream = r.get::<_, Option<bool>>(9)?.unwrap_or(false);
+        let finish = match finished_ms {
+            Some(finished_ms) => Some(Finish {
+                finished_ms: finished_ms as u64,
+                status: r.get::<_, Option<u16>>(19)?.unwrap_or(0),
+                cost_micros: r.get::<_, Option<i64>>(20)?.map(|v| v as u64),
+                estimated: r.get::<_, Option<bool>>(21)?.unwrap_or(false),
+                input_tokens: r.get::<_, Option<i64>>(22)?.map(|v| v as u64),
+                cached_tokens: r.get::<_, Option<i64>>(23)?.map(|v| v as u64),
+                output_tokens: r.get::<_, Option<i64>>(24)?.map(|v| v as u64),
+                ttfb_ms: r.get::<_, Option<i64>>(25)?.map(|v| v as u64),
+                response_hash: r.get(26)?,
+                note: r.get(27)?,
+                tool_verdict: r.get(28)?,
+                tool_detail: r.get(29)?,
+                upstream_host: r.get(30)?,
+                tls_version: r.get(31)?,
+                tls_group: r.get(32)?,
+                egress: r.get(33)?,
+                response_id: r.get(35)?,
+                response_meta: r.get(36)?,
+            }),
+            None => None,
+        };
+        Ok(OldCall {
+            id: r.get(0)?,
+            run_id: r.get(1)?,
+            seq: r.get(2)?,
+            started_ms: r.get(3)?,
+            scope: r.get(5)?,
+            endpoint: r.get(6)?,
+            model: r.get(7)?,
+            price_key: r.get(8)?,
+            stream,
+            mode: r.get(10)?,
+            verdict: r.get(11)?,
+            detail: r.get(12)?,
+            reserved_micros: r.get(13)?,
+            input_bound: r.get(14)?,
+            output_cap: r.get(15)?,
+            request_hash: r.get(16)?,
+            overhead_us: r.get(17)?,
+            payload_mode: r.get(18)?,
+            key_id: r.get(34)?,
+            finish,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn copy_legacy_extras(tx: &rusqlite::Transaction<'_>, old: &Connection) -> Result<(u64, u64, u64)> {
+    let mut payloads = 0u64;
+    if table_exists(old, "payloads")? {
+        let mut stmt =
+            old.prepare("SELECT call_id, kind, body, redactions, stored_ms FROM payloads")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (call_id, kind, body, redactions, stored_ms) = row?;
+            tx.execute(
+                "INSERT OR REPLACE INTO payloads (call_id, kind, body, redactions, stored_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![call_id, kind, body, redactions, stored_ms],
+            )?;
+            payloads += 1;
+        }
+    }
+    let mut erasures = 0u64;
+    if table_exists(old, "erasures")? {
+        let mut stmt = old.prepare(
+            "SELECT id, at_ms, reason, filter, payloads, calls, prev_hash, hash FROM erasures ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, at_ms, reason, filter, p, c, prev_hash, hash) = row?;
+            tx.execute(
+                "INSERT INTO erasures (id, at_ms, reason, filter, payloads, calls, prev_hash, hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, at_ms, reason, filter, p, c, prev_hash, hash],
+            )?;
+            erasures += 1;
+        }
+    }
+    for table in [
+        "endorsements",
+        "run_labels",
+        "suspensions",
+        "gateway_controls",
+        "upstream_brakes",
+    ] {
+        if !table_exists(old, table)? {
+            continue;
+        }
+        let (cols, select): (&str, &str) = match table {
+            "endorsements" => (
+                "run_id, call_id, at_ms",
+                "SELECT run_id, call_id, at_ms FROM endorsements",
+            ),
+            "run_labels" => (
+                "run_id, source, label",
+                "SELECT run_id, source, label FROM run_labels",
+            ),
+            "suspensions" => (
+                "key_id, at_ms, reason",
+                "SELECT key_id, at_ms, reason FROM suspensions",
+            ),
+            "gateway_controls" => (
+                "name, at_ms, reason",
+                "SELECT name, at_ms, reason FROM gateway_controls",
+            ),
+            _ => (
+                "provider, target, previous, sources, applied_ms",
+                "SELECT provider, target, previous, sources, applied_ms FROM upstream_brakes",
+            ),
+        };
+        let mut stmt = old.prepare(select)?;
+        let ncols = cols.split(',').count();
+        let placeholders = (1..=ncols)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let insert_sql = format!("INSERT OR REPLACE INTO {table} ({cols}) VALUES ({placeholders})");
+        let mut stmt = stmt.query([])?;
+        while let Some(row) = stmt.next()? {
+            let values: Vec<SqlValue> = (0..ncols)
+                .map(|i| row.get(i))
+                .collect::<rusqlite::Result<_>>()?;
+            let refs: Vec<&dyn rusqlite::ToSql> =
+                values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+            tx.execute(&insert_sql, refs.as_slice())?;
+        }
+    }
+    let mut approvals = 0u64;
+    if table_exists(old, "approvals")? {
+        let mut stmt = old.prepare(
+            "SELECT row_id, id, digest, run_id, scope, tool, arguments, reason, labels,
+                requested_at_ms, expires_at_ms, status, by, decision_reason, decided_at_ms, consumed_ms
+             FROM approvals",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, Option<i64>>(14)?,
+                r.get::<_, Option<i64>>(15)?,
+            ))
+        })?;
+        for row in rows {
+            let v = row?;
+            tx.execute(
+                "INSERT OR REPLACE INTO approvals
+                 (row_id, id, digest, run_id, scope, tool, arguments, reason, labels,
+                  requested_at_ms, expires_at_ms, status, by, decision_reason, decided_at_ms, consumed_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    v.0, v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8, v.9, v.10, v.11, v.12, v.13,
+                    v.14, v.15
+                ],
+            )?;
+            approvals += 1;
+        }
+    }
+    Ok((payloads, erasures, approvals))
+}
+
+/// Migrate a `jackline-gateway-2` journal to the shared Jackline run journal
+/// format in a new file. The old file is never modified; it must verify first.
+pub fn migrate_legacy(from: &Path, to: &Path) -> Result<MigrateSummary> {
+    migrate_legacy_with_key(from, to, jackline_core::seal::key_from_env())
+}
+
+pub fn migrate_legacy_with_key(
+    from: &Path,
+    to: &Path,
+    key: Option<[u8; 32]>,
+) -> Result<MigrateSummary> {
+    if !from.exists() {
+        bail!("no journal at {}", from.display());
+    }
+    if to.exists() {
+        bail!(
+            "output journal {} already exists; choose a new file",
+            to.display()
+        );
+    }
+    let old = Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("can't open {}", from.display()))?;
+    let old_meta = if table_exists(&old, "meta")? {
+        old.query_row("SELECT value FROM meta WHERE key = 'format'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    } else {
+        None
+    };
+    if old_meta.as_deref() != Some(FORMAT) {
+        if table_exists(&old, "entries")? {
+            bail!(
+                "{} is already in the shared Jackline run journal format",
+                from.display()
+            );
+        }
+        bail!(
+            "{} is not an old gateway journal (expected format {FORMAT})",
+            from.display()
+        );
+    }
+    if !table_exists(&old, "calls")? {
+        bail!("{} has no calls table", from.display());
+    }
+    let problems = verify_legacy_conn(&old, key.as_ref())?;
+    if !problems.is_empty() {
+        bail!(
+            "the old journal failed verification:\n - {}",
+            problems.join("\n - ")
+        );
+    }
+    let calls = read_legacy_calls(&old)?;
+    let out = Journal::open_with_key(to, key)?;
+    let result = (|| -> Result<MigrateSummary> {
+        let (runs, payloads, erasures, approvals) = {
+            let mut conn = out.conn.lock().expect("journal lock");
+            let tx = conn.transaction()?;
+            let mut runs = BTreeSet::new();
+            let mut max_id = 0i64;
+            for row in &calls {
+                if runs.insert(row.run_id.clone()) {
+                    append_entry(
+                        &tx,
+                        &row.run_id,
+                        run_started_entry(row.started_ms as u64, &row.scope, &row.endpoint),
+                        key.as_ref(),
+                    )?;
+                }
+                max_id = max_id.max(row.id);
+                let s = Start {
+                    run_id: row.run_id.clone(),
+                    started_ms: row.started_ms as u64,
+                    scope: row.scope.clone(),
+                    endpoint: row.endpoint.clone(),
+                    model: row.model.clone(),
+                    price_key: row.price_key.clone(),
+                    stream: row.stream,
+                    mode: row.mode.clone(),
+                    key_id: row.key_id.clone(),
+                    verdict: row.verdict.clone(),
+                    detail: row.detail.clone(),
+                    reserved_micros: row.reserved_micros as u64,
+                    input_bound: row.input_bound as u64,
+                    output_cap: row.output_cap as u64,
+                    request_hash: row.request_hash.clone(),
+                    overhead_us: row.overhead_us as u64,
+                    payload_mode: row.payload_mode.clone(),
+                };
+                append_entry(
+                    &tx,
+                    &row.run_id,
+                    intent_entry(&row.run_id, row.id, row.seq, &s),
+                    key.as_ref(),
+                )?;
+                if let Some(f) = &row.finish {
+                    append_entry(&tx, &row.run_id, result_entry(row.id, f), key.as_ref())?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('gateway_next_call_id', ?1)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![(max_id.saturating_add(1)).to_string()],
+            )?;
+            let (payloads, erasures, approvals) = copy_legacy_extras(&tx, &old)?;
+            tx.commit()?;
+            (runs.len() as u64, payloads, erasures, approvals)
+        };
+        let problems = out.verify()?;
+        if !problems.is_empty() {
+            bail!(
+                "the migrated journal failed verification:\n - {}",
+                problems.join("\n - ")
+            );
+        }
+        Ok(MigrateSummary {
+            calls: calls.len() as u64,
+            runs,
+            payloads,
+            erasures,
+            approvals,
+        })
+    })();
+    if result.is_err() {
+        drop(out);
+        let _ = std::fs::remove_file(to);
+        let _ = std::fs::remove_file(format!("{}-wal", to.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", to.display()));
+    }
+    result
 }
 
 #[cfg(test)]

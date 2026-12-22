@@ -608,7 +608,15 @@ jackline-gateway erase --run conv-77:3 --entries
 
 Set `JACKLINE_JOURNAL_KEY` (in the gateway's environment, and wherever you run `verify`) to sign each run's head, so removing a run's last calls, or rewriting them, needs the key. See the [journal format](../reference/journal-format.md#signing-run-heads-with-a-journal-key). The gateway applies retention every hour; `jackline-gateway prune` applies it now.
 
-The gateway writes the shared Jackline run journal format (format 1): each gateway call is a kernel `run_started`/`intent`/`result` entry with `effect_kind = "gateway_call"`. That means `jackline --journal gateway.db runs` and `show RUN` and the Python/TypeScript journal readers can inspect gateway runs, and `jackline-gateway verify` checks the same chains, heads and signatures. Gateway-only tables (payloads, erasures, labels, approvals, controls) share the same SQLite file. Old `jackline-gateway-2` journals are refused; migration of pre-format-1 gateway journals isn't built yet, so start a new journal when upgrading.
+The gateway writes the shared Jackline run journal format (format 1): each gateway call is a kernel `run_started`/`intent`/`result` entry with `effect_kind = "gateway_call"`. That means `jackline --journal gateway.db runs` and `show RUN` and the Python/TypeScript journal readers can inspect gateway runs, and `jackline-gateway verify` checks the same chains, heads and signatures. Gateway-only tables (payloads, erasures, labels, approvals, controls) share the same SQLite file.
+
+Old `jackline-gateway-2` journals are refused by `serve` and `verify`. Move one to the shared format in a new file, without changing the original:
+
+```bash
+JACKLINE_JOURNAL_KEY=... jackline-gateway migrate --journal gateway.db --out gateway-shared.db
+```
+
+Migration verifies the old calls, heads (including signatures when the key is set) and erasure log first, refuses a tampered source, and refuses to overwrite an existing output file. It keeps call ids and timestamps, preserves unfinished calls (the next start closes them as interrupted), and copies payloads, erasures, endorsements, labels, suspensions, freeze state, upstream brakes and approvals. Set `JACKLINE_JOURNAL_KEY` for both the migration and the new gateway so the new heads are signed; a legacy journal that had signed heads but is migrated without the key is copied with unsigned new heads. Then point `journal = "gateway-shared.db"` at the new file and verify it with `jackline-gateway verify`.
 
 ## Egress proxy for sandboxed agents
 

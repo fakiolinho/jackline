@@ -41,7 +41,7 @@ Each workstream ends with an exit criterion that can be checked.
 - ~~Detect fields added to an entry~~ (done, along with a changed `kind` column).
 - Anchor run heads outside the journal, so deleting a whole run is detected.
 - Compare the policy and the Jackline version on replay, not only `code_version` (guarantee G9).
-- ~~Move the gateway onto the kernel's run journal, so one CLI and one format cover both.~~ (done: gateway calls are `gateway_call` intents/results in the shared `entries`/`heads` format and `jackline` CLI/Python/TypeScript readers can read them; `crates/jackline-gateway/tests/kernel_interop.rs` opens and verifies a gateway journal with the kernel store, and gateway verify covers edited bodies/fields/kinds, truncation and signed heads. Old `jackline-gateway-2` journals are refused pending the 0.x migration command.)
+- ~~Move the gateway onto the kernel's run journal, so one CLI and one format cover both.~~ (done: gateway calls are `gateway_call` intents/results in the shared `entries`/`heads` format and `jackline` CLI/Python/TypeScript readers can read them; `crates/jackline-gateway/tests/kernel_interop.rs` opens and verifies a gateway journal with the kernel store, and gateway verify covers edited bodies/fields/kinds, truncation and signed heads. Old `jackline-gateway-2` journals are migrated with `jackline-gateway migrate --journal old.db --out new.db`, which verifies the old chain/heads/erasures first and copies calls, payloads, erasures, labels, approvals and controls.)
 
 **Exit:** a test for each kind of tampering that `verify` claims to catch, and one journal format for the library and the gateway.
 
@@ -72,7 +72,7 @@ Each workstream ends with an exit criterion that can be checked.
 ### 6. Stability: 1.0
 
 - Freeze the Python and TypeScript APIs and the journal format.
-- A migration command for journals written by 0.x versions.
+- ~~A migration command for journals written by 0.x versions.~~ (done for old gateway journals: `jackline-gateway migrate --journal old.db --out new.db` moves `jackline-gateway-2` journals to the shared format with verification, id/timestamp preservation and extra-table copying, without changing the source; tests cover full and missing-column journals, tampering, bad head signatures, overwrite refusal and the CLI. Library journals in format 1 from 0.x already load with field defaults.)
 - A deprecation policy and the list of supported Python, Node.js and platform versions.
 
 **Exit:** 1.0 is released, and the changelog has had no "Breaking" entry for two minor versions before it.
