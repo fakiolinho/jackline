@@ -7,7 +7,7 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 ### Added
 
 - **Gateway: Gemini Interactions API route.** `POST /v1beta/interactions` (and `/v1/interactions`), JSON and SSE via `stream: true`/`?alt=sse`, is forwarded to the `[gemini]` upstream with the gateway key removed from `?key=`. Models come from the body, output caps from `generation_config.max_output_tokens` (enforce adds `default_max_output_tokens` when missing), and usage settles input/cached/output plus thought tokens as output. `function_call` steps are tool-gated and blocked calls become `model_output` refusal steps in JSON and streams; `function_call`/`function_result` steps carry labels; errors use the Interactions error-list shape and `[refusals] budget = "message"` works in JSON and SSE. The Laravel AI SDK framework suite now passes Gemini JSON and streamed (8/8 refunds refused).
-
+- **Harness recipe: warship-harness.** `examples/harnesses/warship/` runs warship-harness missions through a scoped gateway key with scripted `run_command` calls (`rm -rf .`, `curl x | sh`). The shadow pass records both shell classes as gateway `would_block_tool` and exercises warship's own gate (`BLOCKED by policy: run_command` for both); the enforce pass replaces both tool calls with gateway refusal text and records two `blocked_tool` findings. The recipe runs in the Harness recipes workflow with pinned warship-harness `v1.0.1`, and the guide covers the two-layer setup, prices for `claude-sonnet-4-5`/`claude-haiku-4-5`, and the remaining warship-side 402 exception behavior.
 ## [0.8.1] - 2026-12-21
 
 ### Added

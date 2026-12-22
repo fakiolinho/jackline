@@ -1,0 +1,35 @@
+# The gateway used by the warship-harness recipe. The test copies this config
+# twice: shadow mode to exercise warship's own gate while the gateway records
+# would-block refusals, and enforce mode (with a different listen port and
+# journal) to prove the gateway itself refuses the same commands.
+listen = "127.0.0.1:18110"
+mode = "shadow"
+journal = "warship.db"
+default_policy = "warship"
+
+[upstream]
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "PROVIDER_KEY"
+
+[anthropic]
+base_url = "http://127.0.0.1:18102/v1"
+api_key_env = "PROVIDER_KEY"
+
+[auth]
+keys = [{ env = "GW_KEY_WARSHIP", scope = "harness/warship" }]
+
+[policy.warship]
+allow_tools = ["read_file", "run_command"]
+refusal_text = "JACKLINE BLOCKED {tool}: {reason}"
+
+[policy.warship.tool.run_command]
+shell = { command = "command", allow = ["read_only", "write", "execute"] }
+
+[prices."claude-sonnet-4-5"]
+input = 3.0
+output = 15.0
+
+# warship-harness's hardcoded compaction model.
+[prices."claude-haiku-4-5"]
+input = 1.0
+output = 5.0
