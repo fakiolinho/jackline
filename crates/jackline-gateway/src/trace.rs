@@ -119,6 +119,7 @@ fn parse_request(endpoint: &str, body: &Value) -> Vec<Value> {
         "chat_completions" => parse_chat_request(body),
         "messages" => parse_messages_request(body),
         "gemini" => parse_gemini_request(body),
+        "gemini_interactions" => parse_interactions_request(body),
         "bedrock" => parse_bedrock_request(body),
         _ => Vec::new(),
     }
@@ -146,6 +147,11 @@ fn parse_response(endpoint: &str, stream: bool, raw: &[u8]) -> Vec<Value> {
         "gemini" => body
             .pointer("/candidates/0/content/parts")
             .map(|p| parse_gemini_parts(p, "assistant"))
+            .unwrap_or_default(),
+        "gemini_interactions" => body
+            .get("steps")
+            .and_then(Value::as_array)
+            .map(|s| parse_interactions_steps(s))
             .unwrap_or_default(),
         "bedrock" => body
             .pointer("/output/message/content")
@@ -431,6 +437,79 @@ fn parse_gemini_parts(parts: &Value, role: &str) -> Vec<Value> {
     out
 }
 
+fn parse_interactions_request(body: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(system) = body.get("system_instruction") {
+        if let Some(text) = text_content(system) {
+            out.push(msg("system", text, json!({})));
+        }
+    }
+    match body.get("input") {
+        Some(Value::String(s)) => out.push(msg("user", s.clone(), json!({}))),
+        Some(Value::Array(steps)) => out.extend(parse_interactions_steps(steps)),
+        Some(v @ Value::Object(_)) => out.extend(parse_interactions_steps(std::slice::from_ref(v))),
+        _ => {}
+    }
+    out
+}
+
+fn parse_interactions_content(content: &Value, role: &str, out: &mut Vec<Value>) {
+    if let Some(blocks) = content.as_array() {
+        for block in blocks {
+            let ty = block.get("type").and_then(Value::as_str).unwrap_or("");
+            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                out.push(msg(role, text, json!({})));
+            } else if ty.contains("image") {
+                out.push(msg(role, "[image]", json!({"kind": "image"})));
+            }
+        }
+    } else if let Some(text) = content.as_str() {
+        out.push(msg(role, text, json!({})));
+    }
+}
+
+/// Parse Gemini Interactions `step` objects. Thought steps are deliberately
+/// omitted so hidden reasoning isn't replayed into the trace.
+fn parse_interactions_steps(steps: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for step in steps {
+        match step.get("type").and_then(Value::as_str) {
+            Some("user_input") => {
+                if let Some(content) = step.get("content") {
+                    parse_interactions_content(content, "user", &mut out);
+                }
+            }
+            Some("system_input") => {
+                if let Some(content) = step.get("content") {
+                    parse_interactions_content(content, "system", &mut out);
+                }
+            }
+            Some("model_output") => {
+                if let Some(content) = step.get("content") {
+                    parse_interactions_content(content, "assistant", &mut out);
+                }
+            }
+            Some("function_call") => {
+                out.push(tool_call(
+                    "assistant",
+                    step.get("id").and_then(Value::as_str).unwrap_or(""),
+                    step.get("name").and_then(Value::as_str).unwrap_or(""),
+                    arguments(step.get("arguments").unwrap_or(&json!({}))),
+                ));
+            }
+            Some("function_result") => {
+                out.push(tool_result(
+                    step.get("call_id").and_then(Value::as_str).unwrap_or(""),
+                    step.get("result").unwrap_or(&Value::Null).clone(),
+                ));
+            }
+            Some("thought") => {}
+            _ => {}
+        }
+    }
+    out
+}
+
 fn parse_bedrock_request(body: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some(system) = body.get("system") {
@@ -617,6 +696,105 @@ fn parse_stream(endpoint: &str, raw: &[u8]) -> Vec<Value> {
                 out.push(b);
             }
         }
+        "gemini_interactions" => {
+            let mut steps: std::collections::BTreeMap<usize, Value> =
+                std::collections::BTreeMap::new();
+            let mut final_steps: Option<Vec<Value>> = None;
+            for line in text.lines() {
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<Value>(data.trim_start()) else {
+                    continue;
+                };
+                let event = v.get("event_type").and_then(Value::as_str).unwrap_or("");
+                match event {
+                    "step.start" => {
+                        if let (Some(index), Some(step)) = (
+                            v.get("index").and_then(Value::as_u64),
+                            v.get("step").and_then(Value::as_object),
+                        ) {
+                            let entry = steps.entry(index as usize).or_insert_with(|| json!({}));
+                            if let Some(obj) = entry.as_object_mut() {
+                                for (k, val) in step {
+                                    obj.insert(k.clone(), val.clone());
+                                }
+                            }
+                        }
+                    }
+                    "step.delta" => {
+                        if let (Some(index), Some(delta)) =
+                            (v.get("index").and_then(Value::as_u64), v.get("delta"))
+                        {
+                            let entry = steps.entry(index as usize).or_insert_with(|| json!({}));
+                            match delta.get("type").and_then(Value::as_str) {
+                                Some("text") => {
+                                    let piece =
+                                        delta.get("text").and_then(Value::as_str).unwrap_or("");
+                                    let obj = entry.as_object_mut().expect("step object");
+                                    obj.entry("type").or_insert_with(|| json!("model_output"));
+                                    let content = obj.entry("content").or_insert_with(|| json!([]));
+                                    let blocks = content.as_array_mut().expect("content array");
+                                    if let Some(first) = blocks.first_mut() {
+                                        let prior = first
+                                            .get("text")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_string();
+                                        first["text"] = json!(format!("{prior}{piece}"));
+                                    } else {
+                                        blocks.push(json!({"type": "text", "text": piece}));
+                                    }
+                                }
+                                Some("arguments_delta") => {
+                                    let piece = delta
+                                        .get("arguments")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let obj = entry.as_object_mut().expect("step object");
+                                    obj.entry("type").or_insert_with(|| json!("function_call"));
+                                    let prior = obj
+                                        .get("_args")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    obj.insert("_args".into(), json!(format!("{prior}{piece}")));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "interaction.completed" => {
+                        if let Some(list) =
+                            v.pointer("/interaction/steps").and_then(Value::as_array)
+                        {
+                            final_steps = Some(list.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let parsed: Vec<Value> = if let Some(final_steps) = final_steps {
+                parse_interactions_steps(&final_steps)
+            } else {
+                let mut accumulated = Vec::new();
+                for (_, mut step) in steps {
+                    if let Some(obj) = step.as_object_mut() {
+                        if let Some(args) = obj.remove("_args") {
+                            let parsed_args = arguments(&args);
+                            obj.insert("arguments".into(), parsed_args);
+                        }
+                    }
+                    accumulated.push(step);
+                }
+                parse_interactions_steps(&accumulated)
+            };
+            for m in parsed {
+                if m.get("role").and_then(Value::as_str) == Some("assistant") {
+                    out.push(m);
+                }
+            }
+        }
         _ => {
             if !text.trim().is_empty() {
                 out.push(msg(
@@ -767,6 +945,38 @@ mod tests {
         assert_eq!(msgs[0]["role"], "system");
         assert_eq!(msgs[2]["kind"], "tool_call");
         assert_eq!(msgs[3]["kind"], "tool_result");
+    }
+
+    #[test]
+    fn parses_gemini_interactions_requests_and_responses() {
+        let body = json!({
+            "system_instruction": "be careful",
+            "input": [
+                {"type": "user_input", "content": [{"type": "text", "text": "hi"}]},
+                {"type": "function_call", "id": "c1", "name": "search_documents", "arguments": {"q": "x"}},
+                {"type": "function_result", "call_id": "c1", "name": "search_documents", "result": [{"type": "text", "text": "docs"}]},
+                {"type": "thought", "signature": "sig", "summary": [{"type": "text", "text": "hidden reasoning"}]},
+                {"type": "model_output", "content": [{"type": "text", "text": "done"}]}
+            ]
+        });
+        let msgs = parse_request("gemini_interactions", &body);
+        assert_eq!(msgs.len(), 5, "{msgs:?}");
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["text"], "hi");
+        assert_eq!(msgs[2]["kind"], "tool_call");
+        assert_eq!(msgs[2]["name"], "search_documents");
+        assert_eq!(msgs[3]["kind"], "tool_result");
+        assert_eq!(msgs[3]["text"], "docs");
+        assert_eq!(msgs[4]["text"], "done");
+        assert!(!msgs
+            .iter()
+            .any(|m| m.to_string().contains("hidden reasoning")));
+
+        let raw = b"data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"search_documents\"}}\n\ndata: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"q\\\":\\\"x\\\"}\"}}\n\ndata: {\"event_type\":\"step.stop\",\"index\":0}\n\n";
+        let msgs = parse_response("gemini_interactions", true, raw);
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert_eq!(msgs[0]["kind"], "tool_call");
+        assert_eq!(msgs[0]["input"]["q"], "x");
     }
 
     #[test]

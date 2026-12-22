@@ -78,6 +78,37 @@ pub fn as_message(endpoint: Endpoint, model: &str, text: &str, stream: bool, id:
         )
             .into_response();
     }
+    if endpoint == Endpoint::GeminiInteractions {
+        let body = json!({
+            "id": format!("v1_jl_{id}"),
+            "status": "completed",
+            "model": model,
+            "steps": [{"type": "model_output", "content": [{"type": "text", "text": text}]}],
+            "usage": {"total_input_tokens": 0, "total_output_tokens": 0, "total_tokens": 0},
+        });
+        if !stream {
+            return (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                body.to_string(),
+            )
+                .into_response();
+        }
+        let interaction_id = body["id"].clone();
+        let events = [
+            json!({"event_type": "interaction.created", "interaction": {
+                "id": interaction_id, "model": model, "status": "in_progress"}}),
+            json!({"event_type": "step.start", "index": 0, "step": {"type": "model_output"}}),
+            json!({"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": text}}),
+            json!({"event_type": "step.stop", "index": 0}),
+            json!({"event_type": "interaction.completed", "interaction": body}),
+        ];
+        let mut out = String::new();
+        for event in events {
+            out.push_str(&format!("data: {event}\n\n"));
+        }
+        return (StatusCode::OK, [("content-type", "text/event-stream")], out).into_response();
+    }
     if endpoint == Endpoint::Gemini {
         let body = json!({
             "candidates": [{

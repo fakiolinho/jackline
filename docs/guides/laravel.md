@@ -248,6 +248,6 @@ The quickstart copies the `SupportAgent`, tool classes and an Artisan command in
 ## Notes and limits
 
 - **Stored responses:** supported when the same gateway journal recorded the previous response. `report --run` raises a `previous_response_unresolved` warning for a continuation the gateway cannot resolve; under `strict_history` it counts as untrusted.
-- **Gemini:** Laravel AI's Gemini driver uses the Interactions API; the gateway doesn't route it yet ([#86](https://github.com/fakiolinho/jackline/issues/86)). Use OpenAI or Anthropic providers in Laravel AI for now.
+- **Gemini:** Laravel AI's Gemini driver uses the Interactions API (`/v1beta/interactions`), which the gateway routes. Budgets, output caps, tool policy and labels work for JSON and streamed Gemini calls, including `function_call`/`function_result` steps.
 - **Tool policy is at the HTTP boundary.** Laravel still runs the tools; Jackline blocks or approves the tool call before Laravel sees it. Do not let the same Laravel code call provider SDKs directly outside the configured providers, or it bypasses the gateway. For hard egress control run Laravel in a container whose only outbound path is the gateway/egress proxy.
 - **Laravel queues:** set a fresh `X-Jackline-Run` per job turn; scope budgets per tenant/user/job so retries can't spend forever.

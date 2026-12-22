@@ -1307,7 +1307,7 @@ fn api_error(
         json!({"type": "error", "error": {"type": ty, "message": message, "jackline": extra}})
     } else if endpoint == Endpoint::Bedrock {
         json!({"message": message, "__type": ty, "jackline": extra})
-    } else if endpoint == Endpoint::Gemini {
+    } else if endpoint == Endpoint::Gemini || endpoint == Endpoint::GeminiInteractions {
         // Google's shape: a numeric code, a message and a status name.
         let status_name = match status.as_u16() {
             400 => "INVALID_ARGUMENT",
@@ -1317,7 +1317,13 @@ fn api_error(
             404 => "NOT_FOUND",
             _ => "UNAVAILABLE",
         };
-        json!({"error": {"code": status.as_u16(), "message": message, "status": status_name, "jackline": extra}})
+        let error = json!({"error": {"code": status.as_u16(), "message": message, "status": status_name, "jackline": extra}});
+        if endpoint == Endpoint::GeminiInteractions {
+            // The Interactions API wraps its error object in a one-element list.
+            json!([error])
+        } else {
+            error
+        }
     } else {
         json!({
             "error": {"message": message, "type": ty, "code": code, "param": null, "jackline": extra}
@@ -1361,7 +1367,11 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_string();
     let endpoint = Endpoint::from_path(&path);
-    if !path.starts_with("/v1/") && endpoint != Endpoint::Gemini && endpoint != Endpoint::Bedrock {
+    if !path.starts_with("/v1/")
+        && endpoint != Endpoint::Gemini
+        && endpoint != Endpoint::GeminiInteractions
+        && endpoint != Endpoint::Bedrock
+    {
         return api_error(
             endpoint,
             StatusCode::NOT_FOUND,
@@ -1394,7 +1404,9 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             Value::Null,
         );
     };
-    if endpoint == Endpoint::Gemini && app.gemini_key.is_none() {
+    if (endpoint == Endpoint::Gemini || endpoint == Endpoint::GeminiInteractions)
+        && app.gemini_key.is_none()
+    {
         return api_error(
             endpoint,
             StatusCode::NOT_FOUND,
@@ -1538,11 +1550,18 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let stream = match (&gemini, &bedrock_call) {
         (Some((_, s)), _) => *s,
         (_, Some(b)) => b.stream,
-        _ => json_body
-            .as_ref()
-            .and_then(|b| b.get("stream"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        _ => {
+            json_body
+                .as_ref()
+                .and_then(|b| b.get("stream"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || (endpoint == Endpoint::GeminiInteractions
+                    && parts
+                        .uri
+                        .query()
+                        .is_some_and(|q| q.split('&').any(|kv| kv == "alt=sse")))
+        }
     };
 
     // The worst case: every input token, and the output cap.
@@ -1672,6 +1691,30 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 forward_body = Bytes::from(b.to_string());
             }
             (estimate::input_token_bound(b), cap.saturating_mul(choices))
+        }
+        // Gemini Interactions caps output in `generation_config.max_output_tokens`.
+        (Some(b), Endpoint::GeminiInteractions) => {
+            let cap = b
+                .pointer("/generation_config/max_output_tokens")
+                .and_then(Value::as_u64);
+            let cap = match cap {
+                Some(c) => c,
+                None => {
+                    let d = app.config.default_max_output_tokens;
+                    if mode == Mode::Enforce {
+                        if !b.get("generation_config").is_some_and(Value::is_object) {
+                            b["generation_config"] = json!({});
+                        }
+                        b["generation_config"]["max_output_tokens"] = json!(d);
+                        forward_body = Bytes::from(b.to_string());
+                        detail.insert("output_cap_added".into(), json!(d));
+                    } else {
+                        detail.insert("no_output_cap".into(), json!(true));
+                    }
+                    d
+                }
+            };
+            (estimate::input_token_bound(b), cap)
         }
         // Gemini caps output in `generationConfig.maxOutputTokens`, for each
         // of `candidateCount` candidates.
@@ -2086,6 +2129,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             | Endpoint::ChatCompletions
             | Endpoint::Messages
             | Endpoint::Gemini
+            | Endpoint::GeminiInteractions
             | Endpoint::Bedrock,
             Some(_),
         ) => {
@@ -2368,7 +2412,9 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     };
     let url = match (endpoint, &app.config.gemini) {
         // Gemini's base URL has no version: the path keeps its own.
-        (Endpoint::Gemini, Some(g)) => format!("{}{path}{query}", g.base_url.trim_end_matches('/')),
+        (Endpoint::Gemini | Endpoint::GeminiInteractions, Some(g)) => {
+            format!("{}{path}{query}", g.base_url.trim_end_matches('/'))
+        }
         (Endpoint::Bedrock, _) => format!("{}{path}{query}", base_url.trim_end_matches('/')),
         _ => format!(
             "{}{}{query}",
@@ -2393,7 +2439,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         .body(forward_body.clone());
     upstream = match (anthropic_key, endpoint) {
         (Some(k), _) => upstream.header("x-api-key", k),
-        (None, Endpoint::Gemini) => {
+        (None, Endpoint::Gemini | Endpoint::GeminiInteractions) => {
             upstream.header("x-goog-api-key", app.gemini_key.as_deref().unwrap_or(""))
         }
         (None, Endpoint::Bedrock) => {

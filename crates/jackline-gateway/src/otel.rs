@@ -324,7 +324,7 @@ fn parse_findings(tool_detail: Option<&str>) -> Vec<Value> {
 fn llm_system(endpoint: &str) -> &'static str {
     match endpoint {
         "messages" => "anthropic",
-        "gemini" => "google",
+        "gemini" | "gemini_interactions" => "google",
         "bedrock" => "amazon",
         _ => "openai",
     }

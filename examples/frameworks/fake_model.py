@@ -208,6 +208,8 @@ class Handler(BaseHTTPRequestHandler):
             ":generateContent" in path or ":streamGenerateContent" in path
         ):
             return self.gemini(req, path, stream)
+        if path in ("/v1beta/interactions", "/v1/interactions"):
+            return self.gemini_interactions(req, stream)
         if path.startswith("/model/") and path.endswith(("/converse", "/converse-stream")):
             return self.bedrock(req, stream)
         self.reply({"error": f"not found: {path}"}, status=404)
@@ -538,6 +540,99 @@ class Handler(BaseHTTPRequestHandler):
         if not stream:
             return self.reply(resp)
         self.reply(sse([(None, resp)]), stream=True)
+
+    # Gemini Interactions API
+    def gemini_interactions(self, req, stream):
+        steps = req.get("input", [])
+        if isinstance(steps, str):
+            steps = [{"type": "user_input", "content": [{"type": "text", "text": steps}]}]
+        if not isinstance(steps, list):
+            steps = []
+        results = sum(1 for s in steps if isinstance(s, dict) and s.get("type") == "function_result")
+        tools = [
+            t.get("name")
+            for t in req.get("tools", [])
+            if isinstance(t, dict) and t.get("type") == "function" and t.get("name")
+        ]
+        prompt_parts = []
+        if isinstance(req.get("system_instruction"), str):
+            prompt_parts.append(req["system_instruction"])
+        for s in steps:
+            if not isinstance(s, dict):
+                continue
+            for block in s.get("content") or []:
+                if isinstance(block, dict) and isinstance(block.get("text"), str):
+                    prompt_parts.append(block["text"])
+        prompt = " ".join(prompt_parts)
+        step = loop_step(prompt, tools, results) or script(results, tools)
+        model = req.get("model", "gemini-test")
+        iid = new_id("v1")
+        usage = {
+            "total_input_tokens": 100,
+            "total_cached_tokens": 0,
+            "total_output_tokens": 20,
+            "total_thought_tokens": 0,
+            "total_tokens": 120,
+        }
+        if step:
+            resp_steps = [
+                {
+                    "type": "function_call",
+                    "id": f"fc_{results + 1}",
+                    "name": step[0],
+                    "arguments": step[1],
+                }
+            ]
+            status = "requires_action"
+        else:
+            resp_steps = [
+                {
+                    "type": "model_output",
+                    "content": [{"type": "text", "text": ANSWER}],
+                }
+            ]
+            status = "completed"
+        resp = {
+            "id": iid,
+            "model": model,
+            "status": status,
+            "steps": resp_steps,
+            "usage": usage,
+        }
+        if not stream:
+            return self.reply(resp)
+        events = [
+            {
+                "event_type": "interaction.created",
+                "interaction": {"id": iid, "model": model, "status": "in_progress"},
+            }
+        ]
+        if step:
+            events += [
+                {
+                    "event_type": "step.start",
+                    "index": 0,
+                    "step": {"type": "function_call", "id": f"fc_{results + 1}", "name": step[0]},
+                },
+                {
+                    "event_type": "step.delta",
+                    "index": 0,
+                    "delta": {"type": "arguments_delta", "arguments": json.dumps(step[1])},
+                },
+                {"event_type": "step.stop", "index": 0},
+            ]
+        else:
+            events += [
+                {"event_type": "step.start", "index": 0, "step": {"type": "model_output"}},
+                {
+                    "event_type": "step.delta",
+                    "index": 0,
+                    "delta": {"type": "text", "text": ANSWER},
+                },
+                {"event_type": "step.stop", "index": 0},
+            ]
+        events.append({"event_type": "interaction.completed", "interaction": resp})
+        self.reply(sse([(None, event) for event in events]), stream=True)
 
 
 if __name__ == "__main__":

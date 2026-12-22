@@ -452,6 +452,7 @@ impl ToolGate {
                     raw
                 }
             }
+            Endpoint::GeminiInteractions => self.interactions_event(raw, data).await,
             _ => raw,
         }
     }
@@ -727,6 +728,138 @@ impl ToolGate {
         out
     }
 
+    /// Handle one Gemini Interactions SSE event. Function-call steps are held
+    /// from `step.start` to `step.stop`, decided there, then released or
+    /// replaced with a model_output step carrying the refusal text.
+    async fn interactions_event(&mut self, raw: Vec<u8>, mut data: Value) -> Vec<u8> {
+        let event = data
+            .get("event_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let index = data.get("index").and_then(Value::as_u64);
+        match (event.as_str(), index) {
+            ("step.start", Some(i))
+                if data.pointer("/step/type").and_then(Value::as_str) == Some("function_call") =>
+            {
+                self.held.insert(i, HeldItem { events: vec![raw] });
+                Vec::new()
+            }
+            ("step.delta", Some(i)) if self.held.contains_key(&i) => {
+                if let Some(item) = self.held.get_mut(&i) {
+                    item.events.push(raw);
+                }
+                Vec::new()
+            }
+            ("step.stop", Some(i)) if self.held.contains_key(&i) => {
+                let mut item = self.held.remove(&i).expect("held");
+                item.events.push(raw);
+                let (id, tool, args) = interactions_held_call(&item.events);
+                match self.decide(&id, &tool, &args).await {
+                    None => item.events.concat(),
+                    Some(text) => interactions_refusal_events(i, &text),
+                }
+            }
+            ("interaction.completed", _) => {
+                let mut out = Vec::new();
+                let held = std::mem::take(&mut self.held);
+                for (i, item) in held {
+                    let (mut id, mut tool, mut args) = interactions_held_call(&item.events);
+                    if tool.is_empty() {
+                        if let Some(step) = data.pointer(&format!("/interaction/steps/{i}")) {
+                            if step.get("type").and_then(Value::as_str) == Some("function_call") {
+                                let (fallback_id, fallback_tool, fallback_args) =
+                                    interactions_call(step);
+                                if id.is_empty() {
+                                    id = fallback_id;
+                                }
+                                if tool.is_empty() {
+                                    tool = fallback_tool;
+                                }
+                                if args == "{}" {
+                                    args = fallback_args;
+                                }
+                            }
+                        }
+                    }
+                    if tool.is_empty() {
+                        out.extend(item.events.concat());
+                        continue;
+                    }
+                    match self.decide(&id, &tool, &args).await {
+                        None => out.extend(item.events.concat()),
+                        Some(text) => out.extend(interactions_refusal_events(i, &text)),
+                    }
+                }
+                if let Some(interaction) = data.get_mut("interaction") {
+                    self.rewrite_interactions_interaction(interaction).await;
+                }
+                out.extend(sse_event(None, &data));
+                out
+            }
+            _ => raw,
+        }
+    }
+
+    /// Rewrite a Gemini Interactions `Interaction` JSON object: replace
+    /// blocked function_call steps with model_output refusal steps and mark
+    /// the interaction completed when no calls remain.
+    async fn rewrite_interactions_interaction(&mut self, v: &mut Value) {
+        let status = v
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(steps) = v.get_mut("steps").and_then(Value::as_array_mut) else {
+            // A completed SSE event may omit `steps`; if the only calls this
+            // response made were blocked, it no longer requires action.
+            if status == "requires_action" && !self.blocked_ids.is_empty() && self.allowed == 0 {
+                v["status"] = json!("completed");
+            }
+            return;
+        };
+        let mut any_blocked = false;
+        let mut kept_calls = 0usize;
+        for step in steps.iter_mut() {
+            if step.get("type").and_then(Value::as_str) != Some("function_call") {
+                continue;
+            }
+            let (id, tool, args) = interactions_call(step);
+            if !self
+                .findings
+                .iter()
+                .any(|f| !f.call_id.is_empty() && f.call_id == id)
+            {
+                self.decide(&id, &tool, &args).await;
+            }
+            if !id.is_empty() && self.blocked_ids.contains(&id) {
+                any_blocked = true;
+                *step = interactions_refusal_step(&self.refusal_text_for(&id));
+            } else if !id.is_empty() {
+                kept_calls += 1;
+            }
+        }
+        if any_blocked && kept_calls == 0 && status == "requires_action" {
+            v["status"] = json!("completed");
+        }
+    }
+
+    fn refusal_text_for(&self, id: &str) -> String {
+        let finding = self.findings.iter().find(|f| f.call_id == id);
+        match finding {
+            Some(f) => self.policy.refusal(
+                &f.tool,
+                &crate::policy::Violation {
+                    rule: "",
+                    message: f.message.clone(),
+                    class: None,
+                    approval: false,
+                },
+            ),
+            None => String::new(),
+        }
+    }
+
     /// Check every `functionCall` part in a Gemini response, replacing the
     /// blocked ones with a text part. True if anything was replaced.
     async fn gemini_rewrite(&mut self, v: &mut Value) -> bool {
@@ -763,6 +896,9 @@ impl ToolGate {
 
     async fn rewrite_json(&mut self, v: &mut Value) {
         match self.endpoint {
+            Endpoint::GeminiInteractions => {
+                self.rewrite_interactions_interaction(v).await;
+            }
             Endpoint::Gemini => {
                 // `streamGenerateContent` without `alt=sse` returns an array.
                 match v {
@@ -959,6 +1095,89 @@ impl ToolGate {
             Some(kind) => format!("would_block_{kind}"),
         })
     }
+}
+
+fn interactions_call(step: &Value) -> (String, String, String) {
+    let id = step
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let name = step
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let args = match step.get("arguments") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+        None => "{}".to_string(),
+    };
+    (id, name, args)
+}
+
+fn interactions_held_call(events: &[Vec<u8>]) -> (String, String, String) {
+    let (mut id, mut name) = (String::new(), String::new());
+    let mut args_object: Option<Value> = None;
+    let mut args_text = String::new();
+    for raw in events {
+        let (_, data) = parse_event(raw);
+        let Some(v) = data else { continue };
+        if let Some(step) = v.get("step") {
+            if step.get("type").and_then(Value::as_str) == Some("function_call") {
+                id = step
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                name = step
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(args) = step.get("arguments") {
+                    match args {
+                        Value::String(s) if !s.is_empty() => args_text.push_str(s),
+                        Value::Null => {}
+                        other => args_object = Some(other.clone()),
+                    }
+                }
+            }
+        }
+        if let Some(delta) = v.get("delta") {
+            if delta.get("type").and_then(Value::as_str) == Some("arguments_delta") {
+                if let Some(s) = delta.get("arguments").and_then(Value::as_str) {
+                    args_text.push_str(s);
+                }
+            }
+        }
+    }
+    let args = if !args_text.is_empty() {
+        args_text
+    } else if let Some(object) = args_object {
+        object.to_string()
+    } else {
+        "{}".to_string()
+    };
+    (id, name, args)
+}
+
+fn interactions_refusal_step(text: &str) -> Value {
+    json!({
+        "type": "model_output",
+        "content": [{"type": "text", "text": text}],
+    })
+}
+
+fn interactions_refusal_events(index: u64, text: &str) -> Vec<u8> {
+    [
+        json!({"event_type": "step.start", "index": index, "step": {"type": "model_output"}}),
+        json!({"event_type": "step.delta", "index": index, "delta": {"type": "text", "text": text}}),
+        json!({"event_type": "step.stop", "index": index}),
+    ]
+    .iter()
+    .flat_map(|v| sse_event(None, v))
+    .collect()
 }
 
 fn refusal_message_item(call_id: &str, text: &str) -> Value {

@@ -629,6 +629,25 @@ pub fn labelled_with_stored(
                 }
             }
         }
+        // Gemini Interactions: `function_call` steps in model turns and
+        // `function_result` steps in input turns, matched by `call_id`.
+        Endpoint::GeminiInteractions => match v.get("type").and_then(Value::as_str) {
+            Some("function_call") => {
+                if let (Some(id), Some(n)) = (str_at(v, "id"), str_at(v, "name")) {
+                    names.insert(id, n);
+                }
+            }
+            Some("function_result") => {
+                if let Some(n) = str_at(v, "name") {
+                    let id = str_at(v, "call_id").unwrap_or_else(|| n.clone());
+                    names.entry(id.clone()).or_insert(n);
+                    results.push(id);
+                } else if let Some(id) = str_at(v, "call_id") {
+                    results.push(id);
+                }
+            }
+            _ => {}
+        },
         Endpoint::Messages => {
             for block in v
                 .get("content")
@@ -672,6 +691,7 @@ pub fn labelled_with_stored(
         Endpoint::Responses => body.get("input"),
         Endpoint::ChatCompletions | Endpoint::Messages | Endpoint::Bedrock => body.get("messages"),
         Endpoint::Gemini => body.get("contents"),
+        Endpoint::GeminiInteractions => body.get("input"),
         _ => None,
     };
     let mut flat = false;
@@ -769,6 +789,11 @@ fn turn(endpoint: Endpoint, v: &Value) -> Turn {
             {
                 Turn::UserText
             }
+            _ => Turn::Other,
+        },
+        Endpoint::GeminiInteractions => match v.get("type").and_then(Value::as_str) {
+            Some("model_output") | Some("function_call") | Some("thought") => Turn::Assistant,
+            Some("user_input") if has_text(v.get("content"), "text") => Turn::UserText,
             _ => Turn::Other,
         },
         _ => Turn::Other,

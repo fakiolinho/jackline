@@ -117,8 +117,6 @@ FRAMEWORKS: dict[str, dict] = {
     # PHP: php/setup.sh builds the app in $JL_LARAVEL_APP (laravel/ai pinned there).
     "laravel-ai": {
         "php": True,
-        # It calls Gemini's Interactions API, which the gateway doesn't route yet.
-        "gaps": {"gemini": "https://github.com/fakiolinho/jackline/issues/86"},
         "runs": [
             (api, s)
             for api in ("openai-responses", "openai-responses-stateless", "anthropic", "gemini")
