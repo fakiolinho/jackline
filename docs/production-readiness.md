@@ -20,7 +20,7 @@ Jackline is security software: a team trusts it to stop overspending and harmful
 | Gateway | Released since 0.1.0-alpha.3 (binaries and a container image). Tested against fake providers, one real client library, and the real OpenAI and Anthropic APIs: on 2026-12-20 the Real APIs framework suite passed 22/22 runs through the gateway, JSON and streaming, with the journal verified and $0.011 settled cost. Not yet against production traffic. Since 0.1.0-alpha.4 it records each call's TLS key exchange and can refuse calls that aren't post-quantum. |
 | Security | No action-based attack got through on AgentDojo with a scripted hijacked model. The parsers that read untrusted input are fuzzed in CI. No outside review yet. |
 | Utility | 35% of AgentDojo tasks complete under strict labels, against 90% undefended (Claude Haiku 5.5). |
-| Journal | Hash-chained; added fields, changed kinds and truncation are detected, and run heads can be signed with a journal key. A whole deleted run still can't be detected, the policy version isn't compared on resume, and the gateway's journal is separate from the library's. |
+| Journal | Hash-chained; added fields, changed kinds and truncation are detected, and run heads can be signed with a journal key. A whole deleted run still can't be detected, and the policy version isn't compared on resume. The gateway writes the same journal format as the library. |
 | Stability | Pre-1.0: the API and the journal format may change. |
 
 ## What's left
@@ -41,7 +41,7 @@ Each workstream ends with an exit criterion that can be checked.
 - ~~Detect fields added to an entry~~ (done, along with a changed `kind` column).
 - Anchor run heads outside the journal, so deleting a whole run is detected.
 - Compare the policy and the Jackline version on replay, not only `code_version` (guarantee G9).
-- Move the gateway onto the kernel's run journal, so one CLI and one format cover both.
+- ~~Move the gateway onto the kernel's run journal, so one CLI and one format cover both.~~ (done: gateway calls are `gateway_call` intents/results in the shared `entries`/`heads` format and `jackline` CLI/Python/TypeScript readers can read them; `crates/jackline-gateway/tests/kernel_interop.rs` opens and verifies a gateway journal with the kernel store, and gateway verify covers edited bodies/fields/kinds, truncation and signed heads. Old `jackline-gateway-2` journals are refused pending the 0.x migration command.)
 
 **Exit:** a test for each kind of tampering that `verify` claims to catch, and one journal format for the library and the gateway.
 

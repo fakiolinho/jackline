@@ -79,6 +79,11 @@ demo-1                       completed                5       1    $0.0000
 demo-2                       paused                   4       1    $0.0000
 ```
 
+Gateway journals use the same format. A gateway run is listed with status
+`gateway`, its calls are `gateway_call` intents, and its spent amount is the sum
+of the recorded results; `show` prints each gateway call's endpoint, model,
+scope, verdict, status and cost.
+
 | Column | Meaning |
 |---|---|
 | `STATUS` | The status of the last `run_ended` entry: `completed`, `failed`, `paused` or `in_doubt`. `crashed or running` if the run never ended. `resumed` if the last entry is a `resumed` entry. |

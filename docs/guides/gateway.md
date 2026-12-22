@@ -608,6 +608,8 @@ jackline-gateway erase --run conv-77:3 --entries
 
 Set `JACKLINE_JOURNAL_KEY` (in the gateway's environment, and wherever you run `verify`) to sign each run's head, so removing a run's last calls, or rewriting them, needs the key. See the [journal format](../reference/journal-format.md#signing-run-heads-with-a-journal-key). The gateway applies retention every hour; `jackline-gateway prune` applies it now.
 
+The gateway writes the shared Jackline run journal format (format 1): each gateway call is a kernel `run_started`/`intent`/`result` entry with `effect_kind = "gateway_call"`. That means `jackline --journal gateway.db runs` and `show RUN` and the Python/TypeScript journal readers can inspect gateway runs, and `jackline-gateway verify` checks the same chains, heads and signatures. Gateway-only tables (payloads, erasures, labels, approvals, controls) share the same SQLite file. Old `jackline-gateway-2` journals are refused; migration of pre-format-1 gateway journals isn't built yet, so start a new journal when upgrading.
+
 ## Egress proxy for sandboxed agents
 
 A shell tool can open any connection, going around the gateway: `curl`, `pip install`, `git push`. Run the agent where its only way out is the gateway, and the gateway's egress proxy checks and records every connection it makes:

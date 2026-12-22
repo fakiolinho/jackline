@@ -76,3 +76,59 @@ def test_version_prints_the_installed_version():
     out = cli("--version")
     assert out.returncode == 0
     assert out.stdout.strip() == f"jackline {jl.__version__}"
+
+
+def test_gateway_journal_entries_render_in_the_cli():
+    from jackline.cli import _describe, _summary
+
+    entries = [
+        {
+            "kind": "run_started",
+            "seq": 0,
+            "started_at_ms": 1000,
+            "input": {"gateway": True, "scope": "platform/org:1", "endpoint": "responses"},
+        },
+        {
+            "kind": "intent",
+            "seq": 1,
+            "effect_id": 1,
+            "effect_kind": "gateway_call",
+            "target": "responses:gpt-test",
+            "identity": {"task_path": "gateway", "seq": 0},
+            "args": {
+                "endpoint": "responses",
+                "model": "gpt-test",
+                "scope": "platform/org:1",
+                "verdict": "refused_budget",
+                "reserved_micros": 500,
+                "input_bound": 10,
+                "output_cap": 20,
+            },
+            "cost_bound": {"usd_micros": 500},
+        },
+        {
+            "kind": "result",
+            "seq": 2,
+            "effect_id": 1,
+            "outcome": {
+                "status": "ok",
+                "value": {
+                    "gateway_call": True,
+                    "status": 402,
+                    "cost_micros": 0,
+                    "note": "refused before reaching the provider",
+                },
+            },
+            "cost": {"usd_micros": 0},
+        },
+    ]
+    summary = _summary("conv-1", entries)
+    assert summary["status"] == "gateway"
+    assert summary["effects"] == 1
+    assert summary["refusals"] == 1
+    assert summary["spent_usd_micros"] == 0
+    assert "gateway run started" in _describe(entries[0])
+    assert "gateway responses gpt-test" in _describe(entries[1])
+    assert "refused_budget" in _describe(entries[1])
+    assert "gateway call 1" in _describe(entries[2])
+    assert "status 402" in _describe(entries[2])

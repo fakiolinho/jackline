@@ -1157,6 +1157,7 @@ dependencies = [
  "http",
  "hyper-util",
  "jackline-core",
+ "jackline-journal",
  "rcgen",
  "redis",
  "regex",

@@ -31,7 +31,8 @@ CREATE TABLE heads (
     mac       BLOB                -- its signature, when a journal key is set
 );
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
--- meta holds one row: ('format_version', '1')
+-- meta holds one row: ('format_version', '1')  (gateway journals also keep a
+-- gateway_next_call_id row and gateway tables, see Gateway calls below)
 ```
 
 | Column | Meaning |
@@ -232,6 +233,35 @@ Written at the start of each `jl.resume`.
 | `spent` | Total cost of the run. |
 
 A resumed run has more than one `run_ended`; the last one is current. A run with no `run_ended`, or whose last entry is `resumed`, crashed or is still running.
+
+### Gateway calls
+
+A gateway journal is the same format and SQLite schema. Each client run ID is
+a run: its first call writes `run_started` with `input` containing
+`{"gateway": true, "scope": ..., "endpoint": ...}`, each model call writes an
+`intent` with `effect_kind: "gateway_call"` and `target:
+"<endpoint>:<model>"`, and its finish writes a `result`. Gateway call metadata
+is in the intent's `args` (`scope`, `endpoint`, `model`, `price_key`, `stream`,
+`mode`, `key_id`, `verdict`, `detail`, `reserved_micros`, `input_bound`,
+`output_cap`, `request_hash`, `overhead_us`, `payload_mode`, `started_ms`) and
+in the result's `outcome.value` (`gateway_call: true`, `finished_ms`, `status`,
+`cost_micros`, `estimated`, token counts, `ttfb_ms`, `response_hash`, `note`,
+`tool_verdict`, `tool_detail`, `upstream_host`, `tls_version`, `tls_group`,
+`egress`, `response_id`, `response_meta`); prompt and output text is only in
+the separate gateway `payloads` table in `full` mode, redacted. A refused call
+still writes an intent and result pair (with its HTTP refusal status and no
+provider call). Gateway runs usually have no `run_ended` because the gateway
+doesn't know when a conversation ends; `jackline runs` shows their status as
+`gateway`.
+
+Gateway-specific tables live in the same SQLite file but aren't part of the
+kernel format: `payloads`, `erasures` (its own hash-chained log),
+`endorsements`, `run_labels`, `suspensions`, `gateway_controls`,
+`upstream_brakes`, `approvals`, plus a `calls` view that exposes gateway entries
+in the gateway's row shape. Old gateway-only journals (format
+`jackline-gateway-2`, with a `calls` table and a different row chain) are
+refused until a migration command is added; start a new journal after
+upgrading.
 
 ## Canonical encoding
 

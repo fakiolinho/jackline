@@ -50,7 +50,27 @@ def _usd(micros: int | None) -> str:
     return "—" if micros is None else f"${micros / 1e6:.4f}"
 
 
+def _is_gateway_call(e: dict[str, Any]) -> bool:
+    return e.get("kind") == "intent" and e.get("effect_kind") == "gateway_call"
+
+
 def _summary(run_id: str, entries: list[dict[str, Any]]) -> dict[str, Any]:
+    if any(_is_gateway_call(e) for e in entries):
+        spent = sum((e.get("cost") or {}).get("usd_micros") or 0 for e in entries if e.get("kind") == "result")
+        refusals = sum(
+            1
+            for e in entries
+            if _is_gateway_call(e) and str((e.get("args") or {}).get("verdict") or "").startswith("refused")
+        )
+        return {
+            "run_id": run_id,
+            "status": "gateway",
+            "effects": sum(1 for e in entries if _is_gateway_call(e)),
+            "refusals": refusals,
+            "approvals": 0,
+            "spent_usd_micros": spent,
+            "started_at_ms": entries[0].get("started_at_ms"),
+        }
     ended = [e for e in entries if e["kind"] == "run_ended"]
     resumed_after = entries and entries[-1]["kind"] == "resumed"
     status = ended[-1]["status"] if ended and not resumed_after else ("crashed or running" if not ended else "resumed")
@@ -112,13 +132,26 @@ def cmd_runs(args: argparse.Namespace) -> int:
 def _describe(e: dict[str, Any]) -> str:
     k = e["kind"]
     if k == "run_started":
+        inp = e.get("input") or {}
+        if isinstance(inp, dict) and inp.get("gateway"):
+            return f"gateway run started (scope {inp.get('scope')}, endpoint {inp.get('endpoint')})"
         lim = (e.get("budget") or {}).get("limits") or {}
         budget = ", ".join(f"{d}={v}" for d, v in lim.items() if v is not None) or "no budget"
         return f"started ({budget}; code {e.get('code_version') or '—'})"
     if k == "intent":
+        if e.get("effect_kind") == "gateway_call":
+            a = e.get("args") or {}
+            return (
+                f"{_identity(e):<12} gateway {a.get('endpoint')} {a.get('model') or '—'} "
+                f"scope {a.get('scope')} verdict {a.get('verdict')} "
+                f"reserved {_usd(a.get('reserved_micros'))}"
+            )
         return f"{_identity(e):<12} {e['effect_kind']:<5} {e['target']}({_short(e['args'], 50)})  reserved {_usd(e['cost_bound']['usd_micros'])}"
     if k == "result":
         out = e["outcome"]
+        val = out.get("value") if out["status"] == "ok" else None
+        if isinstance(val, dict) and val.get("gateway_call"):
+            return f"gateway call {e.get('effect_id')} → status {val.get('status')} cost {_usd(val.get('cost_micros'))}"
         what = (
             _short(out.get("value"), 50)
             if out["status"] == "ok"
@@ -182,8 +215,17 @@ def cmd_explain(args: argparse.Namespace) -> int:
         for e in related:
             print(f"#{e['seq']} {e['kind']}")
             if e["kind"] == "intent":
-                print(f"  {e['effect_kind']} {e['target']}  class={e['effect_class']}  key={e['idempotency_key']}")
-                print(f"  args: {_short(e['args'], 200)}")
+                if e.get("effect_kind") == "gateway_call":
+                    a = e.get("args") or {}
+                    print(
+                        f"  gateway {a.get('endpoint')} {a.get('model') or '—'}  scope={a.get('scope')}  verdict={a.get('verdict')}"
+                    )
+                    print(
+                        f"  reserved: {_usd(a.get('reserved_micros'))}, input bound {a.get('input_bound')} tokens / output cap {a.get('output_cap')} tokens"
+                    )
+                else:
+                    print(f"  {e['effect_kind']} {e['target']}  class={e['effect_class']}  key={e['idempotency_key']}")
+                    print(f"  args: {_short(e['args'], 200)}")
                 if e.get("call_label"):
                     cl = e["call_label"]
                     print(
@@ -193,11 +235,18 @@ def cmd_explain(args: argparse.Namespace) -> int:
                     f"  reserved: {_usd(e['cost_bound']['usd_micros'])}, {e['cost_bound']['input_tokens']} in / {e['cost_bound']['output_tokens']} out tokens"
                 )
             elif e["kind"] == "result":
-                labels = e.get("labels") or {}
-                base = labels.get("base") or {}
-                print(f"  outcome: {_short(e['outcome'], 200)}")
-                print(f"  label: {base.get('integrity', '—')}, from {', '.join(base.get('sources') or []) or '—'}")
-                print(f"  cost: {_usd(e['cost']['usd_micros'])}{'  (OVERSHOOT)' if e.get('overshoot') else ''}")
+                out = e.get("outcome") or {}
+                val = out.get("value") if out.get("status") == "ok" else None
+                if isinstance(val, dict) and val.get("gateway_call"):
+                    print(f"  status: {val.get('status')}  cost: {_usd(val.get('cost_micros'))}")
+                    if val.get("note"):
+                        print(f"  note: {val['note']}")
+                else:
+                    labels = e.get("labels") or {}
+                    base = labels.get("base") or {}
+                    print(f"  outcome: {_short(e['outcome'], 200)}")
+                    print(f"  label: {base.get('integrity', '—')}, from {', '.join(base.get('sources') or []) or '—'}")
+                    print(f"  cost: {_usd(e['cost']['usd_micros'])}{'  (OVERSHOOT)' if e.get('overshoot') else ''}")
             elif e["kind"] == "refused":
                 print("  " + e["refusal"]["message"].replace("\n", "\n  "))
             elif e["kind"] == "approval_requested":
