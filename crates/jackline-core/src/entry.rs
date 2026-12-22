@@ -73,6 +73,10 @@ pub struct BudgetConfig {
     pub approval_ttl_ms: Option<u64>,
 }
 
+/// The journal format version written to `meta.format_version` and checked on
+/// open. Breaking journal changes increment it and ship with a migration.
+pub const JOURNAL_FORMAT_VERSION: &str = "1";
+
 /// Why the kernel refused an effect. Journaled, and repeated identically in replay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {

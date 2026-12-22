@@ -20,7 +20,9 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
-use jackline_core::entry::{BudgetConfig, CallIdentity, CostVector, EffectClass, Entry, Outcome};
+use jackline_core::entry::{
+    BudgetConfig, CallIdentity, CostVector, EffectClass, Entry, Outcome, JOURNAL_FORMAT_VERSION,
+};
 use jackline_core::pricing::PriceBook;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -332,6 +334,7 @@ impl Journal {
         if has_entries == 0 {
             anyhow::bail!("{} has no Jackline journal entries table", path.display());
         }
+        check_format_version(&conn, path)?;
         Ok(Journal {
             conn: Mutex::new(conn),
             key: jackline_core::seal::key_from_env(),
@@ -361,7 +364,6 @@ impl Journal {
                 mac       BLOB
              );
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             INSERT OR IGNORE INTO meta (key, value) VALUES ('format_version', '1');
              CREATE INDEX IF NOT EXISTS gateway_entries_kind_call
                 ON entries (kind, CAST(json_extract(body, '$.effect_id') AS INTEGER));
              CREATE INDEX IF NOT EXISTS gateway_entries_started_ms
@@ -435,6 +437,11 @@ impl Journal {
              CREATE INDEX IF NOT EXISTS approvals_digest ON approvals (digest, row_id);
              CREATE INDEX IF NOT EXISTS approvals_status ON approvals (status, row_id);",
         )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('format_version', ?1)",
+            params![JOURNAL_FORMAT_VERSION],
+        )?;
+        check_format_version(&conn, path)?;
         conn.execute_batch(CALLS_VIEW)?;
         Ok(Journal {
             conn: Mutex::new(conn),
@@ -1682,6 +1689,29 @@ LEFT JOIN entries r ON r.run_id = i.run_id
 WHERE i.kind = 'intent' AND json_extract(i.body, '$.effect_kind') = 'gateway_call'
 "#;
 
+fn check_format_version(conn: &Connection, path: &Path) -> Result<()> {
+    if !table_exists(conn, "meta")? {
+        return Ok(());
+    }
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'format_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(version) = version else {
+        return Ok(());
+    };
+    if version != JOURNAL_FORMAT_VERSION {
+        bail!(
+            "{} uses journal format version {version}; this gateway supports format version {JOURNAL_FORMAT_VERSION}. Upgrade Jackline or migrate the journal.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn refuse_old_format(conn: &Connection, path: &Path) -> Result<()> {
     let old_calls: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'calls'",
@@ -2514,6 +2544,34 @@ mod tests {
             overhead_us: 300,
             payload_mode: "full".into(),
         }
+    }
+
+    #[test]
+    fn future_journal_format_versions_are_refused() {
+        let dir = std::env::temp_dir().join(format!("jlgw-test-format-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.db");
+        let _ = std::fs::remove_file(&path);
+        let j = Journal::open(&path).unwrap();
+        {
+            let conn = j.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE meta SET value = '2' WHERE key = 'format_version'",
+                [],
+            )
+            .unwrap();
+        }
+        drop(j);
+        let err = match Journal::open(&path) {
+            Ok(_) => panic!("newer journal format must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("format version 2"), "{err}");
+        let err = match Journal::open_read_only(&path) {
+            Ok(_) => panic!("newer journal format must be refused read-only"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("format version 2"), "{err}");
     }
 
     #[test]

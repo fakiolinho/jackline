@@ -17,6 +17,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use jackline_core::entry::JOURNAL_FORMAT_VERSION;
 use jackline_core::seal;
 use jackline_core::{Entry, JournalStore, StoreError, StoredEntry};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -74,10 +75,26 @@ impl SqliteStore {
                 hash      BLOB    NOT NULL,
                 mac       BLOB
              );
-             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             INSERT OR IGNORE INTO meta (key, value) VALUES ('format_version', '1');",
+             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )
         .map_err(err)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('format_version', ?1)",
+            params![JOURNAL_FORMAT_VERSION],
+        )
+        .map_err(err)?;
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'format_version'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        if version != JOURNAL_FORMAT_VERSION {
+            return Err(err(format!(
+                "journal format version {version} isn't supported by this Jackline (supported: {JOURNAL_FORMAT_VERSION}); upgrade Jackline or migrate the journal"
+            )));
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             key,
@@ -436,5 +453,28 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("no recorded head"));
+    }
+
+    #[test]
+    fn future_journal_format_versions_are_refused() {
+        let dir = std::env::temp_dir().join(format!("jackline-format-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("future.db");
+        let _ = std::fs::remove_file(&path);
+        drop(SqliteStore::open(&path).unwrap());
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE meta SET value = '2' WHERE key = 'format_version'",
+                [],
+            )
+            .unwrap();
+        }
+        let err = match SqliteStore::open(&path) {
+            Ok(_) => panic!("newer journal format must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("journal format version 2"), "{err}");
+        assert!(err.contains("supported: 1"), "{err}");
     }
 }

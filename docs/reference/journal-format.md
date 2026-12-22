@@ -359,5 +359,5 @@ Set the key when you create the journal. With a key set, a run without a signed 
 ## Compatibility
 
 - Fields added in later milestones have defaults, so older journals still load: an M1 `result` entry with only `effect_id` and `outcome` reads with `overshoot: false` and no labels.
-- The `meta.format_version` row is written but not yet checked on open.
+- The `meta.format_version` row is `1` and is checked on open: journals with a newer format version are refused with a clear error, and a missing row gets `1` when opened for writing. Breaking changes increment the version and ship with a migration (see [Versioning and support](versioning.md#journal-formats)).
 - Entries are matched in replay by call identity and effect digest, not by `effect_id`, which is not unique across resumes.

@@ -20,8 +20,8 @@ Jackline is security software: a team trusts it to stop overspending and harmful
 | Gateway | Released since 0.1.0-alpha.3 (binaries and a container image). Tested against fake providers, one real client library, and the real OpenAI and Anthropic APIs: on 2026-12-20 the Real APIs framework suite passed 22/22 runs through the gateway, JSON and streaming, with the journal verified and $0.011 settled cost. Not yet against production traffic. Since 0.1.0-alpha.4 it records each call's TLS key exchange and can refuse calls that aren't post-quantum. |
 | Security | No action-based attack got through on AgentDojo with a scripted hijacked model. The parsers that read untrusted input are fuzzed in CI. No outside review yet. |
 | Utility | 35% of AgentDojo tasks complete under strict labels, against 90% undefended (Claude Haiku 5.5). |
-| Journal | Hash-chained; added fields, changed kinds and truncation are detected, and run heads can be signed with a journal key. A whole deleted run still can't be detected, and the policy version isn't compared on resume. The gateway writes the same journal format as the library. |
-| Stability | Pre-1.0: the API and the journal format may change. |
+| Journal | Hash-chained; added fields, changed kinds and truncation are detected, and run heads can be signed with a journal key. A whole deleted run still can't be detected, and the policy version isn't compared on resume. The gateway writes the same journal format as the library, and format version `1` is checked on open (newer versions are refused). |
+| Stability | Pre-1.0: the API and the journal format may change, with a published [versioning and deprecation policy](reference/versioning.md) and supported-version list. |
 
 ## What's left
 
@@ -73,7 +73,7 @@ Each workstream ends with an exit criterion that can be checked.
 
 - Freeze the Python and TypeScript APIs and the journal format.
 - ~~A migration command for journals written by 0.x versions.~~ (done for old gateway journals: `jackline-gateway migrate --journal old.db --out new.db` moves `jackline-gateway-2` journals to the shared format with verification, id/timestamp preservation and extra-table copying, without changing the source; tests cover full and missing-column journals, tampering, bad head signatures, overwrite refusal and the CLI. Library journals in format 1 from 0.x already load with field defaults.)
-- A deprecation policy and the list of supported Python, Node.js and platform versions.
+- ~~A deprecation policy and the list of supported Python, Node.js and platform versions.~~ (done: [Versioning, deprecation and supported versions](reference/versioning.md), plus `meta.format_version` checks in the kernel journal and gateway with tests that newer journal versions are refused.)
 
 **Exit:** 1.0 is released, and the changelog has had no "Breaking" entry for two minor versions before it.
 
