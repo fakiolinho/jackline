@@ -17,6 +17,9 @@ pub enum Endpoint {
     /// Google's Gemini API (`/v1beta/models/{model}:generateContent` and
     /// `:streamGenerateContent`).
     Gemini,
+    /// Google's Gemini Interactions API (`POST /v1beta/interactions`), used
+    /// by the Laravel AI SDK's Gemini driver.
+    GeminiInteractions,
     /// Amazon Bedrock's Converse API (`/model/{modelId}/converse` and
     /// `/converse-stream`). InvokeModel and InvokeModelWithResponseStream
     /// are recorded as `BedrockInvoke`.
@@ -33,6 +36,7 @@ impl Endpoint {
             "/v1/embeddings" => Endpoint::Embeddings,
             "/v1/messages" => Endpoint::Messages,
             p if gemini_call(p).is_some() => Endpoint::Gemini,
+            "/v1beta/interactions" | "/v1/interactions" => Endpoint::GeminiInteractions,
             p if bedrock_call(p).is_some() => Endpoint::Bedrock,
             _ => Endpoint::Other,
         }
@@ -45,6 +49,7 @@ impl Endpoint {
             Endpoint::Embeddings => "embeddings",
             Endpoint::Messages => "messages",
             Endpoint::Gemini => "gemini",
+            Endpoint::GeminiInteractions => "gemini_interactions",
             Endpoint::Bedrock => "bedrock",
             Endpoint::Other => "other",
         }
@@ -191,6 +196,7 @@ const NOT_SENT_TO_MODEL: &[&str] = &[
     "truncation",
     "include",
     "previous_response_id",
+    "previous_interaction_id",
     "prompt_cache_key",
     "safety_identifier",
     "encoding_format",
@@ -289,6 +295,25 @@ pub fn usage_from(endpoint: Endpoint, usage: &Value) -> Option<Usage> {
                 input_tokens: prompt - cached,
                 output_tokens: usage.get("candidatesTokenCount").and_then(n).unwrap_or(0)
                     + usage.get("thoughtsTokenCount").and_then(n).unwrap_or(0),
+                cache_write_tokens: 0,
+                cache_write_1h_tokens: 0,
+                cache_read_tokens: cached,
+            })
+        }
+        // Gemini Interactions reports total_* token counts; total_thought_tokens
+        // are billed as output (as in generateContent's thinking tokens).
+        Endpoint::GeminiInteractions => {
+            let input = n(usage.get("total_input_tokens")?)?;
+            let cached = usage
+                .get("total_cached_tokens")
+                .and_then(n)
+                .unwrap_or(0)
+                .min(input);
+            let output = usage.get("total_output_tokens").and_then(n).unwrap_or(0)
+                + usage.get("total_thought_tokens").and_then(n).unwrap_or(0);
+            Some(Usage {
+                input_tokens: input - cached,
+                output_tokens: output,
                 cache_write_tokens: 0,
                 cache_write_1h_tokens: 0,
                 cache_read_tokens: cached,
@@ -528,6 +553,31 @@ impl StreamWatcher {
                 }
                 if v.pointer("/candidates/0/finishReason").is_some() {
                     self.final_status = Some("completed".into());
+                }
+            }
+            // Interactions SSE events carry event_type in the JSON body.
+            Endpoint::GeminiInteractions => {
+                let event = v.get("event_type").and_then(Value::as_str).unwrap_or("");
+                match event {
+                    "interaction.completed" => {
+                        if let Some(status) =
+                            v.pointer("/interaction/status").and_then(Value::as_str)
+                        {
+                            self.final_status = Some(status.to_string());
+                        } else {
+                            self.final_status = Some("completed".into());
+                        }
+                        if let Some(u) = v.pointer("/interaction/usage").filter(|u| u.is_object()) {
+                            self.usage = Some(u.clone());
+                        }
+                    }
+                    "step.stop" => {
+                        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                            self.usage = Some(u.clone());
+                        }
+                    }
+                    "error" => self.final_status = Some("failed".into()),
+                    _ => {}
                 }
             }
             Endpoint::Embeddings | Endpoint::Bedrock | Endpoint::Other => {}
