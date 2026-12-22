@@ -1,9 +1,10 @@
-# Harness recipes (examples/harnesses): Codex, Claude Code, OpenCode and
-# Freehand run through the gateway, each with its own key, against a
-# stand-in provider (a second gateway that answers every call itself), and
-# each one's calls must reach the gateway under its own scope. No model is
-# called. Pinned versions on pull requests; the latest ones weekly, to catch
-# a harness that changes how it calls the API.
+# Harness recipes (examples/harnesses): Codex, Claude Code, OpenCode,
+# Freehand and warship-harness run through the gateway, each with its own
+# key, against a stand-in provider, and each one's calls must reach the
+# gateway under its own scope. No model is called. warship-harness gets its
+# scripted destructive commands refused by both its own gate and the gateway.
+# Pinned versions on pull requests; the latest ones weekly, to catch a
+# harness that changes how it calls the API.
 name: Harness recipes
 
 on:
@@ -44,5 +45,17 @@ jobs:
         run: |
           npm install -g "@openai/codex@$CODEX" "@anthropic-ai/claude-code@$CLAUDE_CODE" "opencode-ai@$OPENCODE"
           uv tool install --python 3.12 "freehand-ai$FREEHAND"
+      - name: Fetch warship-harness
+        env:
+          WARSHIP_REF: ${{ github.event_name == 'schedule' && 'main' || 'v1.0.1' }}
+        run: |
+          git init -q warship-harness
+          git -C warship-harness fetch -q --depth 1 https://github.com/fakiolinho/warship-harness.git "$WARSHIP_REF"
+          git -C warship-harness checkout -q FETCH_HEAD
+          uv venv --python 3.12 warship-venv
+          uv pip install --python warship-venv/bin/python -r warship-harness/requirements.txt
       - name: Run them through the gateway
+        env:
+          WARSHIP_DIR: ${{ github.workspace }}/warship-harness
+          WARSHIP_PYTHON: ${{ github.workspace }}/warship-venv/bin/python
         run: examples/harnesses/test.sh "$PWD/target/release/jackline-gateway"
