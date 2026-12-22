@@ -71,7 +71,7 @@ From Python, `jl.journal.entries(run_id, journal=...)` returns each body as a di
 
 ### Label
 
-`{"integrity": "trusted" | "untrusted", "readers": {"kind": "public"} | {"kind": "only", "principals": [..]}, "tags": [..], "sources": [..]}`. Value labels are `{"base": <label>, "fields": {<top-level field>: <label>}}`.
+`{"integrity": "trusted" | "untrusted_typed" | "untrusted", "readers": {"kind": "public"} | {"kind": "only", "principals": [..]}, "tags": [..], "sources": [..]}`. Value labels are `{"base": <label>, "fields": {<top-level field>: <label>}}`.
 
 ### Refusal
 

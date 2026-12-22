@@ -12,6 +12,10 @@ pub enum Integrity {
     /// Influenced by something outside the developer's control (a web page,
     /// an email, a model that read either).
     Untrusted,
+    /// Extracted from untrusted text through a quarantined, schema-constrained
+    /// model: a boolean, an enum, a bounded number or a pattern-matching ID.
+    /// Weaker than `Untrusted` but not `Trusted`; policies must opt in.
+    UntrustedTyped,
     /// From the developer, the user, or a source declared trustworthy.
     Trusted,
 }
@@ -88,6 +92,14 @@ impl Label {
         self.integrity == Integrity::Trusted
     }
 
+    /// Trusted, or `untrusted_typed` when a policy explicitly allows it.
+    pub fn is_trusted_or_typed(&self) -> bool {
+        matches!(
+            self.integrity,
+            Integrity::Trusted | Integrity::UntrustedTyped
+        )
+    }
+
     /// The label of a value derived from both: least trusted, fewest readers,
     /// all tags, all sources.
     pub fn join(&self, other: &Label) -> Label {
@@ -127,6 +139,7 @@ impl fmt::Display for Label {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let integrity = match self.integrity {
             Integrity::Trusted => "trusted",
+            Integrity::UntrustedTyped => "untrusted_typed",
             Integrity::Untrusted => "untrusted",
         };
         let readers = match &self.readers {
@@ -280,6 +293,28 @@ mod tests {
         assert!(v.of(Some("customer_id")).is_trusted());
         assert!(!v.of(Some("body")).is_trusted());
         assert!(!v.of(None).is_trusted());
+    }
+
+    #[test]
+    fn typed_untrusted_sits_between_untrusted_and_trusted() {
+        let typed = Label {
+            integrity: Integrity::UntrustedTyped,
+            ..Label::untrusted_private()
+        };
+        assert!(!typed.is_trusted());
+        assert!(typed.is_trusted_or_typed());
+        assert!(typed.at_least_as_restricted_as(&Label::trusted_public()));
+        assert!(Label::untrusted_private().at_least_as_restricted_as(&typed));
+        assert!(!typed.at_least_as_restricted_as(&Label::untrusted_private()));
+        assert_eq!(
+            typed.join(&Label::untrusted_private()).integrity,
+            Integrity::Untrusted
+        );
+        assert_eq!(
+            typed.join(&Label::trusted_public()).integrity,
+            Integrity::UntrustedTyped
+        );
+        assert!(typed.to_string().starts_with("untrusted_typed"));
     }
 
     #[test]

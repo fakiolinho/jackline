@@ -103,6 +103,7 @@ export interface ProposeOptions {
   capability?: number
   argSources?: any
   outputLabel?: any
+  extractionSchema?: any
   manifestDigest?: string
   hostApproval?: boolean
   /** `[value_id, field or null]` */
@@ -135,6 +136,9 @@ export interface StartRunOptions {
   allowedTools?: Array<string>
   approvalsEnabled?: boolean
 }
+
+/** Validate a quarantined extraction result against its JSON schema. */
+export declare function validateExtraction(schema: any, value: any): any
 
 /** The kernel's version (the workspace version in Cargo.toml). */
 export declare const VERSION: string

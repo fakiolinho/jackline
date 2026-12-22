@@ -45,6 +45,15 @@ export function manifestDigest(manifest: unknown): string {
   }
 }
 
+/** Validate a quarantined extraction result against its JSON schema. */
+export function validateExtraction(schema: unknown, value: unknown): unknown {
+  try {
+    return binding.validateExtraction(schema, value);
+  } catch (err) {
+    throw fromNative(err);
+  }
+}
+
 /** What a model is told when a call with this refusal code is refused. */
 export function modelMessage(code: string): string {
   return binding.modelMessage(code);

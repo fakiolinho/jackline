@@ -90,6 +90,7 @@ fn to_py_err(e: KernelError) -> PyErr {
         KernelError::ChainBroken { .. } | KernelError::Tampered(_) => JournalTampered::new_err(msg),
         KernelError::CodeChanged { .. } => CodeChanged::new_err(msg),
         KernelError::RunFinished(..) => RunFinished::new_err(msg),
+        KernelError::InvalidExtraction(_) => PyValueError::new_err(msg),
         KernelError::Refused(r) => Python::attach(|py| match to_py(py, &refusal_json(&r)) {
             Ok(d) => KernelRefused::new_err((msg, d.unbind())),
             Err(e) => e,
@@ -521,7 +522,7 @@ impl Kernel {
         run_id, task_path, effect_kind, target, args,
         effect_class="irreversible", mocked=false, account=0, cost=None, inputs=None, now_ms=0,
         capability=None, arg_sources=None, output_label=None, manifest_digest=None, host_approval=false,
-        proposed_by=None
+        proposed_by=None, extraction_schema=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn propose<'py>(
@@ -544,6 +545,7 @@ impl Kernel {
         manifest_digest: Option<String>,
         host_approval: bool,
         proposed_by: Option<&Bound<'_, PyAny>>,
+        extraction_schema: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let effect_class = EffectClass::parse(effect_class).ok_or_else(|| {
             PyValueError::new_err("effect_class must be read_only, idempotent or irreversible")
@@ -573,6 +575,10 @@ impl Kernel {
             host_approval,
             proposed_by: match proposed_by {
                 Some(p) if !p.is_none() => Some(input_ref(&to_json(p)?)?),
+                _ => None,
+            },
+            extract_schema: match extraction_schema {
+                Some(s) if !s.is_none() => Some(to_json(s)?),
                 _ => None,
             },
             now_ms,
@@ -933,12 +939,27 @@ fn manifest_digest(manifest: &Bound<'_, PyAny>) -> PyResult<String> {
     Ok(hex(&jackline_core::canonical::digest(&to_json(manifest)?)))
 }
 
+/// Validate a quarantined extraction result against its JSON schema.
+#[pyfunction]
+fn validate_extraction<'py>(
+    py: Python<'py>,
+    schema: &Bound<'_, PyAny>,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let schema = to_json(schema)?;
+    let value = to_json(value)?;
+    let parsed = jackline_core::ExtractionSchema::new(&schema).map_err(PyValueError::new_err)?;
+    let out = parsed.validate(&value).map_err(PyValueError::new_err)?;
+    to_py(py, &out)
+}
+
 #[pymodule]
 fn _jackline(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add_class::<Kernel>()?;
     m.add_function(wrap_pyfunction!(manifest_digest, m)?)?;
     m.add_function(wrap_pyfunction!(model_message, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_extraction, m)?)?;
     m.add("JacklineError", py.get_type::<JacklineError>())?;
     m.add("Divergence", py.get_type::<Divergence>())?;
     m.add("RunExists", py.get_type::<RunExists>())?;

@@ -55,6 +55,7 @@ fn to_js_err(e: KernelError) -> Error<String> {
         KernelError::ChainBroken { .. } | KernelError::Tampered(_) => "JACKLINE_JOURNAL_TAMPERED",
         KernelError::CodeChanged { .. } => "JACKLINE_CODE_CHANGED",
         KernelError::RunFinished(..) => "JACKLINE_RUN_FINISHED",
+        KernelError::InvalidExtraction(_) => "JACKLINE_INVALID",
         // The reason is the refusal as JSON, so the host can rebuild it exactly.
         KernelError::Refused(r) => return err("JACKLINE_REFUSED", refusal_json(&r)),
         _ => "JACKLINE_ERROR",
@@ -388,6 +389,7 @@ pub struct ProposeOptions {
     pub capability: Option<u32>,
     pub arg_sources: Option<Value>,
     pub output_label: Option<Value>,
+    pub extraction_schema: Option<Value>,
     pub manifest_digest: Option<String>,
     pub host_approval: Option<bool>,
     /// `[value_id, field or null]`
@@ -543,6 +545,7 @@ impl Kernel {
             capability: None,
             arg_sources: None,
             output_label: None,
+            extraction_schema: None,
             manifest_digest: None,
             host_approval: None,
             proposed_by: None,
@@ -568,6 +571,7 @@ impl Kernel {
                 Some(l) if !l.is_null() => Some(from_json::<LabelSpec>(l, "output label")?),
                 _ => None,
             },
+            extract_schema: o.extraction_schema,
             manifest_digest: o.manifest_digest,
             host_approval: o.host_approval.unwrap_or(false),
             proposed_by: match o.proposed_by {
@@ -906,6 +910,14 @@ pub fn model_message(code: String) -> String {
 #[napi]
 pub fn manifest_digest(manifest: Value) -> String {
     hex(&jackline_core::canonical::digest(&normalize_in(manifest)))
+}
+
+/// Validate a quarantined extraction result against its JSON schema.
+#[napi]
+pub fn validate_extraction(schema: Value, value: Value) -> Result<Value> {
+    let parsed = jackline_core::ExtractionSchema::new(&schema).map_err(invalid)?;
+    let out = parsed.validate(&value).map_err(invalid)?;
+    Ok(normalize_out(out))
 }
 
 /// The hex canonical CBOR encoding of a value, after the number rule. For

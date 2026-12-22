@@ -37,7 +37,7 @@ The approaches are complementary. Jackline doesn't make the model's text safe or
 They are the strongest research on stopping prompt injection by design, and Jackline's data-flow model borrows from both. The differences:
 
 - **Where enforcement lives.** CaMeL runs the agent's plan in its own Python interpreter, so it sees every branch. FIDES owns the agent loop. Jackline is a library inside your normal Python, so it uses opaque handles and a run-wide context label instead: precise where you pass handles along, conservative once your code reveals untrusted data.
-- **Utility.** Jackline's current design is the one FIDES measured as its "basic" planner: 41–45% of AgentDojo tasks against 79–83% undefended. FIDES's hide-and-quarantine planner (50–61%) and CaMeL (77%, measured with its policies switched off) do better. Jackline plans a quarantine add-on but doesn't have it yet.
+- **Utility.** Jackline's basic design is the one FIDES measured as its "basic" planner: 41–45% of AgentDojo tasks against 79–83% undefended. Jackline now includes quarantined extraction (W6: tool-less extraction into constrained `untrusted_typed` fields that policies can opt into), but the full hide-and-quarantine planner (50–61%) and CaMeL (77%, measured with its policies switched off) are still ahead; the AgentDojo utility target for W6 hasn't been measured yet.
 - **Scope.** CaMeL and FIDES are research code focused on injection. Jackline adds hard budgets, capabilities, MCP pinning, effect-bound approvals, a write-ahead journal, replay and crash-safe resume, as one installable library.
 
 See [competitors.md](competitors.md) for a promise-by-promise comparison.

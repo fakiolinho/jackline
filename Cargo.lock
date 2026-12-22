@@ -1375,6 +1375,7 @@ name = "jackline-policy"
 version = "0.8.1"
 dependencies = [
  "proptest",
+ "regex",
  "serde",
  "serde_json",
 ]

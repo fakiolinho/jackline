@@ -95,6 +95,11 @@ def _trusted(label: dict[str, Any] | None) -> bool:
     return (label or {}).get("integrity") == "trusted"
 
 
+def _accepted(label: dict[str, Any] | None, allow_typed: bool) -> bool:
+    integrity = (label or {}).get("integrity")
+    return integrity == "trusted" or (allow_typed and integrity == "untrusted_typed")
+
+
 def _readers_allow(label: dict[str, Any], principal: str) -> bool:
     readers = (label or {}).get("readers") or {}
     if readers.get("kind") == "public":
@@ -108,6 +113,8 @@ def _describe(rule: dict[str, Any]) -> str:
         tools = ", ".join(rule.get("tools") or [])
         args = rule.get("args")
         tail = ", otherwise=approve" if rule.get("otherwise") == "approve" else ""
+        if rule.get("allow_untrusted_typed"):
+            tail += ", allow_untrusted_typed"
         if args is None:
             return f"requires_trusted({tools}{tail})"
         return f"requires_trusted({tools}, args=[{', '.join(args)}]{tail})"
@@ -145,9 +152,10 @@ def decide(
         if kind == "requires_trusted":
             if not _matches(rule.get("tools") or [], tool):
                 continue
+            allow_typed = bool(rule.get("allow_untrusted_typed"))
             names = rule.get("args")
             if names is None:
-                if not _trusted(call_label):
+                if not _accepted(call_label, allow_typed):
                     why = f"the decision to call `{tool}` was made in an untrusted context ({_label_text(call_label)})"
                     (refuse if rule.get("otherwise") != "approve" else approve).append(_Finding(described, why))
                 continue
@@ -156,7 +164,7 @@ def decide(
                     continue
                 if arg_labels is None or name not in arg_labels:
                     raise Unevaluable(f"needs the label of `{name}` for `{described}`")
-                if not _trusted(arg_labels[name]):
+                if not _accepted(arg_labels[name], allow_typed):
                     why = f"argument `{name}` is untrusted ({_label_text(arg_labels[name])})"
                     (refuse if rule.get("otherwise") != "approve" else approve).append(_Finding(described, why))
 

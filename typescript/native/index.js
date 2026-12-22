@@ -773,11 +773,12 @@ if (
   }
 }
 
-const { Kernel, canonicalHex, manifestDigest, modelMessage, PRICE_TABLE_VERSION, VERSION } = nativeBinding
+const { Kernel, canonicalHex, manifestDigest, modelMessage, PRICE_TABLE_VERSION, validateExtraction, VERSION } = nativeBinding
 export { Kernel }
 export { canonicalHex }
 export { manifestDigest }
 export { modelMessage }
 export { PRICE_TABLE_VERSION }
+export { validateExtraction }
 export { VERSION }
 export const __napiBindingTarget = __napiLoadedBindingTarget

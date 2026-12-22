@@ -14,5 +14,7 @@ pub mod seal;
 pub mod store;
 
 pub use entry::{CallIdentity, EffectClass, Entry, Outcome, StoredEntry};
+pub use jackline_policy::extract::integrity_name as extract_integrity_name;
+pub use jackline_policy::ExtractionSchema;
 pub use kernel::{Divergence, EffectRequest, Kernel, KernelError, Proposal, Replayed};
 pub use store::{JournalStore, MemoryStore, StoreError};

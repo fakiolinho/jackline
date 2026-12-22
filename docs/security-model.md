@@ -105,7 +105,7 @@ The measured cost, on AgentDojo with a scripted perfect model (see [benchmarks.m
 | Legitimate tasks completed | 99.0% (96/97) | 40.2% (39/97) |
 | Human approvals per task, approve mode | — | 0.97 |
 
-This matches the 41–45% that FIDES reported for the same conservative design with real models. A planner/quarantine add-on that keeps untrusted data out of the deciding model's context is planned (spec decision D2) and is not implemented.
+This matches the 41–45% that FIDES reported for the same conservative design with real models. Quarantined extraction (W6) now offers the first piece of a quarantine split: tool-less extraction produces `untrusted_typed` constrained fields that policies can opt into. The wider planner/quarantine split that keeps untrusted data out of the deciding model's context is still planned (spec decision D2).
 
 ### MCP is tested only against fakes
 
@@ -174,7 +174,7 @@ The spec describes the target. These parts of it are not implemented yet (as of 
 | G7 cut-point replay (replay up to a point, then go live) | Not implemented. |
 | G9 detection of policy and Jackline version changes on resume | Only `code_version` is compared. |
 | N1 strict mode that patches HTTP and LLM clients | Python `jl.strict("refuse" | "warn")` and TypeScript `strict(fn, { mode })` guard socket connects/UDP sends, DNS lookups, `os`/`posix` subprocess launches, `multiprocessing` launchers and (TypeScript) direct worker threads outside mediated effects (best-effort; workers allowed inside a mediated effect, native code and Unix sockets not covered); `jackline check` lints code. |
-| D2 hide-and-quarantine planner | Not implemented. |
+| D2 hide-and-quarantine planner | Quarantined extraction implemented (W6: `run.extract` and gateway `/jackline/v1/extract`, `untrusted_typed` labels with `allow_untrusted_typed` policy opt-in); the full planner split is not implemented. |
 | Pluggable durable backends (Temporal, Restate, DBOS) | Only the SQLite journal exists. |
 
 ## Reporting a vulnerability

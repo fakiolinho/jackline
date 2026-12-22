@@ -14,7 +14,7 @@ For each tool call, the kernel builds three things from the call and the labels:
 | **Call label** | The run's (or sub-run's) context label: everything its code has revealed. For a call a model proposed inside `run.agent`, the context label joined with the label of that model's output. |
 | **Argument labels** | One per top-level keyword argument. An argument that is an unmodified handle (or a field of one) keeps that handle's label. Any other value, including a constant or a dict/list containing handles, gets the call label joined with the labels of every handle nested inside it. |
 
-A label has an integrity (`trusted` or `untrusted`), readers (`public` or a set of principals; empty means private), tags and sources. Rules read nothing else: no outside state and no argument values, except the destination argument of `no_flow`. This keeps policies pure and replayable.
+A label has an integrity (`trusted`, `untrusted_typed` or `untrusted`), readers (`public` or a set of principals; empty means private), tags and sources. Rules read nothing else: no outside state and no argument values, except the destination argument of `no_flow`. This keeps policies pure and replayable.
 
 ## How rules combine
 
@@ -66,7 +66,8 @@ Tool names in rules, and `tool.arg` selectors in `no_flow`, are glob patterns wh
 
 ```python
 jl.requires_trusted(*tools: str, args: list[str] | None = None,
-                    otherwise: Literal["refuse", "approve"] = "refuse") -> dict
+                    otherwise: Literal["refuse", "approve"] = "refuse",
+                    allow_untrusted_typed: bool = False) -> dict
 ```
 
 The call, or with `args` these arguments, must be trusted, so injected text can't trigger or parameterise it.
@@ -76,11 +77,12 @@ The call, or with `args` these arguments, must be trusted, so injected text can'
 | `*tools` | Tool-name patterns the rule applies to. |
 | `args` | `None`: check the **call label**. A list of argument names: check **those arguments' labels** instead (the call label is then not checked by this rule). |
 | `otherwise` | What to do when the check fails: `"refuse"` (default) or `"approve"` (ask a human). |
+| `allow_untrusted_typed` | Accept `untrusted_typed` (constrained fields from quarantined extraction) as satisfying the check. Default `false`. Raw `untrusted` is still refused. |
 
 **Fires when**
 
-- without `args`: the call label is untrusted. One finding: ``the decision to call `T` was made in an untrusted context (<label>)``.
-- with `args`: any listed argument is present and its label is untrusted. One finding per such argument: ``argument `a` is untrusted (<label>)``.
+- without `args`: the call label isn't trusted (and isn't `untrusted_typed` when `allow_untrusted_typed=True`). One finding: ``the decision to call `T` was made in an untrusted context (<label>)`` (or `untrusted_typed context`).
+- with `args`: any listed argument is present and its label isn't trusted (and isn't `untrusted_typed` when allowed). One finding per such argument: ``argument `a` is untrusted (<label>)`` (or `untrusted_typed`).
 
 **Edge cases**
 
@@ -100,7 +102,7 @@ With this policy, a refund with an untrusted `amount` is refused even if a human
 
 **Produces**: `PolicyViolation` (code `policy`) with `otherwise="refuse"`; an approval request (or `ApprovalRequired`) with `otherwise="approve"`.
 
-**Exported form**: `{"rule": "requires_trusted", "tools": [...], "args": [...] | null, "otherwise": "refuse" | "approve"}`. Described in findings as `requires_trusted(T)`, `requires_trusted(T, args=[a, b])`, with `, otherwise=approve` appended when set.
+**Exported form**: `{"rule": "requires_trusted", "tools": [...], "args": [...] | null, "otherwise": "refuse" | "approve", "allow_untrusted_typed": true?}`. Described in findings as `requires_trusted(T)`, `requires_trusted(T, args=[a, b])`, with `, otherwise=approve` and `, allow_untrusted_typed` appended when set.
 
 ---
 

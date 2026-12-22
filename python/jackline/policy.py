@@ -89,7 +89,10 @@ def fields(default: LabelSpec | None = None, **per_field: LabelSpec) -> LabelSpe
 
 
 def requires_trusted(
-    *tools: str, args: list[str] | None = None, otherwise: Literal["refuse", "approve"] = "refuse"
+    *tools: str,
+    args: list[str] | None = None,
+    otherwise: Literal["refuse", "approve"] = "refuse",
+    allow_untrusted_typed: bool = False,
 ) -> dict[str, Any]:
     """These tools may only be called from a trusted context. With ``args``,
     those arguments must come from trusted data instead.
@@ -97,9 +100,21 @@ def requires_trusted(
     ``otherwise="approve"`` asks a human instead of refusing, through the
     run's ``approver``. Without an approver, the call is refused with
     ``ApprovalRequired``.
+
+    ``allow_untrusted_typed=True`` also accepts fields produced by quarantined
+    extraction (``run.extract``) whose labels are ``untrusted_typed``. Raw
+    ``untrusted`` data is still refused.
     Tool names may use ``*`` wildcards.
     """
-    return {"rule": "requires_trusted", "tools": list(tools), "args": args, "otherwise": otherwise}
+    rule: dict[str, Any] = {
+        "rule": "requires_trusted",
+        "tools": list(tools),
+        "args": args,
+        "otherwise": otherwise,
+    }
+    if allow_untrusted_typed:
+        rule["allow_untrusted_typed"] = True
+    return rule
 
 
 def no_flow(tags: str, into: list[str], destination: str | None = None) -> dict[str, Any]:

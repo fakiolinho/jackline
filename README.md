@@ -184,7 +184,7 @@ cd typescript && npm ci && npm run build && npm run lint && npm run typecheck &&
 ## Decisions so far
 
 - **Library first.** Developers keep writing agents in Python; a Jackline language comes later only if the library is adopted.
-- **Conservative data-flow labels first,** designed so a CaMeL-style planner/quarantine split can be added later.
+- **Conservative data-flow labels first,** with quarantined extraction (W6: tool-less extraction into `untrusted_typed` fields) as the first piece of a CaMeL-style planner/quarantine split.
 - **Local SQLite journal first, then Temporal** as the first durable backend.
 - **Policy written in Python first,** exportable to a reviewable policy file later.
 - **Strict by default,** with a clear explanation for every refusal.

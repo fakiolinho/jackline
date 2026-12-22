@@ -47,7 +47,7 @@ Each workstream ends with an exit criterion that can be checked.
 
 ### 3. Utility
 
-- Quarantined extraction (gateway W6, and its library counterpart): untrusted text goes through a model with no tools, which returns typed fields, and typed fields carry a weaker label that policies can allow.
+- ~~Quarantined extraction (gateway W6, and its library counterpart): untrusted text goes through a model with no tools, which returns typed fields, and typed fields carry a weaker label that policies can allow.~~ (done: `POST /jackline/v1/extract`, Python/TypeScript `run.extract`, `untrusted_typed` labels and `allow_untrusted_typed` policy opt-in.)
 - A published AgentDojo run with a real model, next to the published CaMeL and FIDES numbers.
 
 **Exit:** the defence costs under 10 points of utility against no defence, with no successful action-based attack. Until then, budgets, replay and the journal are the reasons to adopt Jackline; the policy tier is offered as strict.

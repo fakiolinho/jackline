@@ -24,6 +24,8 @@ use crate::estimate::Endpoint;
 
 /// The label that `requires_trusted` refuses.
 pub const UNTRUSTED: &str = "untrusted";
+/// The weaker label returned by quarantined extraction for constrained fields.
+pub const UNTRUSTED_TYPED: &str = "untrusted_typed";
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +60,11 @@ struct RawToolRule {
     output_label: Option<String>,
     #[serde(default)]
     requires_trusted: bool,
+    /// Accept `untrusted_typed` extraction results as satisfying
+    /// `requires_trusted`. Off by default: typed data still cannot steer an
+    /// action unless the policy opts in.
+    #[serde(default)]
+    allow_untrusted_typed: bool,
     /// What an untrusted context does for `requires_trusted`: refuse (the
     /// default), or ask the configured approval webhook and hold the call
     /// for that exact call's decision.
@@ -116,6 +123,7 @@ struct ArgRule {
 struct ToolRule {
     output_label: Option<String>,
     requires_trusted: bool,
+    allow_untrusted_typed: bool,
     approve: bool,
     args: BTreeMap<String, ArgRule>,
     shell: Option<ShellRule>,
@@ -222,6 +230,7 @@ impl Policy {
                 ToolRule {
                     output_label: r.output_label,
                     requires_trusted: r.requires_trusted,
+                    allow_untrusted_typed: r.allow_untrusted_typed,
                     approve: matches!(r.otherwise, Otherwise::Approve),
                     args,
                     shell,
@@ -323,6 +332,10 @@ impl Policy {
             if rule.requires_trusted && rule.approve {
                 out.push(format!(
                     "{name} asks the configured approval webhook once untrusted tool output (web pages, emails, documents) is in the conversation; the call is held until a decision arrives."
+                ));
+            } else if rule.requires_trusted && rule.allow_untrusted_typed {
+                out.push(format!(
+                    "{name} is blocked once untrusted tool output (web pages, emails, documents) is in the conversation, unless the user endorses it; typed extraction results (untrusted_typed) are allowed."
                 ));
             } else if rule.requires_trusted {
                 out.push(format!(
@@ -453,18 +466,25 @@ impl Policy {
             None if needs_args => arguments_checked = false,
             None => {}
         }
-        if rule.requires_trusted && labels.contains(UNTRUSTED) {
-            return (
-                Err(Violation {
-                    rule: "requires_trusted",
-                    message: format!(
-                        "{name} needs a trusted context, and untrusted tool output is in it"
-                    ),
-                    class: None,
-                    approval: rule.approve,
-                }),
-                arguments_checked,
-            );
+        if rule.requires_trusted {
+            let has_untrusted = labels.contains(UNTRUSTED);
+            let has_typed = labels.contains(UNTRUSTED_TYPED);
+            if has_untrusted || (has_typed && !rule.allow_untrusted_typed) {
+                let what = if has_untrusted {
+                    "untrusted tool output"
+                } else {
+                    "untrusted_typed extraction data"
+                };
+                return (
+                    Err(Violation {
+                        rule: "requires_trusted",
+                        message: format!("{name} needs a trusted context, and {what} is in it"),
+                        class: None,
+                        approval: rule.approve,
+                    }),
+                    arguments_checked,
+                );
+            }
         }
         for (label, tool) in &self.no_flow {
             if (tool == name || tool == "*") && labels.iter().any(|l| label_matches(label, l)) {
@@ -1018,6 +1038,34 @@ mod tests {
                 .rule,
             "no_flow"
         );
+    }
+
+    #[test]
+    fn requires_trusted_can_accept_typed_extraction_label() {
+        let mut raw: RawPolicy = toml::from_str(
+            r#"
+            [tool.add_to_cart]
+            requires_trusted = true
+            allow_untrusted_typed = true
+            "#,
+        )
+        .unwrap();
+        let p = Policy::from_raw("p", raw.clone()).unwrap();
+        let typed = labels(&[UNTRUSTED_TYPED]);
+        assert!(p.check("add_to_cart", "{}", &typed).is_ok());
+        let both = labels(&[UNTRUSTED_TYPED, UNTRUSTED]);
+        assert_eq!(
+            p.check("add_to_cart", "{}", &both).unwrap_err().rule,
+            "requires_trusted"
+        );
+        raw.tool
+            .get_mut("add_to_cart")
+            .unwrap()
+            .allow_untrusted_typed = false;
+        let strict = Policy::from_raw("p", raw).unwrap();
+        let v = strict.check("add_to_cart", "{}", &typed).unwrap_err();
+        assert_eq!(v.rule, "requires_trusted");
+        assert!(v.message.contains("untrusted_typed"));
     }
 
     fn coder() -> Policy {
