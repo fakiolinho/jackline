@@ -349,4 +349,4 @@ lintme.py:7: asyncio.gather — use run.gather() so parallel calls replay correc
 
 It exits with 1 if there are findings. With `--json`, each finding is `{"file", "line", "call", "advice"}`. Findings are not sorted by line.
 
-It resolves import aliases for unmediated and model SDK calls (`import httpx as h`, `from subprocess import run as sh`), but still matches nondeterminism calls by name only, so it misses aliases like `from time import time; time()`, calls inside helper functions that don't take `run`, and calls in other modules. A clean `check` is not proof that an agent is fully mediated.
+It resolves import aliases and `from` imports for nondeterministic, unmediated and model SDK calls (`import httpx as h`, `from subprocess import run as sh`, `from time import time as now_fn`), but still misses calls inside helper functions that don't take `run`, calls in other modules, and dynamic dispatch such as `getattr`. A clean `check` is not proof that an agent is fully mediated.

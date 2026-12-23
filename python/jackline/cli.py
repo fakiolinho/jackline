@@ -599,13 +599,11 @@ def _check_file(path: Path) -> list[dict[str, Any]]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.asname:
-                    module_aliases[alias.asname] = alias.name.split(".")[0]
+                    module_aliases[alias.asname] = alias.name
         elif isinstance(node, ast.ImportFrom) and node.module:
-            root = node.module.split(".")[0]
-            if root in _UNMEDIATED_MODULES or root == "os":
-                for alias in node.names:
-                    if alias.name != "*":
-                        name_aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+            for alias in node.names:
+                if alias.name != "*":
+                    name_aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
 
     def resolve(name: str) -> str:
         if "." not in name:
@@ -628,7 +626,8 @@ def _check_file(path: Path) -> list[dict[str, Any]]:
             if not isinstance(node, ast.Call):
                 continue
             name = ast.unparse(node.func)
-            parts = name.split(".")
+            resolved = resolve(name)
+            parts = resolved.split(".")
             if len(parts) >= 2 and (parts[-2], parts[-1]) in _NONDETERMINISTIC:
                 findings.append(
                     {
@@ -640,7 +639,7 @@ def _check_file(path: Path) -> list[dict[str, Any]]:
                 )
             elif parts[0] == "random" and len(parts) == 2:
                 findings.append({"file": str(path), "line": node.lineno, "call": name, "advice": "use run.random()"})
-            elif _is_unmediated_call(resolve(name)):
+            elif _is_unmediated_call(resolved):
                 findings.append(
                     {
                         "file": str(path),
@@ -649,7 +648,7 @@ def _check_file(path: Path) -> list[dict[str, Any]]:
                         "advice": "calls the outside world without Jackline (spec N1); wrap it in a @jl.tool",
                     }
                 )
-            elif any(resolve(name).endswith(suffix) for suffix in _MODEL_CALL_SUFFIXES):
+            elif any(resolved.endswith(suffix) for suffix in _MODEL_CALL_SUFFIXES):
                 findings.append(
                     {
                         "file": str(path),

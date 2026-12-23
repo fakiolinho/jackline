@@ -157,3 +157,27 @@ def test_check_flags_more_sdks_os_and_model_sdks_but_not_urllib_parse(tmp_path):
     assert ":10: client.chat.completions.create" in out.stdout
     assert ":11: client.messages.create" in out.stdout
     assert "calls a model directly" in out.stdout
+
+
+def test_check_resolves_import_aliases_for_nondeterminism(tmp_path):
+    code = tmp_path / "aliases.py"
+    code.write_text(
+        "import time as t, random as rnd, asyncio as aio\n"
+        "from uuid import uuid4 as u4\n"
+        "from time import time as now_fn\n"
+        "async def agent(run, x):\n"
+        "    t.time()\n"
+        "    now_fn()\n"
+        "    u4()\n"
+        "    rnd.random()\n"
+        "    aio.gather()\n"
+    )
+    out = cli("check", str(code), cwd=tmp_path)
+    assert out.returncode == 1, out.stdout
+    for line in (5, 6, 7, 8, 9):
+        assert f":{line}:" in out.stdout, out.stdout
+    assert "t.time — use run.now()" in out.stdout
+    assert "now_fn — use run.now()" in out.stdout
+    assert "u4 — use run.uuid()" in out.stdout
+    assert "rnd.random — use run.random()" in out.stdout
+    assert "aio.gather — use run.gather()" in out.stdout
