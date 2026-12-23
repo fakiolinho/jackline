@@ -6,10 +6,12 @@
  * Jackline-mediated effect (a tool, model adapter, approver or reconciler) are
  * allowed; ones opened by host code outside one are refused or warned about.
  * UDP sends (`dgram.Socket.prototype.send`) and DNS lookups (`dns.lookup` and
- * the `dns.resolve*`/`reverse` functions plus `dns.promises`) are guarded too.
- * Worker threads (which don't inherit the async context), native code, Unix
- * domain sockets and already-open sockets are not intercepted. Use a sandbox
- * for hard isolation.
+ * the `dns.resolve*`/`reverse` functions plus `dns.promises`) are guarded too,
+ * and creating a `worker_threads.Worker` from host code is refused. A worker
+ * created inside a mediated effect still doesn't inherit the async context, so
+ * its own calls aren't guarded unless strict mode is active inside it. Native
+ * code, Unix domain sockets and already-open sockets are not intercepted. Use
+ * a sandbox for hard isolation.
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -33,6 +35,7 @@ let savedDgramSend: PropertyDescriptor | undefined;
 let savedFetch: PropertyDescriptor | undefined;
 let savedDns: Record<string, unknown> | undefined;
 let savedDnsPromises: Record<string, unknown> | undefined;
+let savedWorker: PropertyDescriptor | undefined;
 let savedSync: Record<string, unknown> | undefined;
 
 /** Internal: mark the current async context as inside a mediated effect. */
@@ -173,6 +176,22 @@ function install(): void {
       });
     }
   }
+  const wt = require("node:worker_threads") as Record<string, unknown>;
+  savedWorker = Object.getOwnPropertyDescriptor(wt, "Worker");
+  const originalWorker = savedWorker?.value as (new (...args: unknown[]) => object) | undefined;
+  if (originalWorker !== undefined) {
+    const guardedWorker = new Proxy(originalWorker, {
+      construct(target, args, newTarget) {
+        check("worker thread");
+        return Reflect.construct(target, args, newTarget) as object;
+      },
+    });
+    Object.defineProperty(wt, "Worker", {
+      value: guardedWorker,
+      configurable: true,
+      writable: true,
+    });
+  }
   savedSync = {};
   for (const name of ["spawnSync", "execSync", "execFileSync"]) {
     const originalFn = cp[name];
@@ -227,6 +246,12 @@ function uninstall(): void {
       Object.defineProperty(childPrototype, "spawn", savedSpawn);
     }
     savedSpawn = undefined;
+  }
+  if (savedWorker !== undefined) {
+    const require = createRequire(import.meta.url);
+    const wt = require("node:worker_threads") as Record<string, unknown>;
+    Object.defineProperty(wt, "Worker", savedWorker);
+    savedWorker = undefined;
   }
   if (savedSync !== undefined) {
     const require = createRequire(import.meta.url);

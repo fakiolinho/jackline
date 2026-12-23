@@ -216,20 +216,22 @@ launches from host code. While `strict(fn)` is active,
 `net.Socket.prototype.connect`, `dgram.Socket.prototype.send`, `dns.lookup`/
 `lookupService`/`resolve*`/`reverse` (and `dns.promises`), global `fetch`,
 `ChildProcess.prototype.spawn` (so `spawn`, `exec`, `execFile`, `fork`) and
-the synchronous `spawnSync`, `execSync` and `execFileSync` exports are patched
-(so `net.connect`, `http.get`, `https`, `fetch` and direct DNS calls are
-covered):
+the synchronous `spawnSync`, `execSync` and `execFileSync` exports are patched,
+and `worker_threads.Worker` construction is guarded (so `net.connect`, `http.get`,
+`https`, `fetch`, direct DNS calls and direct worker threads are covered):
 calls outside a Jackline-mediated effect (a tool, model adapter, approver or
 reconciler) throw `jl.UnmediatedCall` in `"refuse"` mode (the default) or emit
 a Node process warning with code `JACKLINE_UNMEDIATED_CALL` in `"warn"` mode.
-Connections, UDP sends and subprocesses inside a mediated tool or model
-adapter are allowed, and the original methods are restored when the outermost
-context exits. Async callbacks keep the guard active until their promise
-settles; nested calls share one patch and refuse wins over warn.
+Connections, UDP sends, subprocesses and worker threads inside a mediated tool
+or model adapter are allowed, and the original methods are restored when the
+outermost context exits. Async callbacks keep the guard active until their
+promise settles; nested calls share one patch and refuse wins over warn.
 
-It does not intercept worker threads (which don't inherit the async context),
-native code, Unix domain sockets or already-open sockets. Use it as a warning
-rail alongside `jackline check` and a sandbox, not as the only control.
+A worker created inside a mediated effect doesn't inherit the async context, so
+its own calls aren't guarded unless strict mode is active inside that worker.
+Native code, Unix domain sockets and already-open sockets are not intercepted
+either. Use it as a warning rail alongside `jackline check` and a sandbox, not
+as the only control.
 
 ## Errors
 

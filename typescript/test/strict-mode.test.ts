@@ -3,6 +3,7 @@ import * as dgram from "node:dgram";
 import * as dns from "node:dns";
 import * as http from "node:http";
 import * as net from "node:net";
+import { Worker } from "node:worker_threads";
 
 import { describe, expect, test, vi } from "vitest";
 
@@ -220,6 +221,40 @@ describe("strict mode", () => {
     } finally {
       receiver.close();
     }
+  });
+
+  test("refuses direct host worker threads and allows a mediated worker", async () => {
+    const originalWorker = Worker;
+    expect(() => jl.strict(() => new Worker("process.exit(0)", { eval: true }))).toThrow(jl.UnmediatedCall);
+    expect(Worker).toBe(originalWorker);
+
+    const probe = jl.tool({ name: "probe_worker", effect: "read_only" }, async () => {
+      const worker = new Worker(
+        "const { parentPort } = require('node:worker_threads'); parentPort.postMessage('ok');",
+        { eval: true },
+      );
+      try {
+        return await new Promise<string>((resolve, reject) => {
+          worker.once("message", (message: unknown) => resolve(String(message)));
+          worker.once("error", reject);
+        });
+      } finally {
+        await worker.terminate();
+      }
+    });
+    const result = await jl.strict(() =>
+      jl.start(
+        async (run) => {
+          const handle = await run.call(probe);
+          return run.reveal(handle);
+        },
+        [],
+        { journal: jl.journal.memory() },
+      ),
+    );
+    expect(result.status, result.error).toBe("completed");
+    expect(result.value).toBe("ok");
+    expect(Worker).toBe(originalWorker);
   });
 
   test("refuses direct host DNS lookups and allows mediated lookups", async () => {
