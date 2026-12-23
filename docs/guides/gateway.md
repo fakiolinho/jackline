@@ -282,6 +282,7 @@ A parent agent can hand a narrowed, signed capability to another agent or servic
 secret_env = "JACKLINE_DELEGATION_SECRET"   # default
 token_ttl_seconds = 3600                    # longest token lifetime
 max_token_bytes = 16384
+receipt_ttl_seconds = 86400                 # default lifetime for completion receipts
 ```
 
 Mint a token with a gateway key (or narrow an existing capability by also sending it in `X-Jackline-Capability`):
@@ -301,7 +302,29 @@ The response contains a compact `jlcap1.<payload>.<signature>` token. The downst
 - **Federated journal lineage.** Every downstream journal call records `caller` (token issuer), `agent` (token subject), `parent_run`, `span_id`, `delegation_id`, `capability_expires_ms` and `delegation_labels` in its intent detail. `report --run` includes `caller`, `span_id` and `delegation_id`, and rolls child runs up under `parent_run`.
 - **Run binding and expiry.** A token with `run` must be used with that run id; conflicting `X-Jackline-Run` or key-run settings are refused. Expired, tampered, wrong-secret or out-of-scope capabilities are rejected before any budget or provider call.
 
-Tokens are HMAC-SHA256 protected with the shared secret; rotate the secret by issuing new tokens under a new value and keeping the old gateways on the old value until tokens expire. The gateway does not forward any `X-Jackline-*` headers upstream, including the capability header.
+Tokens are HMAC-SHA256 protected with the shared secret; rotate the secret by issuing new tokens under a new value and keeping the old gateways on the old value until tokens expire. The gateway does not forward any `X-Jackline-*` headers upstream, including the capability header and receipt headers.
+
+### Completion receipts for cross-service ordering
+
+A tool service can sign a completion receipt with the admin key, tied to a tool, run and correlation id:
+
+```bash
+curl -s http://127.0.0.1:8080/jackline/v1/admin/receipts \
+  -H "Authorization: Bearer $JACKLINE_ADMIN_KEY" \
+  -d '{"tool":"confirm_booking","run_id":"booking-run","correlation_id":"corr-1","issuer":"booking-service"}'
+```
+
+The response carries a `jlrct1.<payload>.<signature>` token. Downstream requests send one or more receipts in `X-Jackline-Receipts` (comma-separated) with `X-Jackline-Correlation-Id` when it isn't the run id. A policy tool rule can require them:
+
+```toml
+[policy.booking]
+allow_tools = ["confirm_booking", "cancel_booking"]
+
+[policy.booking.tool.cancel_booking]
+requires_receipts = ["confirm_booking"]
+```
+
+A call to `cancel_booking` is blocked with rule `receipt` unless a valid, unexpired receipt for `confirm_booking` exists for the same run and correlation id. Receipts are verified locally with the delegation secret; tampered or expired receipts are rejected with 403 before the provider is called. The journal records the request's `correlation_id` and the tools covered by valid `receipts`.
 
 ## Shadow mode, then enforce
 

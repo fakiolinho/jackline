@@ -67,6 +67,10 @@ struct RawToolRule {
     args: BTreeMap<String, RawArg>,
     /// This tool runs shell commands: read them (`crate::shell`).
     shell: Option<RawShell>,
+    /// Signed completion receipts for these tools must be present for a call
+    /// to this tool (for example `["confirm_booking"]` before `cancel_booking`).
+    #[serde(default)]
+    requires_receipts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -112,6 +116,7 @@ struct ToolRule {
     approve: bool,
     args: BTreeMap<String, ArgRule>,
     shell: Option<ShellRule>,
+    requires_receipts: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -210,12 +215,25 @@ impl Policy {
                     approve: matches!(r.otherwise, Otherwise::Approve),
                     args,
                     shell,
+                    requires_receipts: r.requires_receipts,
                 },
             );
         }
         for (label, tool) in &raw.no_flow {
             if label.is_empty() || tool.is_empty() {
                 bail!("policy {name}: no_flow entries are [label, tool]");
+            }
+        }
+        for (tool, rule) in &tools {
+            for needed in &rule.requires_receipts {
+                if needed.is_empty()
+                    || needed.len() > 128
+                    || needed.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    bail!(
+                        "policy {name}: tool {tool}: requires_receipts entry {needed:?} is invalid"
+                    );
+                }
             }
         }
         let allow: Option<HashSet<String>> = raw.allow_tools.map(|t| t.into_iter().collect());
@@ -349,6 +367,14 @@ impl Policy {
     /// The label a tool's results carry.
     pub fn output_label(&self, tool: &str) -> Option<&str> {
         self.tools.get(tool).and_then(|t| t.output_label.as_deref())
+    }
+
+    /// Signed completion receipts required before a tool may be called.
+    pub fn required_receipts(&self, tool: &str) -> &[String] {
+        self.tools
+            .get(tool)
+            .map(|t| t.requires_receipts.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Check one tool call. `arguments` is the JSON text the model produced.

@@ -22,6 +22,8 @@ use crate::scope::Scope;
 
 pub const TOKEN_PREFIX: &str = "jlcap1";
 pub const CAPABILITY_HEADER: &str = "x-jackline-capability";
+pub const RECEIPTS_HEADER: &str = "x-jackline-receipts";
+pub const RECEIPT_PREFIX: &str = "jlrct1";
 pub const MAX_IDENTITY_LEN: usize = 256;
 pub const MAX_LABEL_LEN: usize = 128;
 pub const MAX_LABELS: usize = 64;
@@ -109,6 +111,101 @@ fn clean_optional(value: &Option<String>, what: &str) -> Result<()> {
         if v.len() > MAX_IDENTITY_LEN || v.chars().any(char::is_control) {
             bail!("{what} is too long");
         }
+    }
+    Ok(())
+}
+
+/// The signed claims in a cross-service completion receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    #[serde(rename = "v")]
+    pub version: u8,
+    pub id: String,
+    /// The completed tool, for example `confirm_booking`.
+    pub tool: String,
+    /// The run this completion belongs to.
+    pub run_id: String,
+    /// Correlation id tying related services together (defaults to the run id).
+    pub correlation_id: String,
+    pub issuer: String,
+    pub completed_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+impl Receipt {
+    pub fn validate(&self) -> Result<()> {
+        if self.version != 1 {
+            bail!("unsupported receipt version {}", self.version);
+        }
+        if self.id.is_empty() || self.id.len() > 128 || self.id.chars().any(char::is_control) {
+            bail!("receipt id is empty or too long");
+        }
+        if self.tool.is_empty()
+            || self.tool.len() > 128
+            || self
+                .tool
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            bail!("receipt tool is empty or invalid");
+        }
+        clean_identity(&self.run_id, "receipt run_id")?;
+        clean_identity(&self.correlation_id, "receipt correlation_id")?;
+        clean_identity(&self.issuer, "receipt issuer")?;
+        if self.expires_at_ms <= self.completed_at_ms {
+            bail!("receipt expiry is before its completion time");
+        }
+        Ok(())
+    }
+}
+
+/// Sign a completion receipt, returning its compact wire form.
+pub fn sign_receipt(secret: &[u8], receipt: &Receipt) -> Result<String> {
+    receipt.validate()?;
+    let payload = serde_json::to_vec(receipt).context("can't serialize receipt")?;
+    let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
+    let signed = format!("{RECEIPT_PREFIX}.{body}");
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(signed.as_bytes());
+    let signature =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    Ok(format!("{signed}.{signature}"))
+}
+
+/// Verify a receipt's signature and claim shape.
+pub fn verify_receipt(secret: &[u8], wire: &str) -> Result<Receipt> {
+    let mut parts = wire.trim().split('.');
+    let (Some(prefix), Some(body), Some(sig_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        bail!("receipt must look like jlrct1.<payload>.<signature>");
+    };
+    if prefix != RECEIPT_PREFIX {
+        bail!("unsupported receipt prefix");
+    }
+    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .context("receipt signature isn't valid base64url")?;
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(format!("{prefix}.{body}").as_bytes());
+    mac.verify_slice(&sig)
+        .map_err(|_| anyhow::anyhow!("receipt signature is invalid"))?;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(body)
+        .context("receipt payload isn't valid base64url")?;
+    let receipt: Receipt =
+        serde_json::from_slice(&payload).context("receipt payload isn't a valid claim set")?;
+    receipt.validate()?;
+    Ok(receipt)
+}
+
+pub fn verify_receipt_time(receipt: &Receipt, now_ms: u64) -> Result<()> {
+    if now_ms.saturating_add(60_000) < receipt.completed_at_ms {
+        bail!("receipt was completed in the future");
+    }
+    if now_ms >= receipt.expires_at_ms {
+        bail!("receipt has expired");
     }
     Ok(())
 }
@@ -243,6 +340,30 @@ mod tests {
         assert!(verify_token(secret, &parts.join(".")).is_err());
         // A different secret can't verify it.
         assert!(verify_token(b"other secret", &wire).is_err());
+    }
+
+    #[test]
+    fn receipts_verify_and_reject_tampering() {
+        let receipt = Receipt {
+            version: 1,
+            id: "rcpt-1".into(),
+            tool: "confirm_booking".into(),
+            run_id: "run-1".into(),
+            correlation_id: "corr-1".into(),
+            issuer: "booking-service".into(),
+            completed_at_ms: 1_000,
+            expires_at_ms: 5_000,
+        };
+        let wire = sign_receipt(b"secret", &receipt).unwrap();
+        let parsed = verify_receipt(b"secret", &wire).unwrap();
+        assert_eq!(parsed.tool, "confirm_booking");
+        assert!(verify_receipt_time(&parsed, 2_000).is_ok());
+        assert!(verify_receipt_time(&parsed, 5_000).is_err());
+        assert!(verify_receipt(b"other", &wire).is_err());
+        let mut tampered = wire.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(verify_receipt(b"secret", &tampered).is_err());
     }
 
     #[test]

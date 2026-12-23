@@ -168,6 +168,9 @@ pub struct DelegationConfig {
     /// Largest capability header accepted, in bytes.
     #[serde(default = "default_delegation_max_bytes")]
     pub max_token_bytes: usize,
+    /// Default lifetime of issued completion receipts, in seconds.
+    #[serde(default = "default_receipt_ttl")]
+    pub receipt_ttl_seconds: u64,
 }
 
 fn default_delegation_secret_env() -> String {
@@ -178,6 +181,9 @@ fn default_delegation_ttl() -> u64 {
 }
 fn default_delegation_max_bytes() -> usize {
     16 * 1024
+}
+fn default_receipt_ttl() -> u64 {
+    86_400
 }
 
 /// The `[admin]` section: authentication for the controls API.
@@ -870,6 +876,9 @@ impl Config {
             }
             if d.max_token_bytes < 128 {
                 bail!("delegation.max_token_bytes must be at least 128");
+            }
+            if d.receipt_ttl_seconds == 0 {
+                bail!("delegation.receipt_ttl_seconds must be at least 1");
             }
         }
         let burn_rate_micros_per_minute = raw

@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 const KEY: &str = "gw-key";
 const PROVIDER_KEY: &str = "sk-provider";
 const SECRET: &str = "delegation-test-secret";
+const ADMIN_KEY: &str = "admin-key";
 
 type Log = Arc<Mutex<Vec<Value>>>;
 
@@ -99,10 +100,11 @@ async fn setup(name: &str, policy: &str) -> Env {
         "#,
         journal.display(),
     );
-    let app = App::with_scoped_keys_and_delegation(
+    let app = App::with_scoped_keys_admin_and_delegation(
         Config::parse(&text).unwrap(),
         PROVIDER_KEY,
         &[(KEY, Some("platform/org:1"), None)],
+        ADMIN_KEY,
         SECRET,
     )
     .await
@@ -134,6 +136,19 @@ impl Env {
             req = req.header(*k, *v);
         }
         req.send().await.unwrap()
+    }
+
+    async fn issue_receipt(&self, body: Value) -> reqwest::Response {
+        self.client
+            .post(format!(
+                "http://{}/jackline/v1/admin/receipts",
+                self.gateway
+            ))
+            .bearer_auth(ADMIN_KEY)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
     }
 
     fn post(
@@ -460,4 +475,93 @@ requires_trusted = true
     let detail: Value = serde_json::from_str(rows[0].tool_detail.as_deref().unwrap()).unwrap();
     assert_eq!(detail[0]["rule"], "requires_trusted");
     assert_eq!(detail[0]["blocked"], true);
+}
+
+#[tokio::test]
+async fn completion_receipts_gate_follow_up_tools() {
+    let policy = r#"
+default_policy = "booking"
+[policy.booking]
+allow_tools = ["confirm_booking", "cancel_booking"]
+refusal_text = "JACKLINE BLOCKED {tool}"
+[policy.booking.tool.cancel_booking]
+requires_receipts = ["confirm_booking"]
+"#;
+    let env = setup("receipts", policy).await;
+    let issued = env
+        .issue_receipt(json!({
+            "tool": "confirm_booking",
+            "run_id": "booking-run",
+            "correlation_id": "corr-1",
+            "issuer": "booking-service"
+        }))
+        .await;
+    assert_eq!(issued.status(), 200);
+    let receipt: Value = issued.json().await.unwrap();
+    assert_eq!(receipt["tool"], "confirm_booking");
+    assert_eq!(receipt["run_id"], "booking-run");
+    assert_eq!(receipt["correlation_id"], "corr-1");
+    let token = receipt["token"].as_str().unwrap().to_string();
+
+    let cancel = json!({
+        "model": "gpt-test",
+        "stream": false,
+        "max_output_tokens": 100,
+        "tools": [{"type": "function", "name": "cancel_booking", "parameters": {"type": "object"}}],
+        "input": "cancel it"
+    });
+    let call = |receipt_header: Option<&str>, correlation: Option<&str>, run: &str| {
+        let mut req = env.post(cancel.clone(), "platform/org:1/team:2", run, None);
+        if let Some(r) = receipt_header {
+            req = req.header("x-jackline-receipts", r);
+        }
+        if let Some(c) = correlation {
+            req = req.header("x-jackline-correlation-id", c);
+        }
+        req.send()
+    };
+
+    // Without a receipt the follow-up tool is blocked.
+    let r = call(None, Some("corr-1"), "booking-run").await.unwrap();
+    assert_eq!(r.status(), 200);
+    let text = String::from_utf8_lossy(&r.bytes().await.unwrap()).into_owned();
+    assert!(text.contains("JACKLINE BLOCKED cancel_booking"), "{text}");
+    let rows = wait_finished(&env, 1).await;
+    let detail: Value = serde_json::from_str(rows[0].tool_detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail[0]["rule"], "receipt");
+    assert_eq!(detail[0]["blocked"], true);
+
+    // A receipt for another run doesn't satisfy it.
+    let r = call(Some(&token), Some("corr-1"), "other-run")
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let text = String::from_utf8_lossy(&r.bytes().await.unwrap()).into_owned();
+    assert!(text.contains("JACKLINE BLOCKED cancel_booking"), "{text}");
+
+    // The matching signed receipt releases the call; the journal records it.
+    let r = call(Some(&token), Some("corr-1"), "booking-run")
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let text = String::from_utf8_lossy(&r.bytes().await.unwrap()).into_owned();
+    assert!(text.contains("cancel_booking"), "{text}");
+    assert!(!text.contains("JACKLINE BLOCKED cancel_booking"), "{text}");
+    let rows = wait_finished(&env, 3).await;
+    let last_detail: Value = serde_json::from_str(rows[2].detail.as_deref().unwrap()).unwrap();
+    assert_eq!(last_detail["correlation_id"], "corr-1");
+    assert_eq!(last_detail["receipts"], json!(["confirm_booking"]));
+
+    // A tampered receipt is rejected before reaching the provider.
+    let mut tampered = token.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    let r = call(Some(&tampered), Some("corr-1"), "booking-run")
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "invalid_receipt"
+    );
 }

@@ -102,6 +102,7 @@ pub(crate) struct DelegationRuntime {
     pub secret: Vec<u8>,
     pub ttl_seconds: u64,
     pub max_token_bytes: usize,
+    pub receipt_ttl_seconds: u64,
 }
 
 fn key_id_for(hash: &blake3::Hash) -> String {
@@ -446,6 +447,7 @@ impl App {
                     secret: secret.into_bytes(),
                     ttl_seconds: d.token_ttl_seconds,
                     max_token_bytes: d.max_token_bytes,
+                    receipt_ttl_seconds: d.receipt_ttl_seconds,
                 })
             }
             None => None,
@@ -602,6 +604,38 @@ impl App {
             None,
             map,
             None,
+            Some(delegation_secret.to_string()),
+        )
+        .await
+    }
+
+    /// Like `with_scoped_keys_and_delegation`, with an admin key too.
+    pub async fn with_scoped_keys_admin_and_delegation(
+        config: Config,
+        upstream_key: &str,
+        keys: &[(&str, Option<&str>, Option<&str>)],
+        admin_key: &str,
+        delegation_secret: &str,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mut map = HashMap::new();
+        for (k, scope, run) in keys {
+            let hash = blake3::hash(k.as_bytes());
+            map.insert(
+                hash,
+                KeyScope {
+                    key_id: key_id_for(&hash),
+                    scope: scope.map(Scope::parse).transpose()?,
+                    run: run.map(str::to_string),
+                },
+            );
+        }
+        let admin = Some(blake3::hash(admin_key.as_bytes()));
+        Self::build(
+            config,
+            upstream_key.to_string(),
+            None,
+            map,
+            admin,
             Some(delegation_secret.to_string()),
         )
         .await
@@ -850,6 +884,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/metrics", get(metrics))
         .route("/jackline/v1/endorse", axum::routing::post(endorse))
         .route("/jackline/v1/delegate", axum::routing::post(delegate))
+        .route(
+            "/jackline/v1/admin/receipts",
+            axum::routing::post(admin_issue_receipt),
+        )
         .route("/jackline/v1/budget", get(budget_left))
         .route("/jackline/v1/admin/status", get(admin_status))
         .route(
@@ -1652,6 +1690,187 @@ async fn delegate(State(app): State<Arc<App>>, req: Request) -> Response {
     .into_response()
 }
 
+/// `POST /jackline/v1/admin/receipts`: a trusted tool service (or an operator
+/// with the admin key) signs a completion receipt that downstream gateways can
+/// require before a follow-up tool call.
+async fn admin_issue_receipt(State(app): State<Arc<App>>, req: Request) -> Response {
+    let endpoint = Endpoint::Other;
+    let headers = req.headers().clone();
+    if let Err(resp) = app.admin_authorized(&headers) {
+        return resp;
+    }
+    let Some(runtime) = app.delegation.clone() else {
+        return api_error(
+            endpoint,
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "delegation_disabled",
+            "Jackline gateway: delegation is not configured.",
+            Value::Null,
+        );
+    };
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_receipt",
+                "Jackline gateway: receipt request body is too large.",
+                Value::Null,
+            )
+        }
+    };
+    let v: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_receipt",
+                "Jackline gateway: send a JSON object with tool and run_id.",
+                Value::Null,
+            )
+        }
+    };
+    let tool = match v.get("tool").and_then(Value::as_str) {
+        Some(t)
+            if !t.is_empty()
+                && t.len() <= 128
+                && !t.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+        {
+            t.to_string()
+        }
+        _ => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_receipt",
+                "Jackline gateway: receipt needs a valid tool name.",
+                Value::Null,
+            )
+        }
+    };
+    let run_id = match json_optional_str(&v, "run_id", crate::federation::MAX_IDENTITY_LEN) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_receipt",
+                "Jackline gateway: receipt needs a run_id.",
+                Value::Null,
+            )
+        }
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_receipt",
+                &format!("Jackline gateway: {e}."),
+                Value::Null,
+            )
+        }
+    };
+    let correlation_id =
+        match json_optional_str(&v, "correlation_id", crate::federation::MAX_IDENTITY_LEN) {
+            Ok(Some(c)) => c,
+            Ok(None) => run_id.clone(),
+            Err(e) => {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_receipt",
+                    &format!("Jackline gateway: {e}."),
+                    Value::Null,
+                )
+            }
+        };
+    let issuer = match json_optional_str(&v, "issuer", crate::federation::MAX_IDENTITY_LEN) {
+        Ok(Some(i)) => i,
+        Ok(None) => header(&headers, "x-jackline-agent")
+            .filter(|s| s.len() <= crate::federation::MAX_IDENTITY_LEN)
+            .unwrap_or("admin")
+            .to_string(),
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_receipt",
+                &format!("Jackline gateway: {e}."),
+                Value::Null,
+            )
+        }
+    };
+    let ttl_seconds = match v.get("ttl_seconds") {
+        None | Some(Value::Null) => runtime.receipt_ttl_seconds,
+        Some(n) => match n.as_u64() {
+            Some(n) if n > 0 && n <= runtime.receipt_ttl_seconds => n,
+            _ => {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_receipt",
+                    &format!(
+                        "Jackline gateway: ttl_seconds must be between 1 and {}.",
+                        runtime.receipt_ttl_seconds
+                    ),
+                    Value::Null,
+                )
+            }
+        },
+    };
+    let now = now_ms();
+    let nonce = app.run_counter.fetch_add(1, Ordering::Relaxed);
+    let id = format!(
+        "rcpt-{}",
+        &blake3::hash(format!("{}:{}:{}", now, std::process::id(), nonce).as_bytes()).to_hex()
+            [..20]
+    );
+    let receipt = crate::federation::Receipt {
+        version: 1,
+        id,
+        tool,
+        run_id,
+        correlation_id,
+        issuer,
+        completed_at_ms: now,
+        expires_at_ms: now.saturating_add(ttl_seconds.saturating_mul(1000)),
+    };
+    let wire = match crate::federation::sign_receipt(&runtime.secret, &receipt) {
+        Ok(w) => w,
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "signing_failed",
+                &format!("Jackline gateway: can't sign receipt: {e}"),
+                Value::Null,
+            )
+        }
+    };
+    axum::Json(json!({
+        "token": wire,
+        "id": receipt.id,
+        "tool": receipt.tool,
+        "run_id": receipt.run_id,
+        "correlation_id": receipt.correlation_id,
+        "issuer": receipt.issuer,
+        "completed_at_ms": receipt.completed_at_ms,
+        "expires_at_ms": receipt.expires_at_ms,
+    }))
+    .into_response()
+}
+
 /// `GET /jackline/v1/budget?scope=...&run=...`: what the scope path (and the
 /// run, for `seconds` limits) has left, for harnesses that can't read
 /// response headers. Asking doesn't start a run's clock.
@@ -2061,6 +2280,61 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         (_, None, Some(r)) => r.clone(),
         _ => app.new_run_id(),
     };
+    let correlation_header = match header(&parts.headers, "x-jackline-correlation-id") {
+        Some(c) if c.len() <= 256 && !c.chars().any(char::is_control) => Some(c.to_string()),
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_correlation",
+                "Jackline gateway: X-Jackline-Correlation-Id must be at most 256 characters.",
+                Value::Null,
+            )
+        }
+        None => None,
+    };
+    let correlation_id = correlation_header.clone().unwrap_or_else(|| run_id.clone());
+    let mut receipt_tools = std::collections::BTreeSet::new();
+    if let Some(raw) = header(&parts.headers, crate::federation::RECEIPTS_HEADER) {
+        let Some(runtime) = &app.delegation else {
+            return capability_error(
+                endpoint,
+                "delegation_disabled",
+                "this gateway has no [delegation] secret configured, so receipts are disabled."
+                    .into(),
+            );
+        };
+        if raw.len() > runtime.max_token_bytes.saturating_mul(8) {
+            return capability_error(
+                endpoint,
+                "invalid_receipt",
+                "the receipts header is too large.".into(),
+            );
+        }
+        for wire in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let receipt = match crate::federation::verify_receipt(&runtime.secret, wire) {
+                Ok(r) => r,
+                Err(e) => {
+                    return capability_error(
+                        endpoint,
+                        "invalid_receipt",
+                        format!("invalid completion receipt: {e}"),
+                    )
+                }
+            };
+            if let Err(e) = crate::federation::verify_receipt_time(&receipt, started_ms) {
+                return capability_error(
+                    endpoint,
+                    "expired_receipt",
+                    format!("receipt rejected: {e}"),
+                );
+            }
+            if receipt.run_id == run_id && receipt.correlation_id == correlation_id {
+                receipt_tools.insert(receipt.tool);
+            }
+        }
+    }
     // Optional multi-agent metadata; both are recorded in the call detail and
     // verified by the hash chain with the rest of the journal entry. A signed
     // capability's claims take precedence over unsigned headers.
@@ -2170,6 +2444,12 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     if let Some(cap) = &capability {
         detail.insert("capability_expires_ms".into(), json!(cap.expires_at_ms));
+    }
+    if let Some(correlation) = &correlation_header {
+        detail.insert("correlation_id".into(), json!(correlation));
+    }
+    if !receipt_tools.is_empty() {
+        detail.insert("receipts".into(), json!(receipt_tools));
     }
     // Responses API stored continuations: the provider keeps the earlier
     // input and output items, so resolve the previous response from the
@@ -3168,7 +3448,8 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                     &run_id,
                     &scope.as_string(),
                     Some(&key_id),
-                ),
+                )
+                .with_receipts(receipt_tools.clone()),
             );
         }
     }
