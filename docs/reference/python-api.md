@@ -375,6 +375,27 @@ Message builders for `run.llm`. `content` may be a string, a handle or a list of
 
 ---
 
+### `jl.strict`
+
+```python
+with jl.strict():          # mode="refuse" by default
+    ...
+with jl.strict("warn"):
+    ...
+```
+
+A best-effort runtime guard against unmediated network calls from Python host
+code. While active, `socket.socket.connect` and `connect_ex` for IPv4/IPv6 are
+patched: outside a Jackline-mediated effect (a tool call, model adapter,
+approver or reconciler) they raise `jl.UnmediatedCall` in `"refuse"` mode or
+emit `jl.UnmediatedCallWarning` in `"warn"` mode. Connections made inside a
+mediated tool or model adapter are allowed. Nested contexts work (refuse wins);
+socket methods are restored when the outermost context exits.
+
+It cannot see subprocesses, native/extension code, already-open sockets, UDP
+`sendto`, or TypeScript code. Use it as a warning rail alongside
+`jackline check` and a sandbox, not as the only control.
+
 ## Values and labels
 
 ### `jl.Handle`

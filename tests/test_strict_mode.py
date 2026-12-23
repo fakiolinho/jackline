@@ -1,0 +1,120 @@
+"""Best-effort strict mode: direct host sockets are refused or warned, while
+sockets inside Jackline-mediated tools and model adapters still work."""
+
+from __future__ import annotations
+
+import socket
+
+import pytest
+
+import jackline as jl
+
+
+def _listener() -> tuple[socket.socket, int]:
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+    return server, server.getsockname()[1]
+
+
+def _closed_port() -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def test_strict_refuses_unmediated_socket_connections():
+    original = socket.socket.connect
+    with pytest.raises(jl.UnmediatedCall, match="unmediated network connection"):
+        with jl.strict():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.connect(("127.0.0.1", 1))
+            finally:
+                sock.close()
+    assert socket.socket.connect is original
+
+
+def test_strict_warn_mode_warns_but_does_not_replace_the_socket_error():
+    port = _closed_port()
+    with pytest.warns(jl.UnmediatedCallWarning, match="unmediated network connection"):
+        with jl.strict("warn"):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(0.2)
+            try:
+                with pytest.raises(OSError) as info:
+                    sock.connect(("127.0.0.1", port))
+                assert not isinstance(info.value, jl.UnmediatedCall)
+            finally:
+                sock.close()
+
+
+def test_nested_strict_contexts_use_the_strongest_mode_and_restore():
+    port = _closed_port()
+    original = socket.socket.connect
+    with jl.strict("warn"):
+        with pytest.raises(jl.UnmediatedCall):
+            with jl.strict():
+                socket.socket().connect(("127.0.0.1", port))
+        # The outer warn context is active again.
+        sock = socket.socket()
+        sock.settimeout(0.2)
+        try:
+            with pytest.warns(jl.UnmediatedCallWarning):
+                with pytest.raises(OSError):
+                    sock.connect(("127.0.0.1", port))
+        finally:
+            sock.close()
+    assert socket.socket.connect is original
+    with pytest.raises(ValueError):
+        with jl.strict("nope"):  # type: ignore[arg-type]
+            pass
+
+
+async def test_a_tool_inside_strict_mode_can_connect():
+    server, port = _listener()
+    try:
+
+        @jl.tool(effect="read_only")
+        def connect_tool():
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return "connected"
+
+        async def agent(run: jl.Run):
+            handle = await run.call(connect_tool)
+            return run.reveal(handle)
+
+        with jl.strict():
+            result = await jl.start(agent, journal=jl.journal.memory())
+        assert result.status == "completed", result.error
+        assert result.value == "connected"
+    finally:
+        server.close()
+
+
+async def test_a_model_adapter_inside_strict_mode_can_connect():
+    server, port = _listener()
+    try:
+
+        class NetModel(jl.Model):
+            target = "test:net"
+            mocked = False
+            price_key = None
+
+            async def execute(self, request):
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    pass
+                return {"text": "ok", "stop_reason": "end_turn", "model": "test", "usage": {}}
+
+        async def agent(run: jl.Run):
+            reply = await run.llm(NetModel(), [jl.user("hi")])
+            return run.reveal(reply)["text"]
+
+        with jl.strict():
+            result = await jl.start(agent, journal=jl.journal.memory())
+        assert result.status == "completed", result.error
+        assert result.value == "ok"
+    finally:
+        server.close()

@@ -26,6 +26,7 @@ from . import _jackline
 from .approvals import ApprovalRequest, Approver, Receipt, _ask
 from .errors import DeadlineExceeded, Divergence, EffectFailed, HandleMisuse, Refused, StepLimit, refused_error
 from .policy import LabelSpec, Policy, readers
+from .strict import mediated_effect
 
 EffectClass = Literal["read_only", "idempotent", "irreversible"]
 T = TypeVar("T")
@@ -506,7 +507,11 @@ class Run:
     ) -> Handle:
         inputs = list(inputs or [])
         args = _to_data(args, self, inputs)
-        cost_req = await cost() if (cost is not None and self.mode != "replay") else None
+        if cost is not None and self.mode != "replay":
+            with mediated_effect():
+                cost_req = await cost()
+        else:
+            cost_req = None
         proposal = self._kernel.propose(
             self._key,
             self._path(),
@@ -533,11 +538,12 @@ class Run:
         deadline = proposal.get("deadline_ms")
         timer: asyncio.Timeout | None = None
         try:
-            if deadline is None:
-                result = await execute(ctx)
-            else:
-                async with asyncio.timeout(max(0.0, (deadline - _now_ms()) / 1000)) as timer:
+            with mediated_effect():
+                if deadline is None:
                     result = await execute(ctx)
+                else:
+                    async with asyncio.timeout(max(0.0, (deadline - _now_ms()) / 1000)) as timer:
+                        result = await execute(ctx)
         except TimeoutError as exc:
             if timer is None or not timer.expired():
                 # The tool's own TimeoutError, not the run's deadline.
@@ -561,7 +567,8 @@ class Run:
                 req = ApprovalRequest._from_kernel(proposal["request"])
                 if self.mode == "replay" or self._approver is None:
                     raise _Paused(req)
-                decision = await _ask(self._approver, req)
+                with mediated_effect():
+                    decision = await _ask(self._approver, req)
                 if decision.kind == "pause":
                     raise _Paused(req)
                 proposal = self._kernel.decide(
@@ -570,8 +577,9 @@ class Run:
             elif status == "in_doubt":
                 receipt: Receipt | None = None
                 if reconcile is not None:
-                    r = reconcile(dict(proposal["args"]), proposal["idempotency_key"])
-                    receipt = await r if inspect.isawaitable(r) else r
+                    with mediated_effect():
+                        r = reconcile(dict(proposal["args"]), proposal["idempotency_key"])
+                        receipt = await r if inspect.isawaitable(r) else r
                 if receipt is None or receipt.kind == "unknown":
                     raise _InDoubt(dict(proposal))
                 value = _to_data(receipt.value, self) if receipt.kind == "committed" else None

@@ -23,6 +23,7 @@ Exception
     │   ├── ApprovalExpired
     │   └── EndorsementFailed
     ├── EffectFailed                  # a model or tool raised
+    ├── UnmediatedCall                # strict mode refused a direct host socket
     ├── HandleMisuse                  # also a TypeError
     ├── StepLimit
     ├── Divergence
@@ -254,6 +255,13 @@ TypeError at root#0: can't record a value of type object; return plain data, a p
 ```
 
 **Handling.** Branch on `error_type`, not on `__cause__`, so the code behaves the same in replay. `run.agent` tells the model only `The tool failed (<error_type>).`, because the message may contain outside content.
+
+### `UnmediatedCall`
+
+Raised by `with jl.strict():` (or `jl.strict("refuse")`) when host code outside a
+Jackline-mediated effect opens an IPv4/IPv6 socket. `jl.strict("warn")` emits
+`UnmediatedCallWarning` (a `UserWarning`) instead and lets the operation
+continue. Call the service through a tool or model adapter instead.
 
 ### `HandleMisuse`
 

@@ -82,6 +82,7 @@ from .policy import (
     trusted,
     untrusted,
 )
+from .strict import UnmediatedCall, UnmediatedCallWarning, strict
 
 __all__ = [
     "ApprovalDenied",
@@ -119,6 +120,8 @@ __all__ = [
     "StepLimit",
     "SubRun",
     "Tool",
+    "UnmediatedCall",
+    "UnmediatedCallWarning",
     "__version__",
     "approvals",
     "approve",
@@ -147,6 +150,7 @@ __all__ = [
     "resume",
     "simulate",
     "start",
+    "strict",
     "system",
     "tool",
     "trusted",
