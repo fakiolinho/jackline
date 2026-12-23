@@ -1,16 +1,19 @@
 """Best-effort runtime guard against unmediated network and subprocess calls.
 
 ``jl.strict()`` patches ``socket.socket.connect``/``connect_ex``/``sendto``/
-``sendmsg``, ``subprocess.Popen`` and ``os.system`` while it is active. Network
-connections and subprocess launches during a Jackline-mediated effect (a tool,
-model adapter, approver or reconciler) are allowed; ones opened by host code
-outside one are refused or warned about. It is best-effort: native extensions,
-already-open sockets/handles, threads that don't inherit the context and
-non-Python code are not intercepted. Use a sandbox for hard isolation.
+``sendmsg``, name resolution (``getaddrinfo``/``gethostbyname*``/
+``gethostbyaddr``), ``subprocess.Popen`` and ``os.system`` while it is active.
+Network connections, DNS lookups and subprocess launches during a
+Jackline-mediated effect (a tool, model adapter, approver or reconciler) are
+allowed; ones made by host code outside one are refused or warned about. It
+is best-effort: native extensions, already-open sockets/handles, threads that
+don't inherit the context and non-Python code are not intercepted. Use a
+sandbox for hard isolation.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import os
@@ -36,6 +39,11 @@ _orig_connect = None
 _orig_connect_ex = None
 _orig_sendto = None
 _orig_sendmsg = None
+_orig_getaddrinfo = None
+_orig_gethostbyname = None
+_orig_gethostbyname_ex = None
+_orig_gethostbyaddr = None
+_orig_run_in_executor = None
 _orig_popen_init = None
 _orig_os_system = None
 
@@ -63,13 +71,19 @@ def _check(what: str) -> None:
 
 def _install() -> None:
     global _installed, _orig_connect, _orig_connect_ex, _orig_sendto, _orig_sendmsg
-    global _orig_popen_init, _orig_os_system
+    global _orig_getaddrinfo, _orig_gethostbyname, _orig_gethostbyname_ex, _orig_gethostbyaddr
+    global _orig_run_in_executor, _orig_popen_init, _orig_os_system
     if _installed:
         return
     _orig_connect = socket.socket.connect
     _orig_connect_ex = socket.socket.connect_ex
     _orig_sendto = socket.socket.sendto
     _orig_sendmsg = socket.socket.sendmsg
+    _orig_getaddrinfo = socket.getaddrinfo
+    _orig_gethostbyname = socket.gethostbyname
+    _orig_gethostbyname_ex = socket.gethostbyname_ex
+    _orig_gethostbyaddr = socket.gethostbyaddr
+    _orig_run_in_executor = asyncio.BaseEventLoop.run_in_executor
     _orig_popen_init = subprocess.Popen.__init__
     _orig_os_system = os.system
 
@@ -97,6 +111,40 @@ def _install() -> None:
         assert _orig_sendmsg is not None
         return _orig_sendmsg(self, buffers, *args)
 
+    def getaddrinfo(host: object, port: object, *args: object, **kwargs: object) -> object:
+        _check("DNS lookup")
+        assert _orig_getaddrinfo is not None
+        return _orig_getaddrinfo(host, port, *args, **kwargs)
+
+    def gethostbyname(host: str) -> str:
+        _check("DNS lookup")
+        assert _orig_gethostbyname is not None
+        return _orig_gethostbyname(host)
+
+    def gethostbyname_ex(host: str) -> tuple[str, list[str], list[str]]:
+        _check("DNS lookup")
+        assert _orig_gethostbyname_ex is not None
+        return _orig_gethostbyname_ex(host)
+
+    def gethostbyaddr(host: str) -> tuple[str, list[str], list[str]]:
+        _check("DNS lookup")
+        assert _orig_gethostbyaddr is not None
+        return _orig_gethostbyaddr(host)
+
+    def run_in_executor(
+        self: asyncio.BaseEventLoop, executor: object, func: object, *args: object, **kwargs: object
+    ) -> object:
+        # asyncio's getaddrinfo runs in the default executor; copy the context
+        # so mediated effects stay mediated inside it (and host lookups stay
+        # unmediated).
+        assert _orig_run_in_executor is not None
+        ctx = contextvars.copy_context()
+
+        def run(*a: object, **kw: object) -> object:
+            return ctx.run(func, *a, **kw)  # type: ignore[arg-type]
+
+        return _orig_run_in_executor(self, executor, run, *args, **kwargs)
+
     def popen_init(self: subprocess.Popen[object], *args: object, **kwargs: object) -> None:
         _check("subprocess")
         assert _orig_popen_init is not None
@@ -111,6 +159,11 @@ def _install() -> None:
     socket.socket.connect_ex = connect_ex  # type: ignore[method-assign]
     socket.socket.sendto = sendto  # type: ignore[method-assign]
     socket.socket.sendmsg = sendmsg  # type: ignore[method-assign]
+    socket.getaddrinfo = getaddrinfo  # type: ignore[assignment]
+    socket.gethostbyname = gethostbyname
+    socket.gethostbyname_ex = gethostbyname_ex
+    socket.gethostbyaddr = gethostbyaddr
+    asyncio.BaseEventLoop.run_in_executor = run_in_executor  # type: ignore[method-assign]
     subprocess.Popen.__init__ = popen_init  # type: ignore[method-assign]
     os.system = os_system  # type: ignore[assignment]
     _installed = True
@@ -118,7 +171,8 @@ def _install() -> None:
 
 def _uninstall() -> None:
     global _installed, _orig_connect, _orig_connect_ex, _orig_sendto, _orig_sendmsg
-    global _orig_popen_init, _orig_os_system
+    global _orig_getaddrinfo, _orig_gethostbyname, _orig_gethostbyname_ex, _orig_gethostbyaddr
+    global _orig_run_in_executor, _orig_popen_init, _orig_os_system
     if not _installed:
         return
     if _orig_connect is not None:
@@ -129,6 +183,16 @@ def _uninstall() -> None:
         socket.socket.sendto = _orig_sendto  # type: ignore[method-assign]
     if _orig_sendmsg is not None:
         socket.socket.sendmsg = _orig_sendmsg  # type: ignore[method-assign]
+    if _orig_getaddrinfo is not None:
+        socket.getaddrinfo = _orig_getaddrinfo  # type: ignore[assignment]
+    if _orig_gethostbyname is not None:
+        socket.gethostbyname = _orig_gethostbyname
+    if _orig_gethostbyname_ex is not None:
+        socket.gethostbyname_ex = _orig_gethostbyname_ex
+    if _orig_gethostbyaddr is not None:
+        socket.gethostbyaddr = _orig_gethostbyaddr
+    if _orig_run_in_executor is not None:
+        asyncio.BaseEventLoop.run_in_executor = _orig_run_in_executor  # type: ignore[method-assign]
     if _orig_popen_init is not None:
         subprocess.Popen.__init__ = _orig_popen_init  # type: ignore[method-assign]
     if _orig_os_system is not None:
@@ -137,6 +201,11 @@ def _uninstall() -> None:
     _orig_connect_ex = None
     _orig_sendto = None
     _orig_sendmsg = None
+    _orig_getaddrinfo = None
+    _orig_gethostbyname = None
+    _orig_gethostbyname_ex = None
+    _orig_gethostbyaddr = None
+    _orig_run_in_executor = None
     _orig_popen_init = None
     _orig_os_system = None
     _installed = False

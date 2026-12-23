@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import * as dgram from "node:dgram";
+import * as dns from "node:dns";
 import * as http from "node:http";
 import * as net from "node:net";
 
@@ -219,6 +220,31 @@ describe("strict mode", () => {
     } finally {
       receiver.close();
     }
+  });
+
+  test("refuses direct host DNS lookups and allows mediated lookups", async () => {
+    expect(() =>
+      jl.strict(() => {
+        dns.lookup("localhost", () => {});
+      }),
+    ).toThrow(jl.UnmediatedCall);
+    expect(() => jl.strict(() => dns.promises.lookup("localhost"))).toThrow(jl.UnmediatedCall);
+    const probe = jl.tool({ name: "probe_dns", effect: "read_only" }, async () => {
+      const result = await dns.promises.lookup("localhost");
+      return result.address;
+    });
+    const result = await jl.strict(() =>
+      jl.start(
+        async (run) => {
+          const handle = await run.call(probe);
+          return run.reveal(handle);
+        },
+        [],
+        { journal: jl.journal.memory() },
+      ),
+    );
+    expect(result.status, result.error).toBe("completed");
+    expect(typeof result.value).toBe("string");
   });
 
   test("a tool can connect while strict mode is active", async () => {

@@ -207,7 +207,7 @@ async def test_strict_refuses_urllib_on_the_host_and_allows_a_tool():
     thread.start()
     url = f"http://127.0.0.1:{server.server_address[1]}/"
     try:
-        with pytest.raises(jl.UnmediatedCall, match="unmediated network connection"):
+        with pytest.raises(jl.UnmediatedCall, match="unmediated "):
             with jl.strict():
                 urllib.request.urlopen(url)
 
@@ -227,3 +227,49 @@ async def test_strict_refuses_urllib_on_the_host_and_allows_a_tool():
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_strict_refuses_unmediated_dns_lookups():
+    with pytest.raises(jl.UnmediatedCall, match="unmediated DNS lookup"):
+        with jl.strict():
+            socket.getaddrinfo("localhost", 80)
+    with pytest.raises(jl.UnmediatedCall, match="unmediated DNS lookup"):
+        with jl.strict():
+            socket.gethostbyname("localhost")
+
+
+async def test_async_mediated_tool_can_resolve_and_connect_under_strict_mode():
+    import asyncio
+
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        writer.write(b"ok")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+
+        @jl.tool(effect="read_only")
+        async def async_tool():
+            reader, writer = await asyncio.open_connection("localhost", port)
+            data = await reader.readexactly(2)
+            writer.close()
+            await writer.wait_closed()
+            return data.decode()
+
+        async def agent(run: jl.Run):
+            return run.reveal(await run.call(async_tool))
+
+        with jl.strict():
+            result = await jl.start(agent, journal=jl.journal.memory())
+        assert result.status == "completed", result.error
+        assert result.value == "ok"
+
+        # Host async connections are refused, including their DNS lookup.
+        with pytest.raises(jl.UnmediatedCall):
+            with jl.strict():
+                await asyncio.open_connection("localhost", port)
+    finally:
+        server.close()
+        await server.wait_closed()

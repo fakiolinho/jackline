@@ -5,10 +5,11 @@
  * spawns while it is active. Connections and subprocesses opened during a
  * Jackline-mediated effect (a tool, model adapter, approver or reconciler) are
  * allowed; ones opened by host code outside one are refused or warned about.
- * UDP sends (`dgram.Socket.prototype.send`) are guarded too. Worker threads
- * (which don't inherit the async context), native code, Unix domain sockets
- * and already-open sockets are not intercepted. Use a sandbox for hard
- * isolation.
+ * UDP sends (`dgram.Socket.prototype.send`) and DNS lookups (`dns.lookup` and
+ * the `dns.resolve*`/`reverse` functions plus `dns.promises`) are guarded too.
+ * Worker threads (which don't inherit the async context), native code, Unix
+ * domain sockets and already-open sockets are not intercepted. Use a sandbox
+ * for hard isolation.
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -30,6 +31,8 @@ let savedConnect: PropertyDescriptor | undefined;
 let savedSpawn: PropertyDescriptor | undefined;
 let savedDgramSend: PropertyDescriptor | undefined;
 let savedFetch: PropertyDescriptor | undefined;
+let savedDns: Record<string, unknown> | undefined;
+let savedDnsPromises: Record<string, unknown> | undefined;
 let savedSync: Record<string, unknown> | undefined;
 
 /** Internal: mark the current async context as inside a mediated effect. */
@@ -88,6 +91,50 @@ function install(): void {
   }
 
   const require = createRequire(import.meta.url);
+  const dns = require("node:dns") as Record<string, AnyFn> & {
+    promises?: Record<string, AnyFn>;
+  };
+  const dnsNames = [
+    "lookup",
+    "lookupService",
+    "resolve",
+    "resolve4",
+    "resolve6",
+    "resolveAny",
+    "resolveCname",
+    "resolveMx",
+    "resolveNs",
+    "resolveTxt",
+    "resolveSrv",
+    "resolvePtr",
+    "resolveNaptr",
+    "resolveSoa",
+    "resolveCaa",
+    "reverse",
+  ];
+  savedDns = {};
+  for (const name of dnsNames) {
+    const originalFn = dns[name];
+    if (typeof originalFn !== "function") continue;
+    savedDns[name] = originalFn;
+    dns[name] = function (this: unknown, ...args: unknown[]): unknown {
+      check("DNS lookup");
+      return originalFn.apply(this, args);
+    };
+  }
+  if (dns.promises !== undefined) {
+    savedDnsPromises = {};
+    for (const name of dnsNames) {
+      const originalFn = dns.promises[name];
+      if (typeof originalFn !== "function") continue;
+      savedDnsPromises[name] = originalFn;
+      dns.promises[name] = function (this: unknown, ...args: unknown[]): unknown {
+        check("DNS lookup");
+        return originalFn.apply(this, args);
+      };
+    }
+  }
+
   const dgram = require("node:dgram") as {
     Socket?: { prototype: Record<string, unknown> };
   };
@@ -146,6 +193,18 @@ function uninstall(): void {
   if (savedFetch !== undefined) {
     Object.defineProperty(globalThis, "fetch", savedFetch);
     savedFetch = undefined;
+  }
+  if (savedDns !== undefined || savedDnsPromises !== undefined) {
+    const require = createRequire(import.meta.url);
+    const dns = require("node:dns") as Record<string, unknown> & {
+      promises?: Record<string, unknown>;
+    };
+    for (const [name, fn] of Object.entries(savedDns ?? {})) dns[name] = fn;
+    if (dns.promises !== undefined) {
+      for (const [name, fn] of Object.entries(savedDnsPromises ?? {})) dns.promises[name] = fn;
+    }
+    savedDns = undefined;
+    savedDnsPromises = undefined;
   }
   if (savedDgramSend !== undefined) {
     const require = createRequire(import.meta.url);

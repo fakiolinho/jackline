@@ -213,10 +213,12 @@ jl.strict(syncFn, { mode: "warn" });
 
 A best-effort runtime guard against unmediated TCP connections and subprocess
 launches from host code. While `strict(fn)` is active,
-`net.Socket.prototype.connect`, `dgram.Socket.prototype.send`, global
-`fetch`, `ChildProcess.prototype.spawn` (so `spawn`, `exec`, `execFile`,
-`fork`) and the synchronous `spawnSync`, `execSync` and `execFileSync` exports
-are patched (so `net.connect`, `http.get`, `https`, and `fetch` are covered):
+`net.Socket.prototype.connect`, `dgram.Socket.prototype.send`, `dns.lookup`/
+`lookupService`/`resolve*`/`reverse` (and `dns.promises`), global `fetch`,
+`ChildProcess.prototype.spawn` (so `spawn`, `exec`, `execFile`, `fork`) and
+the synchronous `spawnSync`, `execSync` and `execFileSync` exports are patched
+(so `net.connect`, `http.get`, `https`, `fetch` and direct DNS calls are
+covered):
 calls outside a Jackline-mediated effect (a tool, model adapter, approver or
 reconciler) throw `jl.UnmediatedCall` in `"refuse"` mode (the default) or emit
 a Node process warning with code `JACKLINE_UNMEDIATED_CALL` in `"warn"` mode.
@@ -226,9 +228,8 @@ context exits. Async callbacks keep the guard active until their promise
 settles; nested calls share one patch and refuse wins over warn.
 
 It does not intercept worker threads (which don't inherit the async context),
-native code, Unix domain sockets, DNS resolution or already-open sockets. Use
-it as a warning rail alongside `jackline check` and a sandbox, not as the only
-control.
+native code, Unix domain sockets or already-open sockets. Use it as a warning
+rail alongside `jackline check` and a sandbox, not as the only control.
 
 ## Errors
 
