@@ -325,6 +325,7 @@ impl Journal {
             anyhow::bail!("no journal at {}", path.display());
         }
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         refuse_old_format(&conn, path)?;
         let has_entries: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='entries'",
@@ -346,6 +347,7 @@ impl Journal {
         // Same durability as the kernel journal: an entry written before a call
         // is forwarded survives a crash.
         conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         refuse_old_format(&conn, path)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS entries (
@@ -2544,6 +2546,31 @@ mod tests {
             overhead_us: 300,
             payload_mode: "full".into(),
         }
+    }
+
+    #[test]
+    fn sqlite_busy_timeout_is_set() {
+        let dir = std::env::temp_dir().join(format!("jlgw-test-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.db");
+        let _ = std::fs::remove_file(&path);
+        let j = Journal::open(&path).unwrap();
+        let timeout: i64 = j
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5_000);
+        drop(j);
+        let read = Journal::open_read_only(&path).unwrap();
+        let timeout: i64 = read
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5_000);
     }
 
     #[test]

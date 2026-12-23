@@ -46,7 +46,7 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 `heads` holds each run's head: the position and hash of its last entry, updated in the same transaction as every append. Journals written before heads existed have no rows there and still load.
 
-The database is opened with `journal_mode=WAL` and `synchronous=FULL`. Each append is one SQLite transaction, and the call returns only after it is committed, so an intent survives a crash before the effect is allowed to run.
+The database is opened with `journal_mode=WAL`, `synchronous=FULL` and a five-second `busy_timeout`. Each append is one SQLite transaction, and the call returns only after it is committed, so an intent survives a crash before the effect is allowed to run; concurrent CLI operations such as `prune` or a report writer wait for the lock instead of failing immediately.
 
 You can read a journal with any SQLite client:
 

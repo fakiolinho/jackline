@@ -59,6 +59,10 @@ impl SqliteStore {
             .map_err(err)?;
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(err)?;
+        // Wait for another process holding the SQLite write lock (for example
+        // a concurrent `prune` or `erase`) instead of failing immediately.
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(err)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS entries (
                 run_id    TEXT    NOT NULL,
@@ -477,6 +481,51 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("no recorded head"));
+    }
+
+    #[test]
+    fn a_concurrent_writer_waits_for_the_sqlite_lock() {
+        let dir = std::env::temp_dir().join(format!("jackline-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("busy.db");
+        let _ = std::fs::remove_file(&path);
+        let store = Arc::new(SqliteStore::open(&path).unwrap());
+        let blocker = Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let writer = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let entry = StoredEntry::new(
+                    "busy",
+                    0,
+                    [0; 32],
+                    Entry::RunEnded {
+                        status: "completed".into(),
+                        output: None,
+                        output_digest: None,
+                        error: None,
+                        spent: Default::default(),
+                    },
+                );
+                store.append(&[entry])
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        blocker.execute_batch("COMMIT").unwrap();
+        writer
+            .join()
+            .unwrap()
+            .expect("writer waited instead of failing immediately");
+        assert_eq!(store.list_runs().unwrap(), vec!["busy".to_string()]);
+        assert_eq!(
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            5_000
+        );
     }
 
     #[test]
