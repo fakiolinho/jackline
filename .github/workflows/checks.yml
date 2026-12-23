@@ -178,11 +178,10 @@ jobs:
 
   # One macOS job instead of four parallel ones: GitHub's macOS pool has little
   # capacity, so several simultaneous jobs often never acquire a runner. One
-  # job on macos-latest runs the same Rust, Python and TypeScript checks in
-  # sequence.
+  # Intel job runs the same Rust, Python and TypeScript checks in sequence.
   macos:
     name: macOS checks
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
