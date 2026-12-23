@@ -823,6 +823,21 @@ pub fn build_run(rows: &[Row], approvals: &[crate::journal::ApprovalRow], run_id
             .and_then(|d| d.get("parent_run"))
             .and_then(Value::as_str)
             .map(str::to_string);
+        let row_caller = row_detail
+            .as_ref()
+            .and_then(|d| d.get("caller"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let row_span = row_detail
+            .as_ref()
+            .and_then(|d| d.get("span_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let row_delegation = row_detail
+            .as_ref()
+            .and_then(|d| d.get("delegation_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         if let Some(a) = &row_agent {
             agents.insert(a.clone());
         }
@@ -905,6 +920,15 @@ pub fn build_run(rows: &[Row], approvals: &[crate::journal::ApprovalRow], run_id
             if let Some(p) = &row_parent {
                 ev["parent_run"] = json!(p);
             }
+            if let Some(c) = &row_caller {
+                ev["caller"] = json!(c);
+            }
+            if let Some(s) = &row_span {
+                ev["span_id"] = json!(s);
+            }
+            if let Some(d) = &row_delegation {
+                ev["delegation_id"] = json!(d);
+            }
             if let Some(a) = approval.clone() {
                 ev["approval"] = a;
             }
@@ -983,6 +1007,9 @@ pub fn build_run(rows: &[Row], approvals: &[crate::journal::ApprovalRow], run_id
             "net_note": row.note,
             "agent": row_agent,
             "parent_run": row_parent,
+            "caller": row_caller,
+            "span_id": row_span,
+            "delegation_id": row_delegation,
         });
         if let Some(host) = &row.upstream_host {
             event["upstream_host"] = json!(host);

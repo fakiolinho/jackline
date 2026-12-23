@@ -192,6 +192,7 @@ Send these headers with each request:
 | `X-Jackline-Run` | Run ID; requests with the same ID are one run in the journal | A new ID per request |
 | `X-Jackline-Agent` | Optional agent label (up to 256 characters) recorded on the call for run-tree reporting | unset |
 | `X-Jackline-Parent-Run` | Optional parent run ID (up to 256 characters) for a child run; `report --run` rolls up direct children | unset |
+| `X-Jackline-Capability` | Optional signed delegation capability token; narrows scope, binds run/identity/labels, and wins over unsigned headers | unset |
 | `X-Jackline-Mode` | `shadow` turns an enforcing gateway to shadow for this request; it can't turn shadow into enforce | The config's mode |
 
 A call is charged to every scope on its path that a budget matches. In a pattern, `name:*` matches any `name:<id>`, and `*` matches any segment. Limits:
@@ -271,6 +272,36 @@ send_email is blocked once untrusted tool output (web pages, emails, documents) 
 ```
 
 It covers the budgets on the scope's path and the policy a request on that scope gets (`--policy` picks another). It reads the same in shadow mode, so shadow mode sees the behaviour enforcing will.
+
+## Delegating capabilities across services
+
+A parent agent can hand a narrowed, signed capability to another agent or service without sharing its gateway key's full scope. Configure one shared HMAC secret on the gateways that mint and verify tokens:
+
+```toml
+[delegation]
+secret_env = "JACKLINE_DELEGATION_SECRET"   # default
+token_ttl_seconds = 3600                    # longest token lifetime
+max_token_bytes = 16384
+```
+
+Mint a token with a gateway key (or narrow an existing capability by also sending it in `X-Jackline-Capability`):
+
+```bash
+curl -s http://127.0.0.1:8080/jackline/v1/delegate \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -H "X-Jackline-Agent: planner" \
+  -H "X-Jackline-Run: parent-run" \
+  -d '{"scope":"platform/org:1/team:2","agent":"researcher","labels":["untrusted","secret:pii"]}'
+```
+
+The response contains a compact `jlcap1.<payload>.<signature>` token. The downstream agent sends it in `X-Jackline-Capability` with its normal gateway key:
+
+- **Attenuation only.** A token can narrow scope and expiry and add labels; it cannot widen scope, extend expiry, or drop a parent's labels. Re-delegating with a parent token sets the new `issuer` to the parent's `subject` and inherits the parent's labels and parent run.
+- **Signed labels.** Labels in the token are added to the run's policy context with source `delegation:<id>`, so `requires_trusted` and `no_flow` rules cannot be reset by crossing a service boundary. They stay with the run like other labels.
+- **Federated journal lineage.** Every downstream journal call records `caller` (token issuer), `agent` (token subject), `parent_run`, `span_id`, `delegation_id`, `capability_expires_ms` and `delegation_labels` in its intent detail. `report --run` includes `caller`, `span_id` and `delegation_id`, and rolls child runs up under `parent_run`.
+- **Run binding and expiry.** A token with `run` must be used with that run id; conflicting `X-Jackline-Run` or key-run settings are refused. Expired, tampered, wrong-secret or out-of-scope capabilities are rejected before any budget or provider call.
+
+Tokens are HMAC-SHA256 protected with the shared secret; rotate the secret by issuing new tokens under a new value and keeping the old gateways on the old value until tokens expire. The gateway does not forward any `X-Jackline-*` headers upstream, including the capability header.
 
 ## Shadow mode, then enforce
 

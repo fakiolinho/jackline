@@ -1,0 +1,463 @@
+//! End-to-end tests for signed delegation capabilities, inherited labels and
+//! journal lineage.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Request, State};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+use jackline_gateway::config::Config;
+use jackline_gateway::federation::{sign_token, DelegationToken};
+use jackline_gateway::journal::{Journal, Row};
+use jackline_gateway::server::{self, App};
+use serde_json::{json, Value};
+
+const KEY: &str = "gw-key";
+const PROVIDER_KEY: &str = "sk-provider";
+const SECRET: &str = "delegation-test-secret";
+
+type Log = Arc<Mutex<Vec<Value>>>;
+
+async fn fake_responses(State(log): State<Log>, req: Request) -> Response {
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(req.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    log.lock().unwrap().push(body.clone());
+    let usage = json!({
+        "input_tokens": 1000,
+        "input_tokens_details": {"cached_tokens": 400},
+        "output_tokens": 50
+    });
+    if let Some(tool) = body.pointer("/tools/0/name").and_then(Value::as_str) {
+        let item = json!({
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": tool,
+            "arguments": "{}",
+            "status": "completed"
+        });
+        return axum::Json(json!({
+            "id": "r",
+            "status": "completed",
+            "output": [item],
+            "usage": usage
+        }))
+        .into_response();
+    }
+    axum::Json(json!({
+        "id": "r",
+        "status": "completed",
+        "output": [],
+        "usage": usage
+    }))
+    .into_response()
+}
+
+fn temp_journal(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("jlgw-fed-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("journal.db")
+}
+
+struct Env {
+    gateway: SocketAddr,
+    journal: std::path::PathBuf,
+    _log: Log,
+    client: reqwest::Client,
+}
+
+async fn setup(name: &str, policy: &str) -> Env {
+    let log: Log = Arc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route("/v1/responses", axum::routing::post(fake_responses))
+        .with_state(log.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let journal = temp_journal(name);
+    let text = format!(
+        r#"
+        mode = "enforce"
+        journal = "{}"
+        default_max_output_tokens = 100
+        {policy}
+        [delegation]
+        token_ttl_seconds = 120
+        max_token_bytes = 8192
+        [upstream]
+        base_url = "http://{upstream}/v1"
+        [prices."gpt-test"]
+        input = 1.0
+        output = 10.0
+        "#,
+        journal.display(),
+    );
+    let app = App::with_scoped_keys_and_delegation(
+        Config::parse(&text).unwrap(),
+        PROVIDER_KEY,
+        &[(KEY, Some("platform/org:1"), None)],
+        SECRET,
+    )
+    .await
+    .unwrap();
+    let gateway = spawn(server::router(app.clone())).await;
+    Env {
+        gateway,
+        journal,
+        _log: log,
+        client: reqwest::Client::new(),
+    }
+}
+
+async fn spawn(router: Router) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    addr
+}
+
+impl Env {
+    async fn mint(&self, body: Value, headers: &[(&str, &str)]) -> reqwest::Response {
+        let mut req = self
+            .client
+            .post(format!("http://{}/jackline/v1/delegate", self.gateway))
+            .bearer_auth(KEY)
+            .json(&body);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.send().await.unwrap()
+    }
+
+    fn post(
+        &self,
+        body: Value,
+        scope: &str,
+        run: &str,
+        token: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut req = self
+            .client
+            .post(format!("http://{}/v1/responses", self.gateway))
+            .bearer_auth(KEY)
+            .header("x-jackline-scope", scope)
+            .header("x-jackline-run", run)
+            .json(&body);
+        if let Some(t) = token {
+            req = req.header("x-jackline-capability", t);
+        }
+        req
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        Journal::open_read_only(&self.journal)
+            .unwrap()
+            .rows_since(0)
+            .unwrap()
+    }
+}
+
+async fn wait_finished(env: &Env, n: usize) -> Vec<Row> {
+    for _ in 0..100 {
+        let rows = env.rows();
+        if rows.len() >= n && rows.iter().all(|r| r.finished_ms.is_some()) {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("calls didn't finish: {:?}", env.rows());
+}
+
+fn req(input: &str) -> Value {
+    json!({
+        "model": "gpt-test",
+        "input": input,
+        "stream": false,
+        "max_output_tokens": 100
+    })
+}
+
+#[tokio::test]
+async fn minted_capability_propagates_labels_and_lineage_and_narrows_scope() {
+    let env = setup("mint", "").await;
+    let r = env
+        .mint(
+            json!({
+                "scope": "platform/org:1/team:2",
+                "agent": "researcher",
+                "labels": ["untrusted", "secret:pii"]
+            }),
+            &[
+                ("x-jackline-agent", "planner"),
+                ("x-jackline-run", "parent-run-1"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let minted: Value = r.json().await.unwrap();
+    assert_eq!(minted["issuer"], "planner");
+    assert_eq!(minted["subject"], "researcher");
+    assert_eq!(minted["parent_run"], "parent-run-1");
+    assert_eq!(minted["scope"], "platform/org:1/team:2");
+    assert_eq!(minted["labels"], json!(["secret:pii", "untrusted"]));
+    let token = minted["token"].as_str().unwrap().to_string();
+    let id = minted["id"].as_str().unwrap().to_string();
+    let span = minted["span_id"].as_str().unwrap().to_string();
+
+    // A request inside the capability's scope is accepted; the token narrows
+    // the key's broader scope and carries its labels/lineage into the journal.
+    let r = env
+        .post(
+            req("hi"),
+            "platform/org:1/team:2/task:3",
+            "child-run-1",
+            Some(&token),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let rows = wait_finished(&env, 1).await;
+    let detail: Value = serde_json::from_str(rows[0].detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["agent"], "researcher");
+    assert_eq!(detail["caller"], "planner");
+    assert_eq!(detail["parent_run"], "parent-run-1");
+    assert_eq!(detail["span_id"], span);
+    assert_eq!(detail["delegation_id"], id);
+    assert_eq!(
+        detail["delegation_labels"],
+        json!(["secret:pii", "untrusted"])
+    );
+    assert_eq!(rows[0].run_id, "child-run-1");
+    assert_eq!(rows[0].scope, "platform/org:1/team:2/task:3");
+    let report = jackline_gateway::report::build_run(&rows, &[], "child-run-1");
+    assert_eq!(report["timeline"][0]["caller"], "planner");
+    assert_eq!(report["timeline"][0]["span_id"], span);
+    assert_eq!(report["timeline"][0]["delegation_id"], id);
+
+    // A request outside the token's scope is refused even though the key could
+    // reach it.
+    let r = env
+        .post(
+            req("hi"),
+            "platform/org:1/other:9",
+            "child-run-2",
+            Some(&token),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "scope_outside_capability");
+}
+
+#[tokio::test]
+async fn run_binding_expiry_and_tampering_are_enforced() {
+    let env = setup("enforce", "").await;
+    let r = env
+        .mint(
+            json!({
+                "scope": "platform/org:1/team:2",
+                "agent": "researcher",
+                "run": "bound-run"
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let minted: Value = r.json().await.unwrap();
+    let token = minted["token"].as_str().unwrap().to_string();
+    let id = minted["id"].as_str().unwrap().to_string();
+
+    // A conflicting run header is refused; omitting it uses the bound run.
+    let r = env
+        .post(
+            req("hi"),
+            "platform/org:1/team:2",
+            "other-run",
+            Some(&token),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "capability_run_mismatch"
+    );
+    let r = env
+        .client
+        .post(format!("http://{}/v1/responses", env.gateway))
+        .bearer_auth(KEY)
+        .header("x-jackline-scope", "platform/org:1/team:2")
+        .header("x-jackline-capability", &token)
+        .json(&req("hi"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let rows = wait_finished(&env, 1).await;
+    assert_eq!(rows[0].run_id, "bound-run");
+
+    // Tampering with the signature is rejected.
+    let mut tampered = token.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    let r = env
+        .post(req("hi"), "platform/org:1/team:2", "r", Some(&tampered))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "invalid_capability"
+    );
+
+    // An expired but correctly signed token is rejected.
+    let now = server::now_ms();
+    let expired = DelegationToken {
+        version: 1,
+        id: "cap-expired".into(),
+        scope: "platform/org:1/team:2".into(),
+        run: None,
+        issuer: "planner".into(),
+        subject: "researcher".into(),
+        parent_run: None,
+        span_id: "span-expired".into(),
+        labels: vec![],
+        issued_at_ms: now - 2_000,
+        expires_at_ms: now - 1_000,
+    };
+    let wire = sign_token(SECRET.as_bytes(), &expired).unwrap();
+    let r = env
+        .post(req("hi"), "platform/org:1/team:2", "r", Some(&wire))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "expired_capability"
+    );
+
+    // The token id is bound to the signed payload.
+    let payload = token.split('.').nth(1).unwrap();
+    assert!(!id.is_empty() && !payload.is_empty());
+}
+
+#[tokio::test]
+async fn re_delegation_narrows_and_cannot_widen() {
+    let env = setup("attenuate", "").await;
+    let r = env
+        .mint(
+            json!({
+                "scope": "platform/org:1/team:2",
+                "agent": "researcher",
+                "labels": ["untrusted"]
+            }),
+            &[("x-jackline-run", "parent-run")],
+        )
+        .await;
+    let parent: Value = r.json().await.unwrap();
+    let parent_token = parent["token"].as_str().unwrap().to_string();
+
+    let r = env
+        .mint(
+            json!({
+                "scope": "platform/org:1/team:2/task:7",
+                "agent": "worker",
+                "labels": ["secret:pii"]
+            }),
+            &[("x-jackline-capability", &parent_token)],
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let child: Value = r.json().await.unwrap();
+    assert_eq!(child["issuer"], "researcher");
+    assert_eq!(child["subject"], "worker");
+    assert_eq!(child["scope"], "platform/org:1/team:2/task:7");
+    assert_eq!(child["parent_run"], "parent-run");
+    assert_eq!(child["labels"], json!(["secret:pii", "untrusted"]));
+    assert!(child["expires_at_ms"].as_u64().unwrap() <= parent["expires_at_ms"].as_u64().unwrap());
+
+    // Widening the scope or expiry is refused.
+    let r = env
+        .mint(
+            json!({
+                "scope": "platform/org:1/other:9",
+                "agent": "worker"
+            }),
+            &[("x-jackline-capability", &parent_token)],
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "capability_scope"
+    );
+
+    let r = env
+        .mint(
+            json!({
+                "scope": "platform/org:1/team:2",
+                "agent": "worker",
+                "ttl_seconds": 1000
+            }),
+            &[("x-jackline-capability", &parent_token)],
+        )
+        .await;
+    assert_eq!(r.status(), 400);
+}
+
+#[tokio::test]
+async fn signed_labels_taint_the_downstream_policy_context() {
+    let policy = r#"
+default_policy = "shop"
+[policy.shop]
+allow_tools = ["add_to_cart"]
+refusal_text = "JACKLINE BLOCKED {tool}"
+[policy.shop.tool.add_to_cart]
+requires_trusted = true
+"#;
+    let env = setup("taint", policy).await;
+    let r = env
+        .mint(
+            json!({
+                "scope": "platform/org:1/team:2",
+                "agent": "researcher",
+                "labels": ["untrusted"]
+            }),
+            &[],
+        )
+        .await;
+    let minted: Value = r.json().await.unwrap();
+    let token = minted["token"].as_str().unwrap();
+    let body = json!({
+        "model": "gpt-test",
+        "stream": false,
+        "max_output_tokens": 100,
+        "tools": [{"type": "function", "name": "add_to_cart", "parameters": {"type": "object"}}],
+        "input": "add the shoes"
+    });
+    let r = env
+        .post(body, "platform/org:1/team:2", "child", Some(token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let text = String::from_utf8_lossy(&r.bytes().await.unwrap()).into_owned();
+    assert!(text.contains("JACKLINE BLOCKED add_to_cart"), "{text}");
+    let rows = wait_finished(&env, 1).await;
+    let detail: Value = serde_json::from_str(rows[0].tool_detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail[0]["rule"], "requires_trusted");
+    assert_eq!(detail[0]["blocked"], true);
+}

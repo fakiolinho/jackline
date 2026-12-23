@@ -92,6 +92,8 @@ struct RawConfig {
     approvals: ApprovalsConfig,
     #[serde(default)]
     otel: OtelConfig,
+    #[serde(default)]
+    delegation: Option<DelegationConfig>,
 }
 
 /// The `[approvals]` section: the webhook asked to approve tool calls whose
@@ -150,6 +152,32 @@ pub struct MeterConfig {
     /// Off by default: shadow mode promises an unchanged response.
     #[serde(default)]
     pub headers: bool,
+}
+
+/// The `[delegation]` section: signed capability tokens for delegating
+/// narrowed scopes, labels and lineage between agents and services.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationConfig {
+    /// Environment variable holding the shared HMAC signing secret.
+    #[serde(default = "default_delegation_secret_env")]
+    pub secret_env: String,
+    /// Longest token lifetime that can be minted, in seconds.
+    #[serde(default = "default_delegation_ttl")]
+    pub token_ttl_seconds: u64,
+    /// Largest capability header accepted, in bytes.
+    #[serde(default = "default_delegation_max_bytes")]
+    pub max_token_bytes: usize,
+}
+
+fn default_delegation_secret_env() -> String {
+    "JACKLINE_DELEGATION_SECRET".into()
+}
+fn default_delegation_ttl() -> u64 {
+    3600
+}
+fn default_delegation_max_bytes() -> usize {
+    16 * 1024
 }
 
 /// The `[admin]` section: authentication for the controls API.
@@ -696,6 +724,7 @@ pub struct Config {
     pub brakes: crate::brake::BrakesConfig,
     pub approvals: ApprovalsConfig,
     pub otel: OtelConfig,
+    pub delegation: Option<DelegationConfig>,
 }
 
 fn micros(usd: f64, what: &str) -> Result<u64> {
@@ -835,6 +864,14 @@ impl Config {
         if raw.tripwires.window_seconds == 0 {
             bail!("tripwires.window_seconds must be at least 1");
         }
+        if let Some(d) = &raw.delegation {
+            if d.token_ttl_seconds == 0 {
+                bail!("delegation.token_ttl_seconds must be at least 1");
+            }
+            if d.max_token_bytes < 128 {
+                bail!("delegation.max_token_bytes must be at least 128");
+            }
+        }
         let burn_rate_micros_per_minute = raw
             .tripwires
             .burn_rate_usd_per_minute
@@ -888,6 +925,7 @@ impl Config {
             brakes: raw.brakes,
             approvals: raw.approvals,
             otel: raw.otel,
+            delegation: raw.delegation,
         })
     }
 }

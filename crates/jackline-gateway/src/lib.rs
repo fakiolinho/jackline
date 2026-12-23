@@ -14,6 +14,7 @@ pub mod egress;
 pub mod estimate;
 pub mod eventstream;
 pub mod evidence;
+pub mod federation;
 pub mod journal;
 pub mod metrics;
 pub mod otel;

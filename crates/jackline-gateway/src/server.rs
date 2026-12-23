@@ -91,8 +91,17 @@ pub struct App {
     pub(crate) approvals: Option<Arc<crate::approvals::ApprovalService>>,
     /// Optional OpenTelemetry OTLP/HTTP export.
     pub(crate) otel: Option<Arc<crate::otel::OtelExporter>>,
+    /// Shared secret and limits for signed delegation capability tokens.
+    pub(crate) delegation: Option<DelegationRuntime>,
     run_counter: AtomicU64,
     redactor: Redactor,
+}
+
+#[derive(Clone)]
+pub(crate) struct DelegationRuntime {
+    pub secret: Vec<u8>,
+    pub ttl_seconds: u64,
+    pub max_token_bytes: usize,
 }
 
 fn key_id_for(hash: &blake3::Hash) -> String {
@@ -200,7 +209,15 @@ impl App {
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
             .map(|k| blake3::hash(k.as_bytes()));
-        Self::build(config, upstream_key, anthropic_key, gateway_keys, admin_key).await
+        Self::build(
+            config,
+            upstream_key,
+            anthropic_key,
+            gateway_keys,
+            admin_key,
+            None,
+        )
+        .await
     }
 
     /// Like `new`, with the provider key and the gateway keys passed in.
@@ -228,6 +245,7 @@ impl App {
             upstream_key.to_string(),
             anthropic_key.map(str::to_string),
             keys,
+            None,
             None,
         )
         .await
@@ -260,16 +278,19 @@ impl App {
             anthropic_key.map(str::to_string),
             keys,
             Some(blake3::hash(admin_key.as_bytes())),
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn build(
         config: Config,
         upstream_key: String,
         anthropic_key: Option<String>,
         gateway_keys: HashMap<blake3::Hash, KeyScope>,
         admin_key: Option<blake3::Hash>,
+        delegation_secret: Option<String>,
     ) -> anyhow::Result<Arc<Self>> {
         // Load the tokenizers in the background, so the first call that
         // needs one doesn't wait half a second for it.
@@ -410,6 +431,25 @@ impl App {
             admin_key.is_some(),
         )?;
         let otel = crate::otel::exporter_from_config(&config.otel)?;
+        let delegation = match &config.delegation {
+            Some(d) => {
+                let secret = match delegation_secret {
+                    Some(s) => s,
+                    None => std::env::var(&d.secret_env).map_err(|_| {
+                        anyhow::anyhow!("delegation is configured, but {} isn't set", d.secret_env)
+                    })?,
+                };
+                if secret.is_empty() {
+                    anyhow::bail!("delegation secret is empty");
+                }
+                Some(DelegationRuntime {
+                    secret: secret.into_bytes(),
+                    ttl_seconds: d.token_ttl_seconds,
+                    max_token_bytes: d.max_token_bytes,
+                })
+            }
+            None => None,
+        };
         Ok(Arc::new(App {
             metrics: Metrics::default(),
             egress,
@@ -431,6 +471,7 @@ impl App {
             brake_results: Mutex::new(Vec::new()),
             approvals,
             otel,
+            delegation,
             run_counter: AtomicU64::new(0),
             redactor: Redactor::new(&config.redaction)?,
             config,
@@ -532,7 +573,38 @@ impl App {
             .map(str::trim)
             .filter(|k| !k.is_empty())
             .map(|k| blake3::hash(k.as_bytes()));
-        Self::build(config, upstream_key.to_string(), None, map, admin).await
+        Self::build(config, upstream_key.to_string(), None, map, admin, None).await
+    }
+
+    /// Like `with_scoped_keys`, with a delegation signing secret for tests and
+    /// embedders that don't load it from the environment.
+    pub async fn with_scoped_keys_and_delegation(
+        config: Config,
+        upstream_key: &str,
+        keys: &[(&str, Option<&str>, Option<&str>)],
+        delegation_secret: &str,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mut map = HashMap::new();
+        for (k, scope, run) in keys {
+            let hash = blake3::hash(k.as_bytes());
+            map.insert(
+                hash,
+                KeyScope {
+                    key_id: key_id_for(&hash),
+                    scope: scope.map(Scope::parse).transpose()?,
+                    run: run.map(str::to_string),
+                },
+            );
+        }
+        Self::build(
+            config,
+            upstream_key.to_string(),
+            None,
+            map,
+            None,
+            Some(delegation_secret.to_string()),
+        )
+        .await
     }
 
     /// Freeze the gateway and persist it in the journal.
@@ -777,6 +849,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .route("/jackline/v1/endorse", axum::routing::post(endorse))
+        .route("/jackline/v1/delegate", axum::routing::post(delegate))
         .route("/jackline/v1/budget", get(budget_left))
         .route("/jackline/v1/admin/status", get(admin_status))
         .route(
@@ -1210,6 +1283,375 @@ async fn endorse(State(app): State<Arc<App>>, req: Request) -> Response {
     }
 }
 
+/// `POST /jackline/v1/delegate`: mint a signed, attenuated capability token
+/// for another agent or service. A caller may present its own capability in
+/// `X-Jackline-Capability` to further narrow it; a gateway key can mint from
+/// its own scope.
+async fn delegate(State(app): State<Arc<App>>, req: Request) -> Response {
+    let endpoint = Endpoint::Other;
+    let headers = req.headers().clone();
+    let Some(key) = app.key_scope(&headers) else {
+        return api_error(
+            endpoint,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "invalid_api_key",
+            "Jackline gateway: missing or unknown gateway key.",
+            Value::Null,
+        );
+    };
+    let Some(runtime) = app.delegation.clone() else {
+        return api_error(
+            endpoint,
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "delegation_disabled",
+            "Jackline gateway: delegation is not configured.",
+            Value::Null,
+        );
+    };
+    let now = now_ms();
+    let parent = match parse_capability(&app, &headers, endpoint, now) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                "Jackline gateway: delegation request body is too large.",
+                Value::Null,
+            )
+        }
+    };
+    let v: Value =
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(v) if v.is_object() => v,
+            _ => return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                "Jackline gateway: send a JSON object describing the delegated scope and agent.",
+                Value::Null,
+            ),
+        };
+
+    let requested_scope = match v.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match Scope::parse(s.as_str()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_scope",
+                    &format!("Jackline gateway: bad delegated scope: {e}"),
+                    Value::Null,
+                )
+            }
+        },
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                "Jackline gateway: delegated scope must be a string.",
+                Value::Null,
+            )
+        }
+    };
+    let parent_scope = match &parent {
+        Some(p) => match p.scope() {
+            Ok(s) => Some(s),
+            Err(e) => return capability_error(endpoint, "invalid_capability", e.to_string()),
+        },
+        None => None,
+    };
+    let scope = match (requested_scope, parent_scope.as_ref(), key.scope.as_ref()) {
+        (Some(s), Some(parent_scope), _) if !crate::federation::scope_within(&s, parent_scope) => {
+            return capability_error(
+                endpoint,
+                "capability_scope",
+                "the delegated scope isn't inside the parent capability's scope.".into(),
+            )
+        }
+        (Some(s), _, Some(key_scope)) if !crate::federation::scope_within(&s, key_scope) => {
+            return capability_error(
+                endpoint,
+                "scope_outside_key",
+                "the delegated scope isn't inside this key's scope.".into(),
+            )
+        }
+        (Some(s), _, _) => s,
+        (None, Some(s), _) => s.clone(),
+        (None, None, Some(s)) => s.clone(),
+        (None, None, None) => Scope::default_scope(),
+    };
+    let subject = match v.get("agent").or_else(|| v.get("subject")) {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                "Jackline gateway: delegation needs an agent name in `agent`.",
+                Value::Null,
+            )
+        }
+    };
+    let header_agent = match header(&headers, "x-jackline-agent") {
+        Some(s)
+            if s.len() <= crate::federation::MAX_IDENTITY_LEN
+                && !s.chars().any(char::is_control) =>
+        {
+            Some(s.to_string())
+        }
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_agent",
+                "Jackline gateway: X-Jackline-Agent must be at most 256 characters.",
+                Value::Null,
+            )
+        }
+        None => None,
+    };
+    let issuer = match &parent {
+        Some(p) => p.subject.clone(),
+        None => match json_optional_str(&v, "caller", crate::federation::MAX_IDENTITY_LEN) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                match json_optional_str(&v, "issuer", crate::federation::MAX_IDENTITY_LEN) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => header_agent.unwrap_or_else(|| key.key_id.clone()),
+                    Err(e) => {
+                        return api_error(
+                            endpoint,
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            "invalid_delegation",
+                            &format!("Jackline gateway: {e}."),
+                            Value::Null,
+                        )
+                    }
+                }
+            }
+            Err(e) => {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_delegation",
+                    &format!("Jackline gateway: {e}."),
+                    Value::Null,
+                )
+            }
+        },
+    };
+    let run = match json_optional_str(&v, "run", crate::federation::MAX_IDENTITY_LEN) {
+        Ok(s) => s,
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_run",
+                &format!("Jackline gateway: {e}."),
+                Value::Null,
+            )
+        }
+    };
+    let header_run = match header(&headers, "x-jackline-run") {
+        Some(s) if s.len() <= 256 && !s.chars().any(char::is_control) => Some(s.to_string()),
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_run",
+                "Jackline gateway: X-Jackline-Run must be at most 256 characters.",
+                Value::Null,
+            )
+        }
+        None => None,
+    };
+    let parent_run = match json_optional_str(&v, "parent_run", crate::federation::MAX_IDENTITY_LEN)
+    {
+        Ok(Some(s)) => Some(s),
+        Ok(None) => header_run.or_else(|| key.run.clone()).or_else(|| {
+            parent
+                .as_ref()
+                .and_then(|p| p.run.clone().or_else(|| p.parent_run.clone()))
+        }),
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_parent_run",
+                &format!("Jackline gateway: {e}."),
+                Value::Null,
+            )
+        }
+    };
+    let labels = match v.get("labels") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                let Some(label) = item.as_str() else {
+                    return api_error(
+                        endpoint,
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_delegation",
+                        "Jackline gateway: capability labels must be strings.",
+                        Value::Null,
+                    );
+                };
+                if label.is_empty()
+                    || label.len() > crate::federation::MAX_LABEL_LEN
+                    || label.chars().any(char::is_control)
+                {
+                    return api_error(
+                        endpoint,
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_delegation",
+                        "Jackline gateway: capability labels must be non-empty and at most 128 characters.",
+                        Value::Null,
+                    );
+                }
+                out.push(label.to_string());
+            }
+            out.sort();
+            out.dedup();
+            out
+        }
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                "Jackline gateway: capability labels must be an array.",
+                Value::Null,
+            )
+        }
+    };
+    let ttl_seconds = match v.get("ttl_seconds") {
+        None | Some(Value::Null) => runtime.ttl_seconds,
+        Some(n) => match n.as_u64() {
+            Some(n) if n > 0 && n <= runtime.ttl_seconds => n,
+            _ => {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_delegation",
+                    &format!(
+                        "Jackline gateway: ttl_seconds must be between 1 and {}.",
+                        runtime.ttl_seconds
+                    ),
+                    Value::Null,
+                )
+            }
+        },
+    };
+    let nonce = app.run_counter.fetch_add(1, Ordering::Relaxed);
+    let id = format!(
+        "cap-{}",
+        &blake3::hash(format!("{}:{}:{}", now, std::process::id(), nonce).as_bytes()).to_hex()
+            [..20]
+    );
+    let span_id = match json_optional_str(&v, "span_id", crate::federation::MAX_IDENTITY_LEN) {
+        Ok(Some(s)) => s,
+        Ok(None) => format!("span-{}", &id[3..]),
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                &format!("Jackline gateway: {e}."),
+                Value::Null,
+            )
+        }
+    };
+    let mut token = crate::federation::DelegationToken {
+        version: 1,
+        id,
+        scope: scope.as_string(),
+        run,
+        issuer,
+        subject,
+        parent_run,
+        span_id,
+        labels,
+        issued_at_ms: now,
+        expires_at_ms: now.saturating_add(ttl_seconds.saturating_mul(1000)),
+    };
+    if let Some(parent) = &parent {
+        token.expires_at_ms = token.expires_at_ms.min(parent.expires_at_ms);
+        match crate::federation::attenuate(parent, token) {
+            Ok(t) => token = t,
+            Err(e) => {
+                return capability_error(
+                    endpoint,
+                    "capability_attenuation",
+                    format!("can't delegate this capability: {e}"),
+                )
+            }
+        }
+    } else if let Err(e) = token.validate() {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_delegation",
+            &format!("Jackline gateway: {e}."),
+            Value::Null,
+        );
+    }
+    let wire = match crate::federation::sign_token(&runtime.secret, &token) {
+        Ok(w) => w,
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "signing_failed",
+                &format!("Jackline gateway: can't sign capability: {e}"),
+                Value::Null,
+            )
+        }
+    };
+    axum::Json(json!({
+        "token": wire,
+        "id": token.id,
+        "scope": token.scope,
+        "run": token.run,
+        "issuer": token.issuer,
+        "subject": token.subject,
+        "parent_run": token.parent_run,
+        "span_id": token.span_id,
+        "labels": token.labels,
+        "issued_at_ms": token.issued_at_ms,
+        "expires_at_ms": token.expires_at_ms,
+    }))
+    .into_response()
+}
+
 /// `GET /jackline/v1/budget?scope=...&run=...`: what the scope path (and the
 /// run, for `seconds` limits) has left, for harnesses that can't read
 /// response headers. Asking doesn't start a run's clock.
@@ -1357,6 +1799,78 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
+fn capability_error(endpoint: Endpoint, code: &str, message: String) -> Response {
+    api_error(
+        endpoint,
+        StatusCode::FORBIDDEN,
+        "permission_error",
+        code,
+        &format!("Jackline gateway: {message}"),
+        Value::Null,
+    )
+}
+
+/// Parse and verify a signed delegation capability header, if one was sent.
+fn parse_capability(
+    app: &App,
+    headers: &HeaderMap,
+    endpoint: Endpoint,
+    now_ms: u64,
+) -> Result<Option<crate::federation::DelegationToken>, Response> {
+    let Some(raw) = header(headers, crate::federation::CAPABILITY_HEADER) else {
+        return Ok(None);
+    };
+    let Some(runtime) = &app.delegation else {
+        return Err(capability_error(
+            endpoint,
+            "delegation_disabled",
+            "this gateway has no [delegation] secret configured, so capabilities are disabled."
+                .into(),
+        ));
+    };
+    if raw.len() > runtime.max_token_bytes {
+        return Err(capability_error(
+            endpoint,
+            "invalid_capability",
+            "the capability header is too large.".into(),
+        ));
+    }
+    let token = crate::federation::verify_token(&runtime.secret, raw).map_err(|e| {
+        capability_error(
+            endpoint,
+            "invalid_capability",
+            format!("invalid capability: {e}"),
+        )
+    })?;
+    crate::federation::verify_time(&token, now_ms).map_err(|e| {
+        capability_error(
+            endpoint,
+            "expired_capability",
+            format!("capability rejected: {e}"),
+        )
+    })?;
+    Ok(Some(token))
+}
+
+/// Read a bounded optional string from a JSON object.
+fn json_optional_str(v: &Value, field: &str, max: usize) -> Result<Option<String>, String> {
+    match v.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            if s.len() > max || s.chars().any(char::is_control) {
+                Err(format!(
+                    "capability {field} is too long or contains control characters"
+                ))
+            } else if s.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s.clone()))
+            }
+        }
+        Some(_) => Err(format!("capability {field} must be a string")),
+    }
+}
+
 const HOP_BY_HOP: &[&str] = &[
     "host",
     "authorization",
@@ -1463,6 +1977,10 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     };
     let t0 = Instant::now();
     let started_ms = now_ms();
+    let capability = match parse_capability(&app, &parts.headers, endpoint, started_ms) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
 
     let asked = match header(&parts.headers, "x-jackline-scope").map(Scope::parse) {
         None => None,
@@ -1492,8 +2010,25 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             )
         }
     };
-    let run_id = match header(&parts.headers, "x-jackline-run") {
-        Some(r) if r.len() <= 256 && !r.chars().any(char::is_control) => r.to_string(),
+    if let Some(cap) = &capability {
+        let cap_scope = match cap.scope() {
+            Ok(s) => s,
+            Err(e) => return capability_error(endpoint, "invalid_capability", e.to_string()),
+        };
+        if !crate::federation::scope_within(&scope, &cap_scope) {
+            return capability_error(
+                endpoint,
+                "scope_outside_capability",
+                format!(
+                    "this capability is limited to {}, and {} isn't inside it.",
+                    cap_scope.as_string(),
+                    scope.as_string()
+                ),
+            );
+        }
+    }
+    let header_run = match header(&parts.headers, "x-jackline-run") {
+        Some(r) if r.len() <= 256 && !r.chars().any(char::is_control) => Some(r.to_string()),
         Some(_) => {
             return api_error(
                 endpoint,
@@ -1504,11 +2039,32 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 Value::Null,
             )
         }
-        None => key.run.clone().unwrap_or_else(|| app.new_run_id()),
+        None => None,
+    };
+    // A capability with a bound run forces that run; a header/key that
+    // contradicts it is refused rather than silently changing the target.
+    let run_id = match (&capability, &header_run, &key.run) {
+        (Some(cap), _, _) if cap.run.is_some() => {
+            let bound = cap.run.clone().unwrap_or_default();
+            if header_run.as_ref().is_some_and(|r| r != &bound)
+                || key.run.as_ref().is_some_and(|r| r != &bound)
+            {
+                return capability_error(
+                    endpoint,
+                    "capability_run_mismatch",
+                    "this capability is bound to a different run id.".into(),
+                );
+            }
+            bound
+        }
+        (_, Some(r), _) => r.clone(),
+        (_, None, Some(r)) => r.clone(),
+        _ => app.new_run_id(),
     };
     // Optional multi-agent metadata; both are recorded in the call detail and
-    // verified by the hash chain with the rest of the journal entry.
-    let agent = match header(&parts.headers, "x-jackline-agent") {
+    // verified by the hash chain with the rest of the journal entry. A signed
+    // capability's claims take precedence over unsigned headers.
+    let mut agent = match header(&parts.headers, "x-jackline-agent") {
         Some(a) if a.len() <= 256 && !a.chars().any(char::is_control) => Some(a.to_string()),
         Some(_) => {
             return api_error(
@@ -1522,7 +2078,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         }
         None => None,
     };
-    let parent_run = match header(&parts.headers, "x-jackline-parent-run") {
+    let mut parent_run = match header(&parts.headers, "x-jackline-parent-run") {
         Some(p) if p.len() <= 256 && !p.chars().any(char::is_control) => Some(p.to_string()),
         Some(_) => {
             return api_error(
@@ -1536,6 +2092,22 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         }
         None => None,
     };
+    let capability_labels = capability
+        .as_ref()
+        .map(|c| c.labels.clone())
+        .unwrap_or_default();
+    let mut caller: Option<String> = None;
+    let mut span_id: Option<String> = None;
+    let mut delegation_id: Option<String> = None;
+    if let Some(cap) = &capability {
+        agent = Some(cap.subject.clone());
+        if cap.parent_run.is_some() {
+            parent_run = cap.parent_run.clone();
+        }
+        caller = Some(cap.issuer.clone());
+        span_id = Some(cap.span_id.clone());
+        delegation_id = Some(cap.id.clone());
+    }
     // A request may only narrow the mode: enforce to shadow, never the reverse.
     let mode = match (app.config.mode, header(&parts.headers, "x-jackline-mode")) {
         (Mode::Enforce, Some("shadow")) => Mode::Shadow,
@@ -1583,6 +2155,21 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     if let Some(parent) = &parent_run {
         detail.insert("parent_run".into(), json!(parent));
+    }
+    if let Some(caller) = &caller {
+        detail.insert("caller".into(), json!(caller));
+    }
+    if let Some(span) = &span_id {
+        detail.insert("span_id".into(), json!(span));
+    }
+    if let Some(id) = &delegation_id {
+        detail.insert("delegation_id".into(), json!(id));
+    }
+    if !capability_labels.is_empty() {
+        detail.insert("delegation_labels".into(), json!(capability_labels));
+    }
+    if let Some(cap) = &capability {
+        detail.insert("capability_expires_ms".into(), json!(cap.expires_at_ms));
     }
     // Responses API stored continuations: the provider keeps the earlier
     // input and output items, so resolve the previous response from the
@@ -2228,6 +2815,19 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             // Responses continuation also carries the labels its chain had.
             let mut labels = found.labels;
             let mut new_sources = found.sources;
+            for label in &capability_labels {
+                labels.insert(label.clone());
+                let pair = (
+                    format!(
+                        "delegation:{}",
+                        delegation_id.as_deref().unwrap_or("unknown")
+                    ),
+                    label.clone(),
+                );
+                if !new_sources.contains(&pair) {
+                    new_sources.push(pair);
+                }
+            }
             if let Some(prev) = &previous_chain {
                 for (source, label) in &prev.labels {
                     if endorsed.contains(source) {
