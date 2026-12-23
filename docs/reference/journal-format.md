@@ -2,7 +2,7 @@
 
 How a Jackline journal is stored: the SQLite schema, every entry kind, the canonical encoding, the BLAKE3 hash chain, and what verification does and doesn't catch.
 
-This describes journal format version `1`, as written by Jackline 0.1.0-alpha.4 and later (heads were added then; older journals load without them). The source of truth is `crates/jackline-core/src/entry.rs` (entries and the chain), `crates/jackline-core/src/canonical.rs` (encoding) and `crates/jackline-journal/src/lib.rs` (SQLite). For how the journal is used, see [concepts/journal-and-replay.md](../concepts/journal-and-replay.md).
+This describes journal format version `1`, as written by Jackline 0.1.0-alpha.4 and later (heads were added then; older journals load without them). Format version `1` is frozen for 1.0; breaking changes require a new format version and a migration, and compatible schema/serialization changes are guarded by tests. The source of truth is `crates/jackline-core/src/entry.rs` (entries and the chain), `crates/jackline-core/src/canonical.rs` (encoding) and `crates/jackline-journal/src/lib.rs` (SQLite). For how the journal is used, see [concepts/journal-and-replay.md](../concepts/journal-and-replay.md).
 
 ## Overview
 

@@ -456,6 +456,42 @@ mod tests {
     }
 
     #[test]
+    fn format_1_schema_is_frozen() {
+        let dir = std::env::temp_dir().join(format!("jackline-schema-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("schema.db");
+        let _ = std::fs::remove_file(&path);
+        let store = SqliteStore::open(&path).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let columns = |table: &str| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+                ))
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(
+            columns("entries"),
+            ["run_id", "seq", "kind", "prev_hash", "hash", "body"]
+        );
+        assert_eq!(columns("heads"), ["run_id", "seq", "hash", "mac"]);
+        assert_eq!(columns("meta"), ["key", "value"]);
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'format_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "1");
+        assert_eq!(JOURNAL_FORMAT_VERSION, "1");
+    }
+
+    #[test]
     fn future_journal_format_versions_are_refused() {
         let dir = std::env::temp_dir().join(format!("jackline-format-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

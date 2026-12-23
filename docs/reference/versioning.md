@@ -76,7 +76,19 @@ kernel). The version is checked when a journal is opened:
 --out new.db` verifies and converts it to the shared format. Migration is not
 automatic and never modifies the source file.
 
-Once 1.0 is released, journal format version `1` is frozen under these rules.
+Journal format version `1` is frozen for 1.0 under these rules. The freeze is
+guarded by tests that pin the SQLite schema (`entries`, `heads`, `meta`) and
+golden chain hashes for the core entry kinds (`RunStarted`, `Intent`, `Result`,
+`Refused`, `RunEnded`), so an accidental serialization or schema change fails CI
+until the format version and migration are updated deliberately.
+
+### Freeze guards
+
+The Python public API (`jackline.__all__`, core classes and `Run` methods), the
+TypeScript runtime exports and `Run`/`Journal` methods, and journal format `1`
+are pinned by compatibility tests. Additive exports and new optional fields are
+allowed when they keep existing callers working; removing or renaming a frozen
+name requires the deprecation process above and a major version after 1.0.
 
 ## Supported versions and platforms
 
