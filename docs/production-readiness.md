@@ -75,7 +75,7 @@ Each workstream ends with an exit criterion that can be checked.
 - ~~A migration command for journals written by 0.x versions.~~ (done for old gateway journals: `jackline-gateway migrate --journal old.db --out new.db` moves `jackline-gateway-2` journals to the shared format with verification, id/timestamp preservation and extra-table copying, without changing the source; tests cover full and missing-column journals, tampering, bad head signatures, overwrite refusal and the CLI. Library journals in format 1 from 0.x already load with field defaults.)
 - ~~A deprecation policy and the list of supported Python, Node.js and platform versions.~~ (done: [Versioning, deprecation and supported versions](reference/versioning.md), plus `meta.format_version` checks in the kernel journal and gateway with tests that newer journal versions are refused.)
 
-**Exit:** 1.0 is released, and the changelog has had no "Breaking" entry for two minor versions before it.
+**Exit:** 1.0 is released, and the changelog has had no "Breaking" entry for two minor versions before it. `scripts/check_release.py`, run by the release workflow, checks version pins, the changelog section format and the 1.0 no-Breaking rule at tag time.
 
 ### 7. Operations
 

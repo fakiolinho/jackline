@@ -35,6 +35,12 @@ workflow checks this).
 Additive journal fields are written with defaults so older journals load.
 Where a change cannot be additive, see the journal format policy below.
 
+Tags are checked by `scripts/check_release.py` in the release workflow: it
+verifies that Cargo, workspace dependency pins and `typescript/package.json`
+agree, that the changelog has an empty `[Unreleased]` section and a dated
+section for the release, and that a `1.0.0` release has no **Breaking** entry
+in the two previous minor versions.
+
 ## Deprecation policy
 
 When a public API, configuration key, CLI flag or document behavior is going

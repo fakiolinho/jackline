@@ -22,6 +22,8 @@ GitHub Packages has no Python registry, so the Python release is published in th
 - **The version lives in the root `Cargo.toml`:** `[workspace.package] version`, repeated in the internal crates' entries under `[workspace.dependencies]`. The Python package takes its version from it through maturin, in Python's spelling (`0.1.0-alpha.1` becomes `0.1.0a1`). The npm package uses it as is; `typescript/scripts/sync-version.mjs` copies it into `typescript/package.json` and `package-lock.json`, and CI and the release workflow refuse a mismatch.
 - **Semantic versioning.** Before 1.0, a minor bump (0.1 → 0.2) may break the API or the journal format, and the changelog says so under "Breaking".
 - **Releases are plain `0.x` versions** (0.2.0, 0.3.0): before 1.0, semantic versioning already allows breaking changes in a minor release, and pip and cargo install them without asking. **Pre-releases use a hyphen** (`0.3.0-rc.1`) and are kept for release candidates. They're published as GitHub pre-releases and never tagged `latest` in the container registry. pip installs them only with `--pre` or an exact version.
+- **Compatibility policy.** [Versioning and support](docs/reference/versioning.md) defines the public API, deprecation period, journal format versioning and supported runtimes. Breaking changes before 1.0 go under **Breaking** in the changelog. A 1.0.0 tag must have no **Breaking** entry in the two previous minor versions.
+- **Release preflight.** The release workflow runs `python3 scripts/check_release.py --version "$version"`, which checks the Cargo/workspace/npm versions agree, the changelog has an empty `[Unreleased]` section and a dated section for the release, and the 1.0 rule above holds. Run it yourself before tagging.
 
 ## Steps
 
