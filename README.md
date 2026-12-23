@@ -31,7 +31,7 @@ For TypeScript, from npmjs.org (pre-releases are under the `next` tag):
 npm install jackline@next
 ```
 
-It works on macOS and Linux; the Windows build isn't published yet. See [Jackline for TypeScript](https://fakiolinho.github.io/jackline/typescript/).
+Tests run on macOS, Linux and Windows; the Windows npm package isn't published yet. See [Jackline for TypeScript](https://fakiolinho.github.io/jackline/typescript/).
 
 ## What works today
 

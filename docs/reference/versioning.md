@@ -94,8 +94,8 @@ name requires the deprecation process above and a major version after 1.0.
 
 | Component | Supported | Tested in CI |
 |---|---|---|
-| Python | CPython **3.11 or newer** (`requires-python = ">=3.11"`) | 3.11, 3.12, 3.13 |
-| TypeScript | Node.js **20 or newer** (`engines.node = ">=20"`), ESM only | Node 20 and 22 on Linux and macOS |
+| Python | CPython **3.11 or newer** (`requires-python = ">=3.11"`) | 3.11, 3.12, 3.13 on Linux and macOS; 3.12 on Windows |
+| TypeScript | Node.js **20 or newer** (`engines.node = ">=20"`), ESM only | Node 20 and 22 on Linux, macOS and Windows |
 | Gateway | Prebuilt binaries and container image | Linux x86_64 and aarch64 (static musl), macOS arm64 and x64, Windows x64; containers `linux/amd64` and `linux/arm64` |
 | Python wheels | Linux x86_64/aarch64 (manylinux), macOS arm64/x64, Windows x64 (experimental) | Built on release tags; Windows tests are not in the regular matrix yet |
 | TypeScript native addon | Linux x64/aarch64 (glibc), macOS arm64/x64, Windows x64 | Builds on release tags; the Windows npm package is not published yet |

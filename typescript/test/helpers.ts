@@ -35,6 +35,6 @@ export async function sqlExec(path: string, sql: string): Promise<void> {
     if ((err as { code?: string }).code !== "ERR_UNKNOWN_BUILTIN_MODULE") throw err;
     const script =
       "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute(sys.argv[2])\nc.commit()\nc.close()";
-    execFileSync("python3", ["-c", script, path, sql]);
+    execFileSync(process.platform === "win32" ? "python" : "python3", ["-c", script, path, sql]);
   }
 }
