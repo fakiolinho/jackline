@@ -543,12 +543,76 @@ _NONDETERMINISTIC = {
     ("os", "urandom"): "use run.random() or run.uuid()",
     ("asyncio", "gather"): "use run.gather() so parallel calls replay correctly",
 }
-_UNMEDIATED_MODULES = {"requests", "httpx", "urllib", "aiohttp", "subprocess", "socket"}
+_UNMEDIATED_MODULES = {
+    "requests",
+    "httpx",
+    "urllib",
+    "urllib3",
+    "http",
+    "aiohttp",
+    "subprocess",
+    "socket",
+    "openai",
+    "anthropic",
+    "boto3",
+    "botocore",
+    "google",
+    "cohere",
+    "mistralai",
+    "litellm",
+    "ollama",
+    "groq",
+    "together",
+    "replicate",
+}
+_MODEL_CALL_SUFFIXES = (
+    "messages.create",
+    "chat.completions.create",
+    "responses.create",
+    "generate_content",
+    "generate_content_stream",
+    "interactions.create",
+    "invoke_model",
+)
+_SAFE_URLLIB = {"parse", "error"}
+
+
+def _is_unmediated_call(name: str) -> bool:
+    parts = name.split(".")
+    if parts[0] == "os" and len(parts) >= 2:
+        fn = parts[1]
+        if fn in ("system", "popen", "fork") or fn.startswith(("spawn", "exec")):
+            return True
+    if parts[0] in _UNMEDIATED_MODULES:
+        if parts[0] == "urllib" and len(parts) >= 2 and parts[1] in _SAFE_URLLIB:
+            return False
+        return True
+    return False
 
 
 def _check_file(path: Path) -> list[dict[str, Any]]:
     tree = ast.parse(path.read_text(), filename=str(path))
     findings = []
+    module_aliases: dict[str, str] = {}
+    name_aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    module_aliases[alias.asname] = alias.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root = node.module.split(".")[0]
+            if root in _UNMEDIATED_MODULES or root == "os":
+                for alias in node.names:
+                    if alias.name != "*":
+                        name_aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+
+    def resolve(name: str) -> str:
+        if "." not in name:
+            return name_aliases.get(name, name)
+        parts = name.split(".")
+        parts[0] = module_aliases.get(parts[0], parts[0])
+        return ".".join(parts)
 
     def is_agent(fn: ast.AST) -> bool:
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not fn.args.args:
@@ -576,7 +640,7 @@ def _check_file(path: Path) -> list[dict[str, Any]]:
                 )
             elif parts[0] == "random" and len(parts) == 2:
                 findings.append({"file": str(path), "line": node.lineno, "call": name, "advice": "use run.random()"})
-            elif parts[0] in _UNMEDIATED_MODULES:
+            elif _is_unmediated_call(resolve(name)):
                 findings.append(
                     {
                         "file": str(path),
@@ -585,7 +649,7 @@ def _check_file(path: Path) -> list[dict[str, Any]]:
                         "advice": "calls the outside world without Jackline (spec N1); wrap it in a @jl.tool",
                     }
                 )
-            elif name.endswith("messages.create"):
+            elif any(resolve(name).endswith(suffix) for suffix in _MODEL_CALL_SUFFIXES):
                 findings.append(
                     {
                         "file": str(path),

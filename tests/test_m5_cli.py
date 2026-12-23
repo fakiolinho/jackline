@@ -132,3 +132,28 @@ def test_gateway_journal_entries_render_in_the_cli():
     assert "refused_budget" in _describe(entries[1])
     assert "gateway call 1" in _describe(entries[2])
     assert "status 402" in _describe(entries[2])
+
+
+def test_check_flags_more_sdks_os_and_model_sdks_but_not_urllib_parse(tmp_path):
+    code = tmp_path / "agent2.py"
+    code.write_text(
+        "import os, httpx, requests as req\n"
+        "from subprocess import run as sh\n"
+        "from urllib.parse import urlparse\n"
+        "async def agent(run, x):\n"
+        "    urlparse(x)\n"
+        "    os.system('ls')\n"
+        "    sh(['true'])\n"
+        "    req.get('https://example.com')\n"
+        "    httpx.get('https://example.com')\n"
+        "    client.chat.completions.create(model='m')\n"
+        "    client.messages.create(model='m')\n"
+    )
+    out = cli("check", str(code), cwd=tmp_path)
+    assert out.returncode == 1, out.stdout
+    assert ":5:" not in out.stdout, "urllib.parse is not an unmediated call"
+    for line in (6, 7, 8, 9):
+        assert f":{line}:" in out.stdout, out.stdout
+    assert ":10: client.chat.completions.create" in out.stdout
+    assert ":11: client.messages.create" in out.stdout
+    assert "calls a model directly" in out.stdout

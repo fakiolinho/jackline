@@ -334,8 +334,9 @@ A best-effort lint for agent code. Each `PATH` is a file or a directory (searche
 | `os.urandom` | use `run.random()` or `run.uuid()` |
 | `random.<anything>` | use `run.random()` |
 | `asyncio.gather` | use `run.gather()` |
-| anything on `requests`, `httpx`, `urllib`, `aiohttp`, `subprocess`, `socket` | calls the outside world without Jackline; wrap it in a `@jl.tool` |
-| anything ending in `messages.create` | calls a model directly; use `run.llm()` |
+| anything on `requests`, `httpx`, `urllib` (except `parse`/`error`), `urllib3`, `http`, `aiohttp`, `subprocess`, `socket`, `openai`, `anthropic`, `boto3`, `botocore`, `google`, `cohere`, `mistralai`, `litellm`, `ollama`, `groq`, `together`, `replicate` | calls the outside world without Jackline; wrap it in a `@jl.tool` |
+| `os.system`, `os.popen`, `os.fork`, `os.spawn*`, `os.exec*` | calls the outside world without Jackline; wrap it in a `@jl.tool` |
+| calls ending in `messages.create`, `chat.completions.create`, `responses.create`, `generate_content*`, `interactions.create`, `invoke_model` | calls a model directly; use `run.llm()` |
 
 ```text
 $ jackline check lintme.py
@@ -348,4 +349,4 @@ lintme.py:7: asyncio.gather — use run.gather() so parallel calls replay correc
 
 It exits with 1 if there are findings. With `--json`, each finding is `{"file", "line", "call", "advice"}`. Findings are not sorted by line.
 
-It matches call expressions by name only, so it misses calls made through an alias (`from time import time; time()`), inside helper functions that don't take `run`, or in other modules. A clean `check` is not proof that an agent is fully mediated.
+It resolves import aliases for unmediated and model SDK calls (`import httpx as h`, `from subprocess import run as sh`), but still matches nondeterminism calls by name only, so it misses aliases like `from time import time; time()`, calls inside helper functions that don't take `run`, and calls in other modules. A clean `check` is not proof that an agent is fully mediated.
