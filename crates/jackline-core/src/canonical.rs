@@ -136,6 +136,15 @@ mod tests {
     }
 
     #[test]
+    fn reserved_serde_json_key_round_trips() {
+        let value: Value =
+            serde_json::from_str(r#"{"z":[],"$serde_json::private::RawValue":[]}"#).unwrap();
+        let text = serde_json::to_string(&value).unwrap();
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(digest(&value), digest(&back));
+    }
+
+    #[test]
     fn key_order_does_not_change_digest() {
         let a: Value = serde_json::from_str(r#"{"x": 1, "y": {"b": true, "a": null}}"#).unwrap();
         let b: Value = serde_json::from_str(r#"{"y": {"a": null, "b": true}, "x": 1}"#).unwrap();

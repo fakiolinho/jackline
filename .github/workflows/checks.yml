@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -68,7 +68,6 @@ jobs:
         include:
           - { os: ubuntu-latest, python: "3.11" }
           - { os: ubuntu-latest, python: "3.13" }
-          - { os: macos-latest, python: "3.12" }
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -137,7 +136,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         node: [20, 22]
     defaults:
       run:
@@ -177,6 +176,55 @@ jobs:
       - name: Examples
         run: npm run examples
 
+  # One macOS job instead of four parallel ones: GitHub's macOS pool has little
+  # capacity, so several simultaneous jobs often never acquire a runner. One
+  # Intel job runs the same Rust, Python and TypeScript checks in sequence.
+  macos:
+    name: macOS checks
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Rust tests
+        run: cargo test --workspace --exclude jackline-py
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.1" # pinned: resolving "latest" can time out
+      - name: Python tests
+        run: |
+          uv venv --python 3.12
+          uv pip install maturin pytest pytest-asyncio pydantic anthropic
+          .venv/bin/maturin develop --uv
+          .venv/bin/pytest -q
+          for demo in examples/*.py; do echo "== $demo"; .venv/bin/python "$demo"; done
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - name: TypeScript (Node 20)
+        working-directory: typescript
+        run: |
+          npm ci
+          node scripts/sync-version.mjs --check
+          npm run build
+          git diff --exit-code -- native/
+          npm run lint
+          npm run typecheck
+          npm test
+          npm run examples
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - name: TypeScript tests (Node 22)
+        working-directory: typescript
+        run: |
+          npm test
+          npm run examples
+
   docs:
     name: Docs build
     runs-on: ubuntu-latest
@@ -194,7 +242,7 @@ jobs:
   all-checks:
     name: All checks passed
     if: always()
-    needs: [lint, rust, python, typescript, docs, dependencies]
+    needs: [lint, rust, python, macos, typescript, docs, dependencies]
     runs-on: ubuntu-latest
     steps:
       - name: Require every check to have succeeded

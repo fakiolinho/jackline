@@ -42,7 +42,7 @@ async fn provider(body: axum::body::Bytes) -> Response {
             .body(Body::from(text))
             .unwrap();
     }
-    axum::Json(json!({"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "hello"}]}], "usage": usage})).into_response()
+    jackline_gateway::json_response(json!({"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "hello"}]}], "usage": usage})).into_response()
 }
 
 async fn spawn(router: Router) -> std::net::SocketAddr {

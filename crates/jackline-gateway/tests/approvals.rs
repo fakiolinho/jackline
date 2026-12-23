@@ -86,7 +86,7 @@ async fn fake_provider(req: Request) -> Response {
         "name": "add_to_cart", "arguments": "{\"sku\":\"AB-1\",\"quantity\":1}",
         "status": "completed"});
     if body["stream"] != json!(true) {
-        return axum::Json(
+        return jackline_gateway::json_response(
             json!({"id": "r", "status": "completed", "output": [item], "usage": usage}),
         )
         .into_response();

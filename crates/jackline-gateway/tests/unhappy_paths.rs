@@ -88,8 +88,10 @@ async fn provider(State(log): State<Log>, req: Request) -> Response {
                 .map(|(i, t)| json!({"type": "function_call", "id": format!("fc_{i}"), "call_id": format!("call_{i}"), "name": t, "arguments": args[i], "status": "completed"}))
                 .collect();
             if !streaming {
-                return axum::Json(json!({"status": "completed", "output": items, "usage": usage}))
-                    .into_response();
+                return jackline_gateway::json_response(
+                    json!({"status": "completed", "output": items, "usage": usage}),
+                )
+                .into_response();
             }
             let mut events = vec![ev(
                 Some("response.created"),
@@ -115,7 +117,7 @@ async fn provider(State(log): State<Log>, req: Request) -> Response {
             let usage = json!({"prompt_tokens": 10, "completion_tokens": 5});
             if !streaming {
                 let calls: Vec<Value> = tools.iter().enumerate().map(|(i, t)| json!({"id": format!("t{i}"), "type": "function", "function": {"name": t, "arguments": args[i]}})).collect();
-                return axum::Json(json!({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": calls}}], "usage": usage})).into_response();
+                return jackline_gateway::json_response(json!({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": null, "tool_calls": calls}}], "usage": usage})).into_response();
             }
             let chunk = |delta: Value, finish: Value| {
                 ev(
@@ -142,7 +144,7 @@ async fn provider(State(log): State<Log>, req: Request) -> Response {
             let usage = json!({"input_tokens": 10, "output_tokens": 5});
             if !streaming {
                 let blocks: Vec<Value> = tools.iter().enumerate().map(|(i, t)| json!({"type": "tool_use", "id": format!("tu{i}"), "name": t, "input": serde_json::from_str::<Value>(&args[i]).unwrap()})).collect();
-                return axum::Json(json!({"type": "message", "content": blocks, "stop_reason": "tool_use", "usage": usage})).into_response();
+                return jackline_gateway::json_response(json!({"type": "message", "content": blocks, "stop_reason": "tool_use", "usage": usage})).into_response();
             }
             let a = |v: Value| ev(v["type"].as_str(), &v);
             let mut events = vec![a(
