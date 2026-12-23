@@ -531,7 +531,17 @@ async fn add_to_run_with(
         .await
         .context("Postgres budget pool unavailable")?;
     let tx = client.transaction().await?;
-    for member in members {
+    // Serialize run-set writes with reservations/settlements for this prefix,
+    // and insert in a stable order so concurrent multi-row writes can't deadlock.
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&prefix],
+    )
+    .await?;
+    let mut unique: Vec<&String> = members.iter().collect();
+    unique.sort();
+    unique.dedup();
+    for member in unique {
         tx.execute(
             "INSERT INTO jackline_budget_run_sets (prefix, run, kind, value, expires_ms)
              VALUES ($1, $2, $3, $4, $5)
@@ -690,8 +700,20 @@ mod tests {
         a.add_to_run("shared-run", "seen", &["call_2".to_string()])
             .await
             .unwrap();
+        // Concurrent overlapping run-set writes complete without deadlocking.
+        let a_labels = ["docs\tuntrusted".to_string(), "mail\tsecret".to_string()];
+        let b_labels = ["mail\tsecret".to_string(), "web\tuntrusted".to_string()];
+        let (r1, r2) = tokio::join!(
+            a.add_to_run("shared-run", "labels", &a_labels),
+            b.add_to_run("shared-run", "labels", &b_labels)
+        );
+        r1.unwrap();
+        r2.unwrap();
         let sets = b.run_sets("shared-run").await.unwrap();
-        assert_eq!(sets.labels, vec![("docs".into(), "untrusted".into())]);
+        assert_eq!(sets.labels.len(), 3);
+        assert!(sets.labels.contains(&("docs".into(), "untrusted".into())));
+        assert!(sets.labels.contains(&("mail".into(), "secret".into())));
+        assert!(sets.labels.contains(&("web".into(), "untrusted".into())));
         assert!(sets.endorsed.contains("call_1"));
         assert!(sets.seen.contains("call_2"));
     }

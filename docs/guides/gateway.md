@@ -769,7 +769,7 @@ Replayed responses are the stored, redacted text, so a test sees `[redacted:emai
 
 ## Latency
 
-`crates/jackline-gateway/examples/load.rs` measures what the gateway adds: a fake provider that answers at once, the gateway in front of it with its journal on local disk, and Responses calls at a fixed rate, JSON and streamed. It reports the gateway's own time before forwarding (auth, the budget reservation, the policy and the journal write, from the journal's `overhead_us`) and the end-to-end latency with and without the gateway:
+`crates/jackline-gateway/examples/load.rs` measures what the gateway adds: a fake provider that answers at once, the gateway in front of it with its journal on local disk, and Responses calls at a fixed rate, JSON and streamed. It uses memory budgets by default, or Redis/PostgreSQL when `JACKLINE_TEST_REDIS_URL`/`JACKLINE_TEST_POSTGRES_URL` is set. It reports the gateway's own time before forwarding (auth, the budget reservation, the policy and the journal write, from the journal's `overhead_us`) and the end-to-end latency with and without the gateway:
 
 ```bash
 cargo run --release -p jackline-gateway --example load -- 200 30

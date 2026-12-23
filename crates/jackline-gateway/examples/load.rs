@@ -1,8 +1,9 @@
 //! Load test: what the gateway adds to a call.
 //!
 //! Starts a fake provider that answers at once, and a gateway in front of it
-//! with a journal on local disk and budgets in memory (or Redis, with
-//! `JACKLINE_TEST_REDIS_URL`). Sends Responses calls at a fixed rate, JSON
+//! with a journal on local disk and budgets in memory (or Redis with
+//! `JACKLINE_TEST_REDIS_URL`, or PostgreSQL with
+//! `JACKLINE_TEST_POSTGRES_URL`). Sends Responses calls at a fixed rate, JSON
 //! and streamed, and prints:
 //!
 //! - the gateway's own time before forwarding (`overhead_us` in the journal):
@@ -117,21 +118,33 @@ async fn main() {
     let rate: u64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(200);
     let secs: u64 = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(20);
     let redis = std::env::var("JACKLINE_TEST_REDIS_URL").ok();
+    let postgres = std::env::var("JACKLINE_TEST_POSTGRES_URL").ok();
 
     let upstream = spawn(Router::new().fallback(provider)).await;
     let dir = std::env::temp_dir().join(format!("jlgw-load-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let journal = dir.join("journal.db");
-    let store = match &redis {
-        Some(url) => {
-            std::env::set_var("JACKLINE_REDIS_URL", url);
+    let (store, store_label) = if let Some(url) = &redis {
+        std::env::set_var("JACKLINE_REDIS_URL", url);
+        (
             format!(
                 "[budget_store]\nkind = \"redis\"\nkey_prefix = \"jlload-{}\"",
                 std::process::id()
-            )
-        }
-        None => String::new(),
+            ),
+            "Redis",
+        )
+    } else if let Some(url) = &postgres {
+        std::env::set_var("JACKLINE_POSTGRES_URL", url);
+        (
+            format!(
+                "[budget_store]\nkind = \"postgres\"\nkey_prefix = \"jlload-{}\"",
+                std::process::id()
+            ),
+            "PostgreSQL",
+        )
+    } else {
+        (String::new(), "memory")
     };
     let config = format!(
         r#"
@@ -195,8 +208,7 @@ async fn main() {
         .collect();
 
     println!(
-        "Gateway latency: {rate} calls/s for {secs} s, journal on local disk, budgets in {}\n",
-        if redis.is_some() { "Redis" } else { "memory" }
+        "Gateway latency: {rate} calls/s for {secs} s, journal on local disk, budgets in {store_label}\n"
     );
     println!("| | Calls | p50 ms | p95 ms | p99 ms |\n|---|---:|---:|---:|---:|");
     println!("{}", line("Gateway time before forwarding", overhead));
