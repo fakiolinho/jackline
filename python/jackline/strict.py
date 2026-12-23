@@ -2,9 +2,10 @@
 
 ``jl.strict()`` patches ``socket.socket.connect``/``connect_ex``/``sendto``/
 ``sendmsg``, name resolution (``getaddrinfo``/``gethostbyname*``/
-``gethostbyaddr``), ``subprocess.Popen`` and the ``os`` process primitives
-(``system``, ``popen``, ``fork``, ``spawn*``, ``exec*``, ``posix_spawn*``)
-while it is active.
+``gethostbyaddr``), ``subprocess.Popen``, the ``os`` process primitives
+(``system``, ``popen``, ``fork``, ``spawn*``, ``exec*``, ``posix_spawn*``) and
+the low-level process launchers used by ``multiprocessing`` (``_posixsubprocess.fork_exec``
+on POSIX, ``_winapi.CreateProcess`` on Windows) while it is active.
 Network connections, DNS lookups and subprocess launches during a
 Jackline-mediated effect (a tool, model adapter, approver or reconciler) are
 allowed; ones made by host code outside one are refused or warned about. It
@@ -49,6 +50,8 @@ _orig_run_in_executor = None
 _orig_popen_init = None
 _orig_os_system = None
 _orig_os_procs: dict[str, object] = {}
+_orig_fork_exec = None
+_orig_create_process = None
 
 
 @contextlib.contextmanager
@@ -76,6 +79,7 @@ def _install() -> None:
     global _installed, _orig_connect, _orig_connect_ex, _orig_sendto, _orig_sendmsg
     global _orig_getaddrinfo, _orig_gethostbyname, _orig_gethostbyname_ex, _orig_gethostbyaddr
     global _orig_run_in_executor, _orig_popen_init, _orig_os_system, _orig_os_procs
+    global _orig_fork_exec, _orig_create_process
     if _installed:
         return
     _orig_connect = socket.socket.connect
@@ -202,6 +206,34 @@ def _install() -> None:
             return _original(*args, **kwargs)  # type: ignore[operator]
 
         setattr(os, name, guarded)
+    try:
+        import _posixsubprocess
+
+        original_fork_exec = getattr(_posixsubprocess, "fork_exec", None)
+        if callable(original_fork_exec):
+            _orig_fork_exec = original_fork_exec
+
+            def fork_exec(*args: object, **kwargs: object) -> object:
+                _check("subprocess")
+                return original_fork_exec(*args, **kwargs)
+
+            _posixsubprocess.fork_exec = fork_exec  # type: ignore[attr-defined]
+    except ImportError:
+        pass
+    try:
+        import _winapi
+
+        original_create = getattr(_winapi, "CreateProcess", None)
+        if callable(original_create):
+            _orig_create_process = original_create
+
+            def create_process(*args: object, **kwargs: object) -> object:
+                _check("subprocess")
+                return original_create(*args, **kwargs)
+
+            _winapi.CreateProcess = create_process  # type: ignore[attr-defined]
+    except ImportError:
+        pass
     _installed = True
 
 
@@ -209,6 +241,7 @@ def _uninstall() -> None:
     global _installed, _orig_connect, _orig_connect_ex, _orig_sendto, _orig_sendmsg
     global _orig_getaddrinfo, _orig_gethostbyname, _orig_gethostbyname_ex, _orig_gethostbyaddr
     global _orig_run_in_executor, _orig_popen_init, _orig_os_system, _orig_os_procs
+    global _orig_fork_exec, _orig_create_process
     if not _installed:
         return
     if _orig_connect is not None:
@@ -236,6 +269,16 @@ def _uninstall() -> None:
     for name, original in _orig_os_procs.items():
         setattr(os, name, original)
     _orig_os_procs = {}
+    if _orig_fork_exec is not None:
+        import _posixsubprocess
+
+        _posixsubprocess.fork_exec = _orig_fork_exec  # type: ignore[attr-defined]
+        _orig_fork_exec = None
+    if _orig_create_process is not None:
+        import _winapi
+
+        _winapi.CreateProcess = _orig_create_process  # type: ignore[attr-defined]
+        _orig_create_process = None
     _orig_connect = None
     _orig_connect_ex = None
     _orig_sendto = None

@@ -260,7 +260,7 @@ TypeError at root#0: can't record a value of type object; return plain data, a p
 
 Raised by `with jl.strict():` (or `jl.strict("refuse")`) in Python, or
 `jl.strict(fn)` in TypeScript, when host code outside a Jackline-mediated effect
-opens a network socket, resolves a hostname, starts a subprocess or (in TypeScript) creates a worker thread. Warn mode (`jl.strict("warn")` in Python,
+opens a network socket, resolves a hostname, starts a subprocess or multiprocessing process, or (in TypeScript) creates a worker thread. Warn mode (`jl.strict("warn")` in Python,
 `jl.strict(fn, { mode: "warn" })` in TypeScript) emits `UnmediatedCallWarning`
 (a `UserWarning`) or a Node process warning with code
 `JACKLINE_UNMEDIATED_CALL` instead and lets the operation continue. Call the

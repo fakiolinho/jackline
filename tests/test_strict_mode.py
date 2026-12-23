@@ -299,3 +299,25 @@ async def test_strict_refuses_os_exec_and_allows_os_spawn_in_a_tool():
             result = await jl.start(agent, journal=jl.journal.memory())
         assert result.status == "completed", result.error
         assert result.value == 0
+
+
+def test_strict_refuses_multiprocessing_spawn_and_restores_launchers():
+    import multiprocessing
+
+    with pytest.raises(jl.UnmediatedCall, match="unmediated subprocess"):
+        with jl.strict():
+            proc = multiprocessing.get_context("spawn").Process(target=len, args=([],))
+            try:
+                proc.start()
+            finally:
+                proc.close()
+
+    # The launcher is restored once strict mode exits.
+    try:
+        import _posixsubprocess
+    except ImportError:
+        return
+    original = _posixsubprocess.fork_exec
+    with jl.strict():
+        assert _posixsubprocess.fork_exec is not original
+    assert _posixsubprocess.fork_exec is original

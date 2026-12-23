@@ -387,15 +387,17 @@ with jl.strict("warn"):
 A best-effort runtime guard against unmediated network and subprocess calls
 from Python host code. While active, `socket.socket.connect`/`connect_ex`/
 `sendto`/`sendmsg` for IPv4/IPv6, DNS lookups (`getaddrinfo`, `gethostbyname*`,
-`gethostbyaddr`), `subprocess.Popen` (and so `subprocess.run` and friends) and
+`gethostbyaddr`), `subprocess.Popen` (and so `subprocess.run` and friends),
 the `os` process primitives (`system`, `popen`, `fork`, `spawn*`, `exec*`,
-`posix_spawn*`) are patched: outside a Jackline-mediated effect (a tool call, model
-adapter, approver or reconciler) they raise `jl.UnmediatedCall` in `"refuse"`
-mode or emit `jl.UnmediatedCallWarning` in `"warn"` mode. Connections, DNS
-lookups, UDP sends and subprocesses inside a mediated tool or model adapter
-are allowed (asyncio executor calls copy the context). Nested contexts work
-(refuse wins); the patched methods are restored when the outermost context
-exits.
+`posix_spawn*`) and the low-level launchers used by `multiprocessing`
+(`_posixsubprocess.fork_exec` on POSIX, `_winapi.CreateProcess` on Windows) are
+patched: outside a Jackline-mediated effect (a tool call, model adapter,
+approver or reconciler) they raise `jl.UnmediatedCall` in `"refuse"` mode or
+emit `jl.UnmediatedCallWarning` in `"warn"` mode. Connections, DNS lookups,
+UDP sends and subprocesses/multiprocessing process launches inside a mediated
+tool or model adapter are allowed (asyncio executor calls copy the context).
+Nested contexts work (refuse wins); the patched methods are restored when the
+outermost context exits.
 
 It cannot see native/extension code, already-open sockets or handles, or
 background threads that don't inherit the context. Use it as a warning rail
