@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import * as dgram from "node:dgram";
 import * as net from "node:net";
 
 import { describe, expect, test, vi } from "vitest";
@@ -107,6 +108,59 @@ describe("strict mode", () => {
     );
     expect(result.status, result.error).toBe("completed");
     expect(result.value).toBe("ok");
+  });
+
+  test("refuses direct host UDP sends", () => {
+    expect(() =>
+      jl.strict(() => {
+        const socket = dgram.createSocket("udp4");
+        try {
+          socket.send(Buffer.from("x"), 9, "127.0.0.1");
+        } finally {
+          socket.close();
+        }
+      }),
+    ).toThrow(jl.UnmediatedCall);
+  });
+
+  test("a tool can send UDP while strict mode is active", async () => {
+    const receiver = dgram.createSocket("udp4");
+    const received = new Promise<string>((resolve) => {
+      receiver.once("message", (message) => resolve(message.toString()));
+    });
+    await new Promise<void>((resolve) => receiver.bind(0, "127.0.0.1", resolve));
+    const address = receiver.address();
+    if (typeof address !== "object" || address === null) throw new Error("no UDP address");
+    try {
+      const probe = jl.tool({ name: "probe_udp", effect: "read_only" }, async () => {
+        const sender = dgram.createSocket("udp4");
+        try {
+          await new Promise<void>((resolve, reject) => {
+            sender.send(Buffer.from("ping"), address.port, "127.0.0.1", (err) => {
+              if (err) reject(err);
+              else resolve();
+            });
+          });
+        } finally {
+          sender.close();
+        }
+        return await received;
+      });
+      const result = await jl.strict(() =>
+        jl.start(
+          async (run) => {
+            const handle = await run.call(probe);
+            return run.reveal(handle);
+          },
+          [],
+          { journal: jl.journal.memory() },
+        ),
+      );
+      expect(result.status, result.error).toBe("completed");
+      expect(result.value).toBe("ping");
+    } finally {
+      receiver.close();
+    }
   });
 
   test("a tool can connect while strict mode is active", async () => {

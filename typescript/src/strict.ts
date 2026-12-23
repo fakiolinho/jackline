@@ -5,9 +5,10 @@
  * spawns while it is active. Connections and subprocesses opened during a
  * Jackline-mediated effect (a tool, model adapter, approver or reconciler) are
  * allowed; ones opened by host code outside one are refused or warned about.
- * Worker threads (which don't inherit the async context), native code, Unix
- * domain sockets, UDP and already-open sockets are not intercepted. Use a
- * sandbox for hard isolation.
+ * UDP sends (`dgram.Socket.prototype.send`) are guarded too. Worker threads
+ * (which don't inherit the async context), native code, Unix domain sockets
+ * and already-open sockets are not intercepted. Use a sandbox for hard
+ * isolation.
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -27,6 +28,7 @@ let depth = 0;
 let refuse = 0;
 let savedConnect: PropertyDescriptor | undefined;
 let savedSpawn: PropertyDescriptor | undefined;
+let savedDgramSend: PropertyDescriptor | undefined;
 let savedSync: Record<string, unknown> | undefined;
 
 /** Internal: mark the current async context as inside a mediated effect. */
@@ -67,6 +69,25 @@ function install(): void {
   });
 
   const require = createRequire(import.meta.url);
+  const dgram = require("node:dgram") as {
+    Socket?: { prototype: Record<string, unknown> };
+  };
+  const dgramPrototype = dgram.Socket?.prototype;
+  if (dgramPrototype !== undefined) {
+    savedDgramSend = Object.getOwnPropertyDescriptor(dgramPrototype, "send");
+    const originalSend = savedDgramSend?.value as AnyFn | undefined;
+    if (originalSend !== undefined) {
+      const guardedSend = function (this: unknown, ...args: unknown[]): unknown {
+        check("network connection");
+        return originalSend.apply(this, args);
+      };
+      Object.defineProperty(dgramPrototype, "send", {
+        value: guardedSend,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
   const cp = require("node:child_process") as Record<string, AnyFn> & {
     ChildProcess?: { prototype: Record<string, unknown> };
   };
@@ -102,6 +123,17 @@ function uninstall(): void {
   if (savedConnect !== undefined) {
     Object.defineProperty(net.Socket.prototype, "connect", savedConnect);
     savedConnect = undefined;
+  }
+  if (savedDgramSend !== undefined) {
+    const require = createRequire(import.meta.url);
+    const dgram = require("node:dgram") as {
+      Socket?: { prototype: Record<string, unknown> };
+    };
+    const dgramPrototype = dgram.Socket?.prototype;
+    if (dgramPrototype !== undefined) {
+      Object.defineProperty(dgramPrototype, "send", savedDgramSend);
+    }
+    savedDgramSend = undefined;
   }
   if (savedSpawn !== undefined) {
     const require = createRequire(import.meta.url);

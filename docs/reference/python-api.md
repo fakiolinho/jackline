@@ -385,18 +385,19 @@ with jl.strict("warn"):
 ```
 
 A best-effort runtime guard against unmediated network and subprocess calls
-from Python host code. While active, `socket.socket.connect`/`connect_ex` for
-IPv4/IPv6, `subprocess.Popen` (and so `subprocess.run` and friends) and
-`os.system` are patched: outside a Jackline-mediated effect (a tool call, model
-adapter, approver or reconciler) they raise `jl.UnmediatedCall` in `"refuse"`
-mode or emit `jl.UnmediatedCallWarning` in `"warn"` mode. Connections and
-subprocesses inside a mediated tool or model adapter are allowed. Nested
-contexts work (refuse wins); the patched methods are restored when the
-outermost context exits.
+from Python host code. While active, `socket.socket.connect`/`connect_ex`/
+`sendto`/`sendmsg` for IPv4/IPv6, `subprocess.Popen` (and so `subprocess.run`
+and friends) and `os.system` are patched: outside a Jackline-mediated effect (a
+tool call, model adapter, approver or reconciler) they raise
+`jl.UnmediatedCall` in `"refuse"` mode or emit `jl.UnmediatedCallWarning` in
+`"warn"` mode. Connections, UDP sends and subprocesses inside a mediated tool
+or model adapter are allowed. Nested contexts work (refuse wins); the patched
+methods are restored when the outermost context exits.
 
-It cannot see native/extension code, already-open sockets or handles, UDP
-`sendto`, or background threads that don't inherit the context. Use it as a
-warning rail alongside `jackline check` and a sandbox, not as the only control.
+It cannot see native/extension code, already-open sockets or handles, DNS
+lookup/resolution, or background threads that don't inherit the context. Use
+it as a warning rail alongside `jackline check` and a sandbox, not as the only
+control.
 
 ## Values and labels
 

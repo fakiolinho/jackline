@@ -148,3 +148,39 @@ async def test_a_tool_inside_strict_mode_can_spawn_a_subprocess():
         result = await jl.start(agent, journal=jl.journal.memory())
     assert result.status == "completed", result.error
     assert result.value.strip() == "ok"
+
+
+def test_strict_refuses_unmediated_udp_sendto():
+    with pytest.raises(jl.UnmediatedCall, match="unmediated network connection"):
+        with jl.strict():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.sendto(b"x", ("127.0.0.1", 9))
+            finally:
+                sock.close()
+
+
+async def test_a_tool_inside_strict_mode_can_send_udp():
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    port = receiver.getsockname()[1]
+    try:
+
+        @jl.tool(effect="read_only")
+        def udp_tool():
+            sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sender.sendto(b"ping", ("127.0.0.1", port))
+            finally:
+                sender.close()
+            return receiver.recvfrom(16)[0].decode()
+
+        async def agent(run: jl.Run):
+            return run.reveal(await run.call(udp_tool))
+
+        with jl.strict():
+            result = await jl.start(agent, journal=jl.journal.memory())
+        assert result.status == "completed", result.error
+        assert result.value == "ping"
+    finally:
+        receiver.close()
