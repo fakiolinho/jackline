@@ -184,3 +184,46 @@ async def test_a_tool_inside_strict_mode_can_send_udp():
         assert result.value == "ping"
     finally:
         receiver.close()
+
+
+async def test_strict_refuses_urllib_on_the_host_and_allows_a_tool():
+    import http.server
+    import threading
+    import urllib.request
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    try:
+        with pytest.raises(jl.UnmediatedCall, match="unmediated network connection"):
+            with jl.strict():
+                urllib.request.urlopen(url)
+
+        @jl.tool(effect="read_only")
+        def fetch_tool():
+            with urllib.request.urlopen(url) as response:
+                return response.read().decode()
+
+        async def agent(run: jl.Run):
+            return run.reveal(await run.call(fetch_tool))
+
+        with jl.strict():
+            result = await jl.start(agent, journal=jl.journal.memory())
+        assert result.status == "completed", result.error
+        assert result.value == "ok"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
