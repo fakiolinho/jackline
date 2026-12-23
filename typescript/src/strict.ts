@@ -29,6 +29,7 @@ let refuse = 0;
 let savedConnect: PropertyDescriptor | undefined;
 let savedSpawn: PropertyDescriptor | undefined;
 let savedDgramSend: PropertyDescriptor | undefined;
+let savedFetch: PropertyDescriptor | undefined;
 let savedSync: Record<string, unknown> | undefined;
 
 /** Internal: mark the current async context as inside a mediated effect. */
@@ -45,6 +46,9 @@ function check(what: string): void {
 
 function isNetworkConnect(args: unknown[]): boolean {
   const first = args[0];
+  // Node's internal net.connect/http paths call socket.connect(normalizeArgs(...)),
+  // which passes the normalised arguments as an array.
+  if (Array.isArray(first)) return isNetworkConnect(first);
   if (typeof first === "number") return true;
   if (typeof first === "object" && first !== null && "port" in first) return true;
   return false;
@@ -67,6 +71,21 @@ function install(): void {
     configurable: true,
     writable: true,
   });
+
+  const fetchDescriptor = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+  if (fetchDescriptor !== undefined && typeof fetchDescriptor.value === "function") {
+    savedFetch = fetchDescriptor;
+    const originalFetch = fetchDescriptor.value as AnyFn;
+    const guardedFetch = function (this: unknown, ...args: unknown[]): unknown {
+      check("network connection");
+      return originalFetch.apply(this, args);
+    };
+    Object.defineProperty(globalThis, "fetch", {
+      value: guardedFetch,
+      configurable: true,
+      writable: true,
+    });
+  }
 
   const require = createRequire(import.meta.url);
   const dgram = require("node:dgram") as {
@@ -123,6 +142,10 @@ function uninstall(): void {
   if (savedConnect !== undefined) {
     Object.defineProperty(net.Socket.prototype, "connect", savedConnect);
     savedConnect = undefined;
+  }
+  if (savedFetch !== undefined) {
+    Object.defineProperty(globalThis, "fetch", savedFetch);
+    savedFetch = undefined;
   }
   if (savedDgramSend !== undefined) {
     const require = createRequire(import.meta.url);

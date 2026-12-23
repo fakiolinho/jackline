@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import * as dgram from "node:dgram";
+import * as http from "node:http";
 import * as net from "node:net";
 
 import { describe, expect, test, vi } from "vitest";
@@ -108,6 +109,63 @@ describe("strict mode", () => {
     );
     expect(result.status, result.error).toBe("completed");
     expect(result.value).toBe("ok");
+  });
+
+  test("refuses direct host http, net.connect and fetch calls", async () => {
+    const server = http.createServer((_req, res) => res.end("ok"));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (typeof address !== "object" || address === null) throw new Error("no HTTP address");
+    try {
+      expect(() =>
+        jl.strict(() => {
+          const socket = net.connect(address.port, "127.0.0.1");
+          socket.on("error", () => {});
+        }),
+      ).toThrow(jl.UnmediatedCall);
+      await expect(
+        jl.strict(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              const req = http.get(`http://127.0.0.1:${address.port}/`, (res) => {
+                res.resume();
+                res.on("end", resolve);
+              });
+              req.on("error", reject);
+            }),
+        ),
+      ).rejects.toThrow(jl.UnmediatedCall);
+      expect(() => jl.strict(() => fetch(`http://127.0.0.1:${address.port}/`))).toThrow(jl.UnmediatedCall);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("a tool can fetch while strict mode is active", async () => {
+    const server = http.createServer((_req, res) => res.end("ok"));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (typeof address !== "object" || address === null) throw new Error("no HTTP address");
+    try {
+      const probe = jl.tool({ name: "probe_http", effect: "read_only" }, async () => {
+        const response = await fetch(`http://127.0.0.1:${address.port}/`);
+        return await response.text();
+      });
+      const result = await jl.strict(() =>
+        jl.start(
+          async (run) => {
+            const handle = await run.call(probe);
+            return run.reveal(handle);
+          },
+          [],
+          { journal: jl.journal.memory() },
+        ),
+      );
+      expect(result.status, result.error).toBe("completed");
+      expect(result.value).toBe("ok");
+    } finally {
+      server.close();
+    }
   });
 
   test("refuses direct host UDP sends", () => {

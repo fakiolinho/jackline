@@ -213,9 +213,10 @@ jl.strict(syncFn, { mode: "warn" });
 
 A best-effort runtime guard against unmediated TCP connections and subprocess
 launches from host code. While `strict(fn)` is active,
-`net.Socket.prototype.connect`, `dgram.Socket.prototype.send`,
-`ChildProcess.prototype.spawn` (so `spawn`, `exec`, `execFile`, `fork`) and the
-synchronous `spawnSync`, `execSync` and `execFileSync` exports are patched:
+`net.Socket.prototype.connect`, `dgram.Socket.prototype.send`, global
+`fetch`, `ChildProcess.prototype.spawn` (so `spawn`, `exec`, `execFile`,
+`fork`) and the synchronous `spawnSync`, `execSync` and `execFileSync` exports
+are patched (so `net.connect`, `http.get`, `https`, and `fetch` are covered):
 calls outside a Jackline-mediated effect (a tool, model adapter, approver or
 reconciler) throw `jl.UnmediatedCall` in `"refuse"` mode (the default) or emit
 a Node process warning with code `JACKLINE_UNMEDIATED_CALL` in `"warn"` mode.
