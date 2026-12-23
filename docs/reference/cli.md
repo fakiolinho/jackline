@@ -15,6 +15,7 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`runs`](#jackline-runs) | List the runs in a journal. |
 | [`show RUN`](#jackline-show) | A run's timeline, one line per journal entry. |
 | [`explain RUN CALL`](#jackline-explain) | Why one call was allowed, refused or sent to a human. |
+| [`diff RUN_A RUN_B`](#jackline-diff) | Compare two runs effect by effect. |
 | [`replay MODULE:FUNCTION RUN`](#jackline-replay) | Replay a run offline. |
 | [`verify MODULE:FUNCTION`](#jackline-verify) | Replay every finished run, for CI. |
 | [`saves [--since 7d]`](#jackline-saves) | What the guardrails stopped: refused calls, denials, duplicate actions prevented. |
@@ -47,8 +48,8 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 
 | Code | Meaning |
 |---|---|
-| `0` | Success. For `replay` and `verify`: every run replayed cleanly. For `check`: no findings. |
-| `1` | `replay` or `verify`: a run diverged or failed to replay. `check`: at least one finding. `explain`: no such call in the run. |
+| `0` | Success. For `replay` and `verify`: every run replayed cleanly. For `diff`: the runs are identical. For `check`: no findings. |
+| `1` | `replay` or `verify`: a run diverged or failed to replay. `diff`: the runs differ. `check`: at least one finding. `explain`: no such call in the run. |
 | `2` | A Jackline error, printed as `error: ...` on stderr: the run isn't in the journal, the journal's hash chain is broken, and so on. Also usage errors: no journal at `--journal`, an agent not given as `module:function`, or one that can't be imported. |
 
 ## The example journal
@@ -223,6 +224,27 @@ A call that doesn't exist exits with code 1:
 $ jackline --journal demo.db explain demo-1 root#99
 No call root#99 in run demo-1. Calls look like root#3 or root/0/1#0; see `jackline show demo-1`.
 ```
+
+## `jackline diff`
+
+```text
+jackline [--journal J] [--json] diff RUN_A RUN_B [--journal-b J_B]
+```
+
+Compares two runs effect by effect, matching calls by their stable call identity (`root#0`, `root/0/1#0`, ...) rather than completion order. It reports calls that appear in only one run and fields that changed on the same call: effect kind, target, arguments, digest, effect class, call label, reserved cost, outcome, result labels, actual cost and refusal. Run-level status, code version, error and final output differences are shown too. `--journal-b` reads `RUN_B` from a different journal, so a run can be compared across two deployments or after a code or policy change.
+
+```text
+$ jackline --journal runs.db diff demo-a demo-b
+demo-a vs demo-b: different
+  run output: {"id": "1042", "total": 42.5} → {"id": "999", "total": 42.5}
+  ~ root#0
+      args: {"order_id": "1042"} → {"order_id": "999"}
+      digest: e5ea1df4a88db4d5b84a9080f9c6ba151629df35cc5bf1d17fb7530403e… → 172dce8823e5f3a56ef2b63e54fd562349df9ce1518b9bf0f0acb6f105b…
+      outcome: ok {"id": "1042", "total": 42.5} → ok {"id": "999", "total": 42.5}
+1 changed, 0 only in demo-a, 0 only in demo-b, 0 unchanged
+```
+
+Calls only in one run are printed with `-` (only in `RUN_A`) or `+` (only in `RUN_B`), with `REFUSED` for refusals. With `--json`, the output has `identical`, `run_changes`, `calls` (`only_in_a`, `only_in_b`, `changed`) and `summary`; the changed call entries carry the old and new values for each changed field. The exit code is 0 when the runs are identical and 1 when they differ.
 
 ## `jackline replay`
 

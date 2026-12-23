@@ -55,6 +55,79 @@ async def test_replay_and_verify_exit_codes(tmp_path):
     assert bad.returncode == 1 and "different" in bad.stdout
 
 
+async def test_diff_compares_runs_effect_by_effect(tmp_path):
+    sys.path.insert(0, str(FIXTURES))
+    import cli_agent
+
+    db = tmp_path / "runs.db"
+    await jl.start(cli_agent.agent, "1042", run_id="same-a", journal=db)
+    await jl.start(cli_agent.agent, "1042", run_id="same-b", journal=db)
+    same = cli("--journal", str(db), "--json", "diff", "same-a", "same-b")
+    assert same.returncode == 0, same.stdout + same.stderr
+    same_json = json.loads(same.stdout)
+    assert same_json["identical"] is True
+    assert same_json["summary"] == {"only_in_a": 0, "only_in_b": 0, "changed": 0, "unchanged": 1}
+
+    await jl.start(cli_agent.agent, "999", run_id="changed", journal=db)
+    changed = cli("--journal", str(db), "--json", "diff", "same-a", "changed")
+    assert changed.returncode == 1
+    changed_json = json.loads(changed.stdout)
+    assert changed_json["identical"] is False
+    item = changed_json["calls"]["changed"][0]
+    assert item["identity"] == "root#0"
+    changed_fields = {c["field"] for c in item["changes"]}
+    assert {"args", "outcome"} <= changed_fields
+    assert changed_json["calls"]["only_in_a"] == []
+    assert changed_json["calls"]["only_in_b"] == []
+
+    text = cli("--journal", str(db), "diff", "same-a", "changed")
+    assert text.returncode == 1
+    assert "same-a vs changed: different" in text.stdout
+    assert "~ root#0" in text.stdout and "args:" in text.stdout
+
+    other = tmp_path / "other.db"
+    await jl.start(cli_agent.agent, "1042", run_id="elsewhere", journal=other)
+    cross = cli("--journal", str(db), "--json", "diff", "same-a", "elsewhere", "--journal-b", str(other))
+    assert cross.returncode == 0, cross.stdout + cross.stderr
+    assert json.loads(cross.stdout)["identical"] is True
+
+    await jl.start(cli_agent.agent, "1", run_id="short", journal=db)
+
+    async def extra(run):
+        await run.call(cli_agent.lookup, order_id="3")
+        await run.call(cli_agent.lookup, order_id="4")
+
+    await jl.start(extra, run_id="two-calls", journal=db)
+    nested = cli("--journal", str(db), "--json", "diff", "short", "two-calls")
+    assert nested.returncode == 1
+    nested_json = json.loads(nested.stdout)
+    assert {c["identity"] for c in nested_json["calls"]["only_in_b"]} == {"root#1"}
+    assert nested_json["calls"]["changed"][0]["identity"] == "root#0"
+    text = cli("--journal", str(db), "diff", "short", "two-calls")
+    assert "+ root#1" in text.stdout and "1 only in two-calls" in text.stdout
+
+
+async def test_diff_reports_refused_and_missing_calls(tmp_path):
+    db = tmp_path / "runs.db"
+    await _record(db)
+    reverse = cli("--journal", str(db), "--json", "diff", "r2", "r1")
+    assert reverse.returncode == 1
+    reverse_json = json.loads(reverse.stdout)
+    assert {c["identity"] for c in reverse_json["calls"]["only_in_a"]} == {"root#1", "root#2"}
+    assert reverse_json["calls"]["only_in_a"][1]["kind"] == "refused"
+
+    out = cli("--journal", str(db), "--json", "diff", "r1", "r2")
+    assert out.returncode == 1
+    parsed = json.loads(out.stdout)
+    assert [c["identity"] for c in parsed["calls"]["only_in_b"]] == ["root#1", "root#2"]
+    refused = parsed["calls"]["only_in_b"][1]
+    assert refused["kind"] == "refused"
+    assert refused["refusal"]["code"] == "policy"
+    text = cli("--journal", str(db), "diff", "r1", "r2")
+    assert "root#2 REFUSED refund" in text.stdout
+    assert "only in r2" in text.stdout
+
+
 def test_check_flags_non_determinism_and_unmediated_calls(tmp_path):
     code = tmp_path / "agent.py"
     code.write_text(

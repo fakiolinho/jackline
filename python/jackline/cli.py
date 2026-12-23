@@ -3,6 +3,7 @@
     jackline runs                    list runs in a journal
     jackline show RUN                a run's timeline
     jackline explain RUN CALL        why a call was allowed or refused (CALL like root#3)
+    jackline diff RUN_A RUN_B        compare two runs effect by effect
     jackline replay module:agent RUN replay a run offline; exit 1 on divergence
     jackline verify module:agent     replay every finished run; for CI
     jackline policy simulate         re-evaluate a candidate policy over recorded calls
@@ -256,6 +257,210 @@ def cmd_explain(args: argparse.Namespace) -> int:
 
     _emit(related, args.json, render)
     return 0
+
+
+def _canon(v: Any) -> str:
+    return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _call_view(e: dict[str, Any], result: dict[str, Any] | None) -> dict[str, Any]:
+    kind = e["kind"]
+    view: dict[str, Any] = {
+        "identity": _identity(e),
+        "kind": "sub_run" if kind == "sub_run_started" else kind,
+        "effect_kind": e.get("effect_kind") or ("spawn" if kind == "sub_run_started" else None),
+        "target": "sub-run" if kind == "sub_run_started" else e.get("target"),
+        "args": ((e.get("budget") or {}).get("limits") if kind == "sub_run_started" else e.get("args")),
+        "digest": e.get("digest"),
+        "effect_class": e.get("effect_class"),
+        "call_label": e.get("call_label"),
+        "cost_bound": e.get("cost_bound"),
+        "outcome": None,
+        "result_labels": None,
+        "cost": None,
+        "refusal": e.get("refusal"),
+    }
+    if result is not None:
+        view["outcome"] = result.get("outcome")
+        view["result_labels"] = result.get("labels")
+        view["cost"] = result.get("cost")
+    return view
+
+
+def _calls(
+    entries: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    results = {e["effect_id"]: e for e in entries if e["kind"] == "result"}
+    calls: dict[str, dict[str, Any]] = {}
+    identities: dict[str, dict[str, Any]] = {}
+    for e in entries:
+        if e["kind"] not in ("intent", "refused", "sub_run_started"):
+            continue
+        identity = _identity(e)
+        if not identity:
+            continue
+        result = results.get(e.get("effect_id")) if e["kind"] == "intent" else None
+        calls[identity] = _call_view(e, result)
+        identities[identity] = e["identity"]
+    return calls, identities
+
+
+def _ordered_calls(order_a: dict[str, dict[str, Any]], order_b: dict[str, dict[str, Any]]) -> list[str]:
+    orders = {**order_a, **order_b}
+    return sorted(
+        orders,
+        key=lambda i: (str(orders[i].get("task_path", "")), int(orders[i].get("seq", 0))),
+    )
+
+
+def _run_meta(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    started = next((e for e in entries if e["kind"] == "run_started"), {})
+    ended = next((e for e in reversed(entries) if e["kind"] == "run_ended"), {})
+    return {
+        "status": _summary("", entries)["status"],
+        "code_version": started.get("code_version"),
+        "error": ended.get("error"),
+        "output": ended.get("output"),
+    }
+
+
+def _format_outcome(o: Any) -> str:
+    if not o:
+        return "no result"
+    if o.get("status") == "ok":
+        return "ok " + _short(o.get("value"), 60)
+    return f"{o.get('error_type') or 'error'}: {_short(o.get('message'), 50)}"
+
+
+def _format_label(label: Any) -> str:
+    if not label:
+        return "—"
+    base = label.get("base") if isinstance(label.get("base"), dict) else label
+    sources = ", ".join(base.get("sources") or []) or "—"
+    return f"[{base.get('integrity', '—')}, from {sources}]"
+
+
+def _format_call_field(field: str, value: Any) -> str:
+    if field == "outcome":
+        return _format_outcome(value)
+    if field in ("call_label", "result_labels"):
+        return _format_label(value)
+    if field == "refusal":
+        if not value:
+            return "—"
+        msg = str(value.get("message") or value).splitlines()[0]
+        return f"[{value.get('code', 'refused')}] {_short(msg, 60)}"
+    if field == "args":
+        return _short(value, 70)
+    if field in ("cost_bound", "cost"):
+        if not value:
+            return "—"
+        return _usd(value.get("usd_micros")) if isinstance(value, dict) else str(value)
+    return _short(value, 60)
+
+
+def _describe_call_view(view: dict[str, Any]) -> str:
+    kind = view["kind"]
+    target = view.get("target") or "?"
+    args = _short(view.get("args"), 50)
+    if kind == "refused":
+        refusal = view.get("refusal") or {}
+        return f"{view['identity']} REFUSED {target}({args}) [{refusal.get('code', 'refused')}]"
+    if kind == "sub_run":
+        return f"{view['identity']} SUB-RUN {target}({args})"
+    return f"{view['identity']} {view.get('effect_kind') or 'effect'} {target}({args})"
+
+
+def _diff_runs(run_a: str, run_b: str, journal_a: Any, journal_b: Any) -> dict[str, Any]:
+    entries_a = _journal.entries(run_a, journal=journal_a)
+    entries_b = _journal.entries(run_b, journal=journal_b)
+    meta_a = _run_meta(entries_a)
+    meta_b = _run_meta(entries_b)
+    run_changes = [
+        {"field": f, "a": meta_a.get(f), "b": meta_b.get(f)}
+        for f in ("status", "code_version", "error", "output")
+        if _canon(meta_a.get(f)) != _canon(meta_b.get(f))
+    ]
+    calls_a, order_a = _calls(entries_a)
+    calls_b, order_b = _calls(entries_b)
+    order = _ordered_calls(order_a, order_b)
+    only_a, only_b, changed = [], [], []
+    unchanged = 0
+    fields = (
+        "kind",
+        "effect_kind",
+        "target",
+        "args",
+        "digest",
+        "effect_class",
+        "call_label",
+        "cost_bound",
+        "outcome",
+        "result_labels",
+        "cost",
+        "refusal",
+    )
+    for identity in order:
+        in_a, in_b = identity in calls_a, identity in calls_b
+        if in_a and not in_b:
+            only_a.append(calls_a[identity])
+        elif in_b and not in_a:
+            only_b.append(calls_b[identity])
+        else:
+            a_view, b_view = calls_a[identity], calls_b[identity]
+            diffs = [
+                {"field": f, "a": a_view.get(f), "b": b_view.get(f)}
+                for f in fields
+                if _canon(a_view.get(f)) != _canon(b_view.get(f))
+            ]
+            if diffs:
+                changed.append({"identity": identity, "changes": diffs})
+            else:
+                unchanged += 1
+    identical = not run_changes and not only_a and not only_b and not changed
+    return {
+        "run_a": {"run_id": run_a, "journal": str(journal_a), **meta_a},
+        "run_b": {"run_id": run_b, "journal": str(journal_b), **meta_b},
+        "identical": identical,
+        "run_changes": run_changes,
+        "calls": {"only_in_a": only_a, "only_in_b": only_b, "changed": changed},
+        "summary": {
+            "only_in_a": len(only_a),
+            "only_in_b": len(only_b),
+            "changed": len(changed),
+            "unchanged": unchanged,
+        },
+    }
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    journal_a, journal_b = args.journal, args.journal_b or args.journal
+    out = _diff_runs(args.run_a, args.run_b, journal_a, journal_b)
+
+    def render(o: dict[str, Any]):
+        verdict = "identical" if o["identical"] else "different"
+        print(f"{o['run_a']['run_id']} vs {o['run_b']['run_id']}: {verdict}")
+        for c in o["run_changes"]:
+            print(f"  run {c['field']}: {_short(c['a'], 60)} → {_short(c['b'], 60)}")
+        for view in o["calls"]["only_in_a"]:
+            print(f"  - {_describe_call_view(view)}  (only in {o['run_a']['run_id']})")
+        for view in o["calls"]["only_in_b"]:
+            print(f"  + {_describe_call_view(view)}  (only in {o['run_b']['run_id']})")
+        for item in o["calls"]["changed"]:
+            print(f"  ~ {item['identity']}")
+            for c in item["changes"]:
+                print(
+                    f"      {c['field']}: {_format_call_field(c['field'], c['a'])} → "
+                    f"{_format_call_field(c['field'], c['b'])}"
+                )
+        s = o["summary"]
+        print(
+            f"{s['changed']} changed, {s['only_in_a']} only in {o['run_a']['run_id']}, "
+            f"{s['only_in_b']} only in {o['run_b']['run_id']}, {s['unchanged']} unchanged"
+        )
+
+    _emit(out, args.json, render)
+    return 0 if out["identical"] else 1
 
 
 def cmd_policy_simulate(args: argparse.Namespace) -> int:
@@ -696,6 +901,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("run")
     p.add_argument("call", help="the call's identity, like root#3")
     p.set_defaults(fn=cmd_explain)
+    p = sub.add_parser("diff", help="compare two runs effect by effect")
+    p.add_argument("run_a")
+    p.add_argument("run_b")
+    p.add_argument("--journal-b", help="journal for RUN_B (default: --journal)")
+    p.set_defaults(fn=cmd_diff)
     p = sub.add_parser("replay", help="replay a run offline")
     p.add_argument("agent", help="module:function")
     p.add_argument("run")
@@ -718,8 +928,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         # Opening a journal that doesn't exist would create an empty one.
-        if args.command != "check" and not Path(args.journal).is_file():
-            raise _UsageError(f"no journal at {args.journal} (pass --journal PATH before the command)")
+        if args.command != "check":
+            for journal in dict.fromkeys([args.journal, getattr(args, "journal_b", None)]):
+                if journal and not Path(journal).is_file():
+                    raise _UsageError(f"no journal at {journal} (pass --journal PATH before the command)")
         return args.fn(args)
     except (JacklineError, _UsageError) as exc:
         print(f"error: {exc}", file=sys.stderr)
