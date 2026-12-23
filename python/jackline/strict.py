@@ -2,7 +2,9 @@
 
 ``jl.strict()`` patches ``socket.socket.connect``/``connect_ex``/``sendto``/
 ``sendmsg``, name resolution (``getaddrinfo``/``gethostbyname*``/
-``gethostbyaddr``), ``subprocess.Popen`` and ``os.system`` while it is active.
+``gethostbyaddr``), ``subprocess.Popen`` and the ``os`` process primitives
+(``system``, ``popen``, ``fork``, ``spawn*``, ``exec*``, ``posix_spawn*``)
+while it is active.
 Network connections, DNS lookups and subprocess launches during a
 Jackline-mediated effect (a tool, model adapter, approver or reconciler) are
 allowed; ones made by host code outside one are refused or warned about. It
@@ -46,6 +48,7 @@ _orig_gethostbyaddr = None
 _orig_run_in_executor = None
 _orig_popen_init = None
 _orig_os_system = None
+_orig_os_procs: dict[str, object] = {}
 
 
 @contextlib.contextmanager
@@ -72,7 +75,7 @@ def _check(what: str) -> None:
 def _install() -> None:
     global _installed, _orig_connect, _orig_connect_ex, _orig_sendto, _orig_sendmsg
     global _orig_getaddrinfo, _orig_gethostbyname, _orig_gethostbyname_ex, _orig_gethostbyaddr
-    global _orig_run_in_executor, _orig_popen_init, _orig_os_system
+    global _orig_run_in_executor, _orig_popen_init, _orig_os_system, _orig_os_procs
     if _installed:
         return
     _orig_connect = socket.socket.connect
@@ -166,13 +169,46 @@ def _install() -> None:
     asyncio.BaseEventLoop.run_in_executor = run_in_executor  # type: ignore[method-assign]
     subprocess.Popen.__init__ = popen_init  # type: ignore[method-assign]
     os.system = os_system  # type: ignore[assignment]
+    _orig_os_procs = {}
+    for name in (
+        "popen",
+        "fork",
+        "posix_spawn",
+        "posix_spawnp",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+    ):
+        original = getattr(os, name, None)
+        if not callable(original):
+            continue
+        _orig_os_procs[name] = original
+
+        def guarded(*args: object, _original: object = original, **kwargs: object) -> object:
+            _check("subprocess")
+            return _original(*args, **kwargs)  # type: ignore[operator]
+
+        setattr(os, name, guarded)
     _installed = True
 
 
 def _uninstall() -> None:
     global _installed, _orig_connect, _orig_connect_ex, _orig_sendto, _orig_sendmsg
     global _orig_getaddrinfo, _orig_gethostbyname, _orig_gethostbyname_ex, _orig_gethostbyaddr
-    global _orig_run_in_executor, _orig_popen_init, _orig_os_system
+    global _orig_run_in_executor, _orig_popen_init, _orig_os_system, _orig_os_procs
     if not _installed:
         return
     if _orig_connect is not None:
@@ -197,6 +233,9 @@ def _uninstall() -> None:
         subprocess.Popen.__init__ = _orig_popen_init  # type: ignore[method-assign]
     if _orig_os_system is not None:
         os.system = _orig_os_system  # type: ignore[assignment]
+    for name, original in _orig_os_procs.items():
+        setattr(os, name, original)
+    _orig_os_procs = {}
     _orig_connect = None
     _orig_connect_ex = None
     _orig_sendto = None

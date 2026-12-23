@@ -273,3 +273,29 @@ async def test_async_mediated_tool_can_resolve_and_connect_under_strict_mode():
     finally:
         server.close()
         await server.wait_closed()
+
+
+async def test_strict_refuses_os_exec_and_allows_os_spawn_in_a_tool():
+    import os
+    import sys
+
+    if hasattr(os, "fork"):
+        with pytest.raises(jl.UnmediatedCall, match="unmediated subprocess"):
+            with jl.strict():
+                os.fork()
+    if hasattr(os, "spawnv"):
+        with pytest.raises(jl.UnmediatedCall, match="unmediated subprocess"):
+            with jl.strict():
+                os.spawnv(os.P_WAIT, sys.executable, [sys.executable, "-c", "pass"])
+
+        @jl.tool(effect="read_only")
+        def spawn_tool():
+            return os.spawnv(os.P_WAIT, sys.executable, [sys.executable, "-c", "pass"])
+
+        async def agent(run: jl.Run):
+            return run.reveal(await run.call(spawn_tool))
+
+        with jl.strict():
+            result = await jl.start(agent, journal=jl.journal.memory())
+        assert result.status == "completed", result.error
+        assert result.value == 0
