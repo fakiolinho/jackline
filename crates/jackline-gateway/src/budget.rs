@@ -9,7 +9,7 @@
 //! Counters live in memory and are rebuilt from the journal at startup, or in
 //! Redis, shared by every gateway that uses it (`budget_redis`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use crate::config::BudgetRule;
@@ -136,6 +136,14 @@ pub(crate) fn seconds_left(
 pub struct Reservation {
     pub(crate) money: Vec<(String, Window)>,
     pub amount_micros: u64,
+}
+
+/// What gateways sharing a store know about a run's context.
+#[derive(Debug, Default)]
+pub struct RunSets {
+    pub labels: Vec<(String, String)>,
+    pub endorsed: HashSet<String>,
+    pub seen: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -358,6 +366,26 @@ impl Budgets {
             .map(|c| (c.spent_micros, c.reserved_micros))
             .unwrap_or_default()
     }
+
+    /// The money reservation a call made, rebuilt from its scope and start
+    /// time (used to settle calls a crashed gateway left open).
+    pub(crate) fn reservation_for(
+        &self,
+        scope: &Scope,
+        started_ms: u64,
+        amount: u64,
+    ) -> Reservation {
+        let mut money: Vec<(String, Window)> = Vec::new();
+        for c in self.checks(scope, started_ms) {
+            if c.money && !money.contains(&c.key) {
+                money.push(c.key.clone());
+            }
+        }
+        Reservation {
+            money,
+            amount_micros: amount,
+        }
+    }
 }
 
 /// Where budget counters live.
@@ -366,6 +394,8 @@ pub enum BudgetStore {
     Memory(Budgets),
     /// In Redis, shared by every gateway that uses it.
     Redis(crate::budget_redis::RedisBudgets),
+    /// In PostgreSQL, shared by every gateway that uses it.
+    Postgres(crate::budget_postgres::PostgresBudgets),
 }
 
 impl BudgetStore {
@@ -380,6 +410,7 @@ impl BudgetStore {
         match self {
             BudgetStore::Memory(b) => Ok(b.reserve(scope, amount_micros, now_ms, force)),
             BudgetStore::Redis(r) => r.reserve(scope, amount_micros, now_ms, force).await,
+            BudgetStore::Postgres(r) => r.reserve(scope, amount_micros, now_ms, force).await,
         }
     }
 
@@ -389,6 +420,7 @@ impl BudgetStore {
         match self {
             BudgetStore::Memory(b) => b.settle(reservation, actual_micros),
             BudgetStore::Redis(r) => r.settle_in_background(reservation, actual_micros),
+            BudgetStore::Postgres(r) => r.settle_in_background(reservation, actual_micros),
         }
     }
 
@@ -403,6 +435,7 @@ impl BudgetStore {
         let mut r = match self {
             BudgetStore::Memory(b) => b.remaining(scope, now_ms),
             BudgetStore::Redis(r) => r.remaining(scope, now_ms).await?,
+            BudgetStore::Postgres(r) => r.remaining(scope, now_ms).await?,
         };
         if let Some(start) = run_start_ms {
             r.seconds = seconds_left(&self.rules().time_limits(scope), start, now_ms);
@@ -415,6 +448,7 @@ impl BudgetStore {
         match self {
             BudgetStore::Memory(b) => b,
             BudgetStore::Redis(r) => r.rules(),
+            BudgetStore::Postgres(r) => r.rules(),
         }
     }
 
@@ -427,6 +461,7 @@ impl BudgetStore {
         match self {
             BudgetStore::Memory(b) => Ok(b.run_started(run, now_ms)),
             BudgetStore::Redis(r) => r.run_started(run, now_ms, longest).await,
+            BudgetStore::Postgres(r) => r.run_started(run, now_ms, longest).await,
         }
     }
 
@@ -435,6 +470,7 @@ impl BudgetStore {
         match self {
             BudgetStore::Memory(b) => Ok(b.run_start(run)),
             BudgetStore::Redis(r) => r.run_start(run).await,
+            BudgetStore::Postgres(r) => r.run_start(run).await,
         }
     }
 
@@ -446,7 +482,62 @@ impl BudgetStore {
     pub fn memory(&self) -> Option<&Budgets> {
         match self {
             BudgetStore::Memory(b) => Some(b),
-            BudgetStore::Redis(_) => None,
+            BudgetStore::Redis(_) | BudgetStore::Postgres(_) => None,
+        }
+    }
+
+    /// A run's shared labels, endorsed call ids and sent call ids, when the
+    /// store shares them; `None` for the in-memory store.
+    pub async fn run_sets(&self, run: &str) -> anyhow::Result<Option<RunSets>> {
+        match self {
+            BudgetStore::Memory(_) => Ok(None),
+            BudgetStore::Redis(r) => Ok(Some(r.run_sets(run).await?)),
+            BudgetStore::Postgres(r) => Ok(Some(r.run_sets(run).await?)),
+        }
+    }
+
+    /// Record entries in a run's shared sets (`labels`, `endorsed`, `seen`).
+    pub async fn add_to_run(
+        &self,
+        run: &str,
+        what: &str,
+        members: &[String],
+    ) -> anyhow::Result<()> {
+        match self {
+            BudgetStore::Memory(_) => Ok(()),
+            BudgetStore::Redis(r) => r.add_to_run(run, what, members).await,
+            BudgetStore::Postgres(r) => r.add_to_run(run, what, members).await,
+        }
+    }
+
+    /// `add_to_run`, without waiting, for a call that is finishing.
+    pub fn add_to_run_in_background(&self, run: &str, what: &str, members: Vec<String>) {
+        match self {
+            BudgetStore::Memory(_) => {}
+            BudgetStore::Redis(r) => r.add_to_run_in_background(run, what, members),
+            BudgetStore::Postgres(r) => r.add_to_run_in_background(run, what, members),
+        }
+    }
+
+    /// Settle the reservation of a call that was open when its gateway
+    /// stopped. In-memory counters are rebuilt from the journal, so only a
+    /// shared store needs this.
+    pub async fn settle_crashed(
+        &self,
+        scope: &Scope,
+        started_ms: u64,
+        reserved_micros: u64,
+    ) -> anyhow::Result<()> {
+        match self {
+            BudgetStore::Memory(_) => Ok(()),
+            BudgetStore::Redis(r) => {
+                let reservation = r.reservation_for(scope, started_ms, reserved_micros);
+                r.settle(&reservation, reserved_micros).await
+            }
+            BudgetStore::Postgres(r) => {
+                let reservation = r.reservation_for(scope, started_ms, reserved_micros);
+                r.settle(&reservation, reserved_micros).await
+            }
         }
     }
 }

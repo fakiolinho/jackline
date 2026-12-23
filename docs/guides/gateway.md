@@ -102,6 +102,18 @@ on_error = "closed"             # refuse calls if Redis is down; "open" lets the
 
 Each reservation is one Lua script, so every limit on a call's path is checked and reserved atomically across all gateways. Daily counters expire after three days, per-minute counters after two minutes. Each gateway keeps its own journal. A gateway that stops mid-call settles that call's reservation as spent when it next starts; if it never restarts, that reservation stays held in Redis until the daily key expires (lifetime limits keep it).
 
+PostgreSQL works the same way when your team already runs Postgres:
+
+```toml
+[budget_store]
+kind = "postgres"
+url_env = "JACKLINE_POSTGRES_URL"  # default when kind = "postgres"; postgres://user:pass@host:5432/db?sslmode=require
+key_prefix = "jackline"             # namespaces rows in shared tables
+on_error = "closed"                 # refuse calls if Postgres is down; "open" lets them through unchecked
+```
+
+The gateway creates `jackline_budget_counters`, `jackline_budget_runs` and `jackline_budget_run_sets` on first start. Each reservation is one transaction serialized by a transaction-scoped advisory lock per `key_prefix`, so checks and reservations are atomic across gateways; settlements and run-label writes use the same tables. TLS uses rustls with Mozilla roots for `sslmode=require`/`verify-full`; `sslmode=disable` is for a local or already-isolated connection. Daily/minute counter rows and expired run sets are cleaned up on reservations, and crash settlement works as for Redis. Tests run against PostgreSQL when `JACKLINE_TEST_POSTGRES_URL` is set (Linux CI starts a Postgres container).
+
 ```bash
 OPENAI_API_KEY=sk-... JACKLINE_GATEWAY_KEYS=gw-key-1 jackline-gateway serve --config jackline.toml
 ```
@@ -474,7 +486,7 @@ allow_tools = ["search_documents", "refund_order"]
 flat_history = true
 ```
 
-Both are kept in the gateway's journal, like endorsements. With `[budget_store] kind = "redis"`, gateways also share them, with endorsements and the tool calls each gateway sent, through the same Redis (kept for a week), so a run can move between gateways. If Redis can't be reached, `on_error` decides as for budgets: `closed` refuses the call, `open` falls back to this gateway's journal. With the in-memory store, keep a run on one gateway.
+Both are kept in the gateway's journal, like endorsements. With `[budget_store] kind = "redis"` or `"postgres"`, gateways also share them, with endorsements and the tool calls each gateway sent, through the same store (kept for a week), so a run can move between gateways. If the shared store can't be reached, `on_error` decides as for budgets: `closed` refuses the call, `open` falls back to this gateway's journal. With the in-memory store, keep a run on one gateway.
 
 **Blocking.** The gateway never holds back text, only the events that make up a tool call, and only until the call is complete. In `enforce`, a blocked call is replaced by text the model and the client can read: the `refusal_text`, with `{tool}` and `{reason}` filled in.
 

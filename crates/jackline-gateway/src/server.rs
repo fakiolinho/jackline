@@ -16,6 +16,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::budget::{BudgetStore, Budgets, Exceeded, Reservation};
+use crate::budget_postgres::PostgresBudgets;
 use crate::budget_redis::RedisBudgets;
 use crate::config::{Config, Mode, OnJournalError, PayloadMode, StoreKind};
 use crate::control::{ControlState, KeyInfo};
@@ -329,18 +330,31 @@ impl App {
                     &config.budget_store.key_prefix,
                 )
                 .await?;
-                // Redis keeps the counters; only what this gateway left
-                // reserved when it stopped needs settling, at its reservation.
-                for call in &closed {
-                    if let Ok(scope) = Scope::parse(&call.scope) {
-                        let r =
-                            redis.reservation_for(&scope, call.started_ms, call.reserved_micros);
-                        redis.settle(&r, call.reserved_micros).await?;
-                    }
-                }
                 BudgetStore::Redis(redis)
             }
+            StoreKind::Postgres => {
+                let env = &config.budget_store.url_env;
+                let url = std::env::var(env).map_err(|_| {
+                    anyhow::anyhow!("budget_store is postgres, but {env} isn't set")
+                })?;
+                let postgres = PostgresBudgets::connect(
+                    config.budgets.clone(),
+                    &url,
+                    &config.budget_store.key_prefix,
+                )
+                .await?;
+                BudgetStore::Postgres(postgres)
+            }
         };
+        // A shared store keeps the counters; only what this gateway left
+        // reserved when it stopped needs settling, at its reservation.
+        for call in &closed {
+            if let Ok(scope) = Scope::parse(&call.scope) {
+                budgets
+                    .settle_crashed(&scope, call.started_ms, call.reserved_micros)
+                    .await?;
+            }
+        }
         let controls = ControlState::load(&journal, now, config.tripwires.window_ms())?;
         let known_keys: Vec<KeyInfo> = if config.auth.disabled {
             vec![KeyInfo {
@@ -1171,19 +1185,17 @@ async fn endorse(State(app): State<Arc<App>>, req: Request) -> Response {
             Value::Null,
         );
     };
-    if let BudgetStore::Redis(r) = &app.budgets {
-        if let Err(e) = r.add_to_run(run, "endorsed", &ids).await {
-            return api_error(
-                endpoint,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "jackline_budget_store_unavailable",
-                "budget_store_unavailable",
-                &format!(
-                    "Jackline gateway: the endorsement couldn't be shared with other gateways: {e}"
-                ),
-                Value::Null,
-            );
-        }
+    if let Err(e) = app.budgets.add_to_run(run, "endorsed", &ids).await {
+        return api_error(
+            endpoint,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_budget_store_unavailable",
+            "budget_store_unavailable",
+            &format!(
+                "Jackline gateway: the endorsement couldn't be shared with other gateways: {e}"
+            ),
+            Value::Null,
+        );
     }
     match app.journal.endorse(run, &ids, now_ms()) {
         Ok(n) => axum::Json(json!({"run_id": run, "endorsed": n})).into_response(),
@@ -2157,28 +2169,25 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let mut context_sources: Vec<(String, String)> = Vec::new();
     let labels = match (&policy, &json_body) {
         (Some(p), Some(b)) => {
-            // With Redis, every gateway's view of the run; else this one's.
-            let shared = match &app.budgets {
-                BudgetStore::Redis(r) => match r.run_sets(&run_id).await {
-                    Ok(sets) => Some(sets),
-                    Err(e) => {
-                        app.metrics.count("budget_store_error");
-                        tracing::error!(error = %e, "budget store unavailable");
-                        if app.config.budget_store.on_error == OnJournalError::Closed {
-                            app.budgets.settle(&reservation, 0);
-                            return api_error(
-                                endpoint,
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "jackline_budget_store_unavailable",
-                                "budget_store_unavailable",
-                                "Jackline gateway: the budget store can't be reached, so the call wasn't forwarded.",
-                                Value::Null,
-                            );
-                        }
-                        None
+            // With a shared store, every gateway's view of the run; else this one's.
+            let shared = match app.budgets.run_sets(&run_id).await {
+                Ok(sets) => sets,
+                Err(e) => {
+                    app.metrics.count("budget_store_error");
+                    tracing::error!(error = %e, "budget store unavailable");
+                    if app.config.budget_store.on_error == OnJournalError::Closed {
+                        app.budgets.settle(&reservation, 0);
+                        return api_error(
+                            endpoint,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "jackline_budget_store_unavailable",
+                            "budget_store_unavailable",
+                            "Jackline gateway: the budget store can't be reached, so the call wasn't forwarded.",
+                            Value::Null,
+                        );
                     }
-                },
-                BudgetStore::Memory(_) => None,
+                    None
+                }
             };
             let mut endorsed = app.journal.endorsed(&run_id).unwrap_or_default();
             if let Some(sets) = &shared {
@@ -2255,14 +2264,12 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                     }
                 }
             }
-            if let BudgetStore::Redis(r) = &app.budgets {
-                let members: Vec<String> = new_sources
-                    .iter()
-                    .map(|(s, l)| format!("{s}\t{l}"))
-                    .collect();
-                if let Err(e) = r.add_to_run(&run_id, "labels", &members).await {
-                    tracing::error!(error = %e, "recording a run's labels in Redis failed");
-                }
+            let members: Vec<String> = new_sources
+                .iter()
+                .map(|(s, l)| format!("{s}\t{l}"))
+                .collect();
+            if let Err(e) = app.budgets.add_to_run(&run_id, "labels", &members).await {
+                tracing::error!(error = %e, "recording a run's labels in the budget store failed");
             }
             if let Err(e) = app.journal.record_labels(&run_id, &new_sources) {
                 app.metrics.count("journal_error");
@@ -2979,16 +2986,18 @@ impl Call {
         if let Some(v) = &f.tool_verdict {
             self.app.metrics.count(&format!("tool_{v}"));
         }
-        // Gateways sharing Redis learn which tool calls this one sent, for
-        // `strict_history`.
-        if let (BudgetStore::Redis(r), Some(g)) = (&self.app.budgets, &self.gate) {
+        // Gateways sharing a budget store learn which tool calls this one
+        // sent, for `strict_history`.
+        if let Some(g) = &self.gate {
             let ids: Vec<String> = g
                 .findings
                 .iter()
                 .filter(|f| !f.call_id.is_empty())
                 .map(|f| f.call_id.clone())
                 .collect();
-            r.add_to_run_in_background(&self.run_id, "seen", ids);
+            self.app
+                .budgets
+                .add_to_run_in_background(&self.run_id, "seen", ids);
         }
         if let Some(otel) = &self.app.otel {
             otel.emit(&crate::otel::CallTelemetry {

@@ -5,6 +5,7 @@
 pub mod approvals;
 pub mod brake;
 pub mod budget;
+pub mod budget_postgres;
 pub mod budget_redis;
 pub mod config;
 pub mod control;

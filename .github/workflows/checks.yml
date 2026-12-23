@@ -57,6 +57,12 @@ jobs:
         run: |
           docker run -d --name redis -p 6379:6379 redis:7-alpine
           echo "JACKLINE_TEST_REDIS_URL=redis://127.0.0.1:6379" >> "$GITHUB_ENV"
+      - name: Postgres for the gateway tests
+        if: runner.os == 'Linux'
+        run: |
+          docker run -d --name postgres -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:17-alpine
+          for _ in $(seq 1 30); do docker exec postgres pg_isready -U postgres && break; sleep 1; done
+          echo "JACKLINE_TEST_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable" >> "$GITHUB_ENV"
       - run: cargo test --workspace --exclude jackline-py
 
   python:
@@ -107,6 +113,11 @@ jobs:
         run: |
           docker run -d --name redis -p 6379:6379 redis:7-alpine
           echo "JACKLINE_TEST_REDIS_URL=redis://127.0.0.1:6379" >> "$GITHUB_ENV"
+      - name: Postgres for the gateway tests
+        run: |
+          docker run -d --name postgres -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:17-alpine
+          for _ in $(seq 1 30); do docker exec postgres pg_isready -U postgres && break; sleep 1; done
+          echo "JACKLINE_TEST_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable" >> "$GITHUB_ENV"
       - name: Rust
         run: |
           cargo llvm-cov --workspace --exclude jackline-py --exclude jackline-node --summary-only | tee rust-coverage.txt

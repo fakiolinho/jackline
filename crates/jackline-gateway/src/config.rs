@@ -357,6 +357,8 @@ pub enum StoreKind {
     Memory,
     /// In Redis, shared by every gateway that points at it.
     Redis,
+    /// In PostgreSQL, shared by every gateway that points at it.
+    Postgres,
 }
 
 /// Where budget counters live (`[budget_store]`).
@@ -720,7 +722,12 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let raw: RawConfig = toml::from_str(text)?;
+        let mut raw: RawConfig = toml::from_str(text)?;
+        if raw.budget_store.kind == StoreKind::Postgres
+            && raw.budget_store.url_env == default_redis_env()
+        {
+            raw.budget_store.url_env = "JACKLINE_POSTGRES_URL".into();
+        }
         let mut book = PriceBook::default();
         for (model, p) in &raw.prices {
             let input = micros(p.input, "input price")?;
@@ -1060,6 +1067,38 @@ mod tests {
         assert_eq!(c.auth.keys_env, "JACKLINE_GATEWAY_KEYS");
         assert!(!c.auth.disabled);
         assert_eq!(c.upstream.api_key_env, "OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn parses_postgres_budget_store_and_its_default_env() {
+        let c = Config::parse(
+            r#"
+            journal = "j.db"
+            [upstream]
+            base_url = "https://api.openai.com/v1"
+            [budget_store]
+            kind = "postgres"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.budget_store.kind, StoreKind::Postgres);
+        assert_eq!(c.budget_store.url_env, "JACKLINE_POSTGRES_URL");
+        let c = Config::parse(
+            r#"
+            journal = "j.db"
+            [upstream]
+            base_url = "https://api.openai.com/v1"
+            [budget_store]
+            kind = "postgres"
+            url_env = "MY_PG_URL"
+            key_prefix = "team"
+            on_error = "open"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.budget_store.url_env, "MY_PG_URL");
+        assert_eq!(c.budget_store.key_prefix, "team");
+        assert_eq!(c.budget_store.on_error, OnJournalError::Open);
     }
 
     #[test]
