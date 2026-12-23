@@ -6,6 +6,7 @@ All notable changes to Jackline are listed here. The format follows [Keep a Chan
 
 ### Breaking
 
+- **Approval digests bind the run and capability.** Kernel approval digests now include the run ID and capability ID as well as the effect, argument labels and call label (guarantee G5). A paused run from an older version that is resumed with a supplied approval may ask again because its recomputed digest differs. Journal schema and entry fields are unchanged.
 - **Gateway journal format.** The gateway now writes the shared Jackline run journal format instead of its own `jackline-gateway-2` tables: gateway calls are kernel `run_started`/`intent`/`result` entries, and `serve`/`verify` refuse old gateway journals. Move existing journals with `jackline-gateway migrate --journal old.db --out new.db` (verified, source untouched) before upgrading. Library and gateway readers now share format version `1`.
 
 ### Added

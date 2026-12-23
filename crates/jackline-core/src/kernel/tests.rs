@@ -1474,6 +1474,51 @@ fn an_approved_call_runs_and_the_human_saw_the_real_call() {
 }
 
 #[test]
+fn approval_digest_binds_run_and_capability() {
+    let digest_for_run = |run_id: &str| -> String {
+        let mut k = kernel();
+        start_m4(
+            &mut k,
+            run_id,
+            approve_rule("send_reply"),
+            BudgetConfig::default(),
+            None,
+        );
+        untrusted_context(&mut k, run_id);
+        let mut request = req("root", "send_reply", json!({"to": "ann@x.com"}));
+        let cap = k.grant(run_id, Ledger::ROOT, "send_reply", None).unwrap();
+        assert_eq!(
+            cap, 1,
+            "fresh kernel gives the same capability id for both runs"
+        );
+        request.capability = Some(cap);
+        needs_approval(k.propose(run_id, request).unwrap()).digest
+    };
+    assert_ne!(
+        digest_for_run("r1"),
+        digest_for_run("r2"),
+        "the run id is bound"
+    );
+
+    let mut k = kernel();
+    start_m4(
+        &mut k,
+        "r",
+        approve_rule("send_reply"),
+        BudgetConfig::default(),
+        None,
+    );
+    untrusted_context(&mut k, "r");
+    let mut first = req("root", "send_reply", json!({"to": "ann@x.com"}));
+    first.capability = Some(k.grant("r", Ledger::ROOT, "send_reply", None).unwrap());
+    let first = needs_approval(k.propose("r", first).unwrap()).digest;
+    let mut second = req("root", "send_reply", json!({"to": "ann@x.com"}));
+    second.capability = Some(k.grant("r", Ledger::ROOT, "send_reply", None).unwrap());
+    let second = needs_approval(k.propose("r", second).unwrap()).digest;
+    assert_ne!(first, second, "the capability is bound");
+}
+
+#[test]
 fn a_denied_call_is_refused_and_its_reservation_released() {
     let mut k = kernel();
     start_m4(&mut k, "r", approve_rule("send_reply"), usd_budget(M), None);

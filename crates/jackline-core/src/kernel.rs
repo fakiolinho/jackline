@@ -1557,6 +1557,8 @@ impl Kernel {
             "effect": digest,
             "args": serde_json::to_value(&labels).expect("labels serialize"),
             "call": serde_json::to_value(&c.call_label).expect("labels serialize"),
+            "run": run_id,
+            "capability": req.capability,
         })));
         let mut request = ApprovalRequest {
             approval_id: identity.to_string(),

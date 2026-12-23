@@ -96,7 +96,7 @@ Without an approver, a call that needs approval is refused with `jl.ApprovalRequ
 | `arg_labels` | Each argument's full label. |
 | `call_label` | The run's context label when the call was decided. |
 | `findings` | The rules that asked for approval, as data. |
-| `digest` | A hash of the call and its labels; the decision is bound to it. |
+| `digest` | A hash of the call, its labels, run ID and capability; the decision is bound to it. |
 | `expires_at` | When the request lapses (Unix time). |
 
 The model's own account of what it is doing is never used to describe the call. A model that has read an attacker's text can narrate anything; the summary shows what will actually happen.
@@ -123,7 +123,7 @@ done = await jl.resume(email_agent, "p1", journal="appr4.db",
 
 ## An approval covers one exact call
 
-The decision is bound to the call's digest, which covers the tool, its arguments and their labels. If anything changed between the request and the resume, the old "yes" doesn't apply and the run asks again:
+The decision is bound to the call's digest, which covers the tool, its arguments and their labels, the capability and the run. If anything changed between the request and the resume, the old "yes" doesn't apply and the run asks again:
 
 ```python
 async def changed_agent(run: jl.Run) -> str:

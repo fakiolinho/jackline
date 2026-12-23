@@ -178,7 +178,7 @@ An explicit `run.endorse` or `run.declassify`.
 | Field | Meaning |
 |---|---|
 | `identity`, `account`, `target` | The call. |
-| `digest` | Hex BLAKE3 of the canonical `{"effect": <intent digest>, "args": {name: <label>}, "call": <call label>}`. A decision applies only to a call with the same digest. |
+| `digest` | Hex BLAKE3 of the canonical `{"effect": <intent digest>, "args": {name: <label>}, "call": <call label>, "run": <run id>, "capability": <capability id or null>}`. A decision applies only to a call with the same digest. |
 | `summary` | The text shown to the human, written by the kernel. |
 | `findings` | Why a human is asked. |
 | `requested_at_ms`, `expires_ms` | Unix milliseconds. |
@@ -319,7 +319,7 @@ Other digests use the same encoding:
 | Digest | Input |
 |---|---|
 | Effect `digest` | `{"kind", "target", "args"}` |
-| Approval `digest` | `{"effect", "args" (labels), "call" (label)}` |
+| Approval `digest` | `{"effect", "args" (labels), "call" (label), "run", "capability"}` |
 | `output_digest` | the agent's output |
 | `manifest_digest` | the MCP manifest `{"name", "description", "input_schema"}` |
 | Sub-run `digest` | the effect digest of kind `spawn`, target `sub-run`, args = the sub-run's limits |
