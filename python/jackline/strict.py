@@ -2,10 +2,11 @@
 
 ``jl.strict()`` patches ``socket.socket.connect``/``connect_ex``/``sendto``/
 ``sendmsg``, name resolution (``getaddrinfo``/``gethostbyname*``/
-``gethostbyaddr``), ``subprocess.Popen``, the ``os`` process primitives
-(``system``, ``popen``, ``fork``, ``spawn*``, ``exec*``, ``posix_spawn*``) and
-the low-level process launchers used by ``multiprocessing`` (``_posixsubprocess.fork_exec``
-on POSIX, ``_winapi.CreateProcess`` on Windows) while it is active.
+``gethostbyaddr``), ``subprocess.Popen``, the ``os``/``posix`` process
+primitives (``system``, ``popen``, ``fork``, ``forkpty``, ``spawn*``,
+``exec*``, ``posix_spawn*``, ``startfile``) and the low-level process
+launchers used by ``multiprocessing`` (``_posixsubprocess.fork_exec`` on
+POSIX, ``_winapi.CreateProcess`` on Windows) while it is active.
 Network connections, DNS lookups and subprocess launches during a
 Jackline-mediated effect (a tool, model adapter, approver or reconciler) are
 allowed; ones made by host code outside one are refused or warned about. It
@@ -50,6 +51,7 @@ _orig_run_in_executor = None
 _orig_popen_init = None
 _orig_os_system = None
 _orig_os_procs: dict[str, object] = {}
+_orig_posix_procs: list[tuple[object, str, object]] = []
 _orig_fork_exec = None
 _orig_create_process = None
 
@@ -78,7 +80,7 @@ def _check(what: str) -> None:
 def _install() -> None:
     global _installed, _orig_connect, _orig_connect_ex, _orig_sendto, _orig_sendmsg
     global _orig_getaddrinfo, _orig_gethostbyname, _orig_gethostbyname_ex, _orig_gethostbyaddr
-    global _orig_run_in_executor, _orig_popen_init, _orig_os_system, _orig_os_procs
+    global _orig_run_in_executor, _orig_popen_init, _orig_os_system, _orig_os_procs, _orig_posix_procs
     global _orig_fork_exec, _orig_create_process
     if _installed:
         return
@@ -174,9 +176,10 @@ def _install() -> None:
     subprocess.Popen.__init__ = popen_init  # type: ignore[method-assign]
     os.system = os_system  # type: ignore[assignment]
     _orig_os_procs = {}
-    for name in (
+    process_names = (
         "popen",
         "fork",
+        "forkpty",
         "posix_spawn",
         "posix_spawnp",
         "spawnl",
@@ -195,7 +198,9 @@ def _install() -> None:
         "execve",
         "execvp",
         "execvpe",
-    ):
+        "startfile",
+    )
+    for name in process_names:
         original = getattr(os, name, None)
         if not callable(original):
             continue
@@ -206,6 +211,25 @@ def _install() -> None:
             return _original(*args, **kwargs)  # type: ignore[operator]
 
         setattr(os, name, guarded)
+    # ``os`` forwards most of these from the ``posix`` module at import time, so
+    # patching ``os`` alone leaves ``import posix; posix.fork()`` unguarded.
+    try:
+        import posix
+    except ImportError:
+        posix = None
+    if posix is not None:
+        _orig_posix_procs = []
+        for name in (*process_names, "system"):
+            original = getattr(posix, name, None)
+            if not callable(original):
+                continue
+
+            def guarded_posix(*args: object, _original: object = original, **kwargs: object) -> object:
+                _check("subprocess")
+                return _original(*args, **kwargs)  # type: ignore[operator]
+
+            setattr(posix, name, guarded_posix)
+            _orig_posix_procs.append((posix, name, original))
     try:
         import _posixsubprocess
 
@@ -240,7 +264,7 @@ def _install() -> None:
 def _uninstall() -> None:
     global _installed, _orig_connect, _orig_connect_ex, _orig_sendto, _orig_sendmsg
     global _orig_getaddrinfo, _orig_gethostbyname, _orig_gethostbyname_ex, _orig_gethostbyaddr
-    global _orig_run_in_executor, _orig_popen_init, _orig_os_system, _orig_os_procs
+    global _orig_run_in_executor, _orig_popen_init, _orig_os_system, _orig_os_procs, _orig_posix_procs
     global _orig_fork_exec, _orig_create_process
     if not _installed:
         return
@@ -269,6 +293,9 @@ def _uninstall() -> None:
     for name, original in _orig_os_procs.items():
         setattr(os, name, original)
     _orig_os_procs = {}
+    for module, name, original in _orig_posix_procs:
+        setattr(module, name, original)
+    _orig_posix_procs = []
     if _orig_fork_exec is not None:
         import _posixsubprocess
 

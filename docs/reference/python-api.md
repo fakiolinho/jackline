@@ -388,8 +388,8 @@ A best-effort runtime guard against unmediated network and subprocess calls
 from Python host code. While active, `socket.socket.connect`/`connect_ex`/
 `sendto`/`sendmsg` for IPv4/IPv6, DNS lookups (`getaddrinfo`, `gethostbyname*`,
 `gethostbyaddr`), `subprocess.Popen` (and so `subprocess.run` and friends),
-the `os` process primitives (`system`, `popen`, `fork`, `spawn*`, `exec*`,
-`posix_spawn*`) and the low-level launchers used by `multiprocessing`
+the `os` and `posix` process primitives (`system`, `popen`, `fork`, `forkpty`,
+`spawn*`, `exec*`, `posix_spawn*`, `startfile`) and the low-level launchers used by `multiprocessing`
 (`_posixsubprocess.fork_exec` on POSIX, `_winapi.CreateProcess` on Windows) are
 patched: outside a Jackline-mediated effect (a tool call, model adapter,
 approver or reconciler) they raise `jl.UnmediatedCall` in `"refuse"` mode or
@@ -399,8 +399,9 @@ tool or model adapter are allowed (asyncio executor calls copy the context).
 Nested contexts work (refuse wins); the patched methods are restored when the
 outermost context exits.
 
-It cannot see native/extension code, already-open sockets or handles, or
-background threads that don't inherit the context. Use it as a warning rail
+It cannot see native/extension code, already-open sockets or handles,
+background threads that don't inherit the context, or process functions bound
+with `from os import ...` before strict mode starts. Use it as a warning rail
 alongside `jackline check` and a sandbox, not as the only control.
 
 ## Values and labels

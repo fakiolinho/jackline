@@ -321,3 +321,50 @@ def test_strict_refuses_multiprocessing_spawn_and_restores_launchers():
     with jl.strict():
         assert _posixsubprocess.fork_exec is not original
     assert _posixsubprocess.fork_exec is original
+
+
+def test_strict_refuses_posix_module_process_aliases():
+    try:
+        import posix
+    except ImportError:
+        pytest.skip("no posix module on this platform")
+
+    # Replace fork/forkpty with harmless sentinels: if the guard fails the
+    # test records a call instead of forking the pytest process.
+    original_fork = posix.fork
+    calls: list[str] = []
+
+    def fake_fork() -> int:
+        calls.append("fork")
+        return 0
+
+    posix.fork = fake_fork
+    try:
+        with pytest.raises(jl.UnmediatedCall, match="unmediated subprocess"):
+            with jl.strict():
+                posix.fork()
+        assert calls == []
+        assert posix.fork is fake_fork
+    finally:
+        posix.fork = original_fork
+
+    with pytest.raises(jl.UnmediatedCall, match="unmediated subprocess"):
+        with jl.strict():
+            posix.system("exit 0")
+
+    if hasattr(posix, "forkpty"):
+        original_forkpty = posix.forkpty
+
+        def fake_forkpty() -> tuple[int, int]:
+            calls.append("forkpty")
+            return (-1, -1)
+
+        posix.forkpty = fake_forkpty
+        try:
+            with pytest.raises(jl.UnmediatedCall, match="unmediated subprocess"):
+                with jl.strict():
+                    posix.forkpty()
+            assert calls == []
+            assert posix.forkpty is fake_forkpty
+        finally:
+            posix.forkpty = original_forkpty
