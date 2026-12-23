@@ -84,9 +84,12 @@ automatic and never modifies the source file.
 
 Journal format version `1` is frozen for 1.0 under these rules. The freeze is
 guarded by tests that pin the SQLite schema (`entries`, `heads`, `meta`) and
-golden chain hashes for the core entry kinds (`RunStarted`, `Intent`, `Result`,
-`Refused`, `RunEnded`), so an accidental serialization or schema change fails CI
-until the format version and migration are updated deliberately.
+golden chain hashes for every format-1 entry kind (`RunStarted`, `Intent`,
+`Result`, `Refused`, `GrantIssued`, `Reveal`, `Relabel`,
+`ApprovalRequested`, `ApprovalDecided`, `InDoubtResolved`, `Resumed`,
+`SubRunStarted`, `SubRunEnded`, `RunEnded`), so an accidental serialization
+or schema change fails CI until the format version and migration are updated
+deliberately.
 
 ### Freeze guards
 

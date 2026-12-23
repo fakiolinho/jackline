@@ -487,6 +487,129 @@ mod tests {
                 spent: CostVector::default(),
             },
         );
+        let e5 = StoredEntry::new(
+            "frozen-run",
+            5,
+            e4.hash,
+            Entry::GrantIssued {
+                capability: 1,
+                tool: "search".into(),
+                account: 0,
+                parent: None,
+                max_calls: Some(3),
+                expires_ms: Some(5_000),
+                constraints: Default::default(),
+                manifest_digest: Some("manifest".into()),
+            },
+        );
+        let e6 = StoredEntry::new(
+            "frozen-run",
+            6,
+            e5.hash,
+            Entry::Reveal {
+                account: 0,
+                label: Label::untrusted_private(),
+            },
+        );
+        let e7 = StoredEntry::new(
+            "frozen-run",
+            7,
+            e6.hash,
+            Entry::Relabel {
+                account: 0,
+                action: "endorse".into(),
+                reason: "ok".into(),
+                evidence: Some("check@root#1".into()),
+                before: Label::untrusted_private(),
+                after: Label::trusted_public(),
+            },
+        );
+        let e8 = StoredEntry::new(
+            "frozen-run",
+            8,
+            e7.hash,
+            Entry::ApprovalRequested {
+                identity: CallIdentity {
+                    task_path: "root".into(),
+                    seq: 2,
+                },
+                account: 0,
+                target: "pay".into(),
+                digest: "ad".into(),
+                summary: "Approve pay(1)".into(),
+                findings: vec![Finding {
+                    rule: "requires_trusted".into(),
+                    rule_index: 0,
+                    why: "untrusted".into(),
+                }],
+                requested_at_ms: 2_000,
+                expires_ms: 3_000,
+            },
+        );
+        let e9 = StoredEntry::new(
+            "frozen-run",
+            9,
+            e8.hash,
+            Entry::ApprovalDecided {
+                identity: CallIdentity {
+                    task_path: "root".into(),
+                    seq: 2,
+                },
+                approved: true,
+                by: "alice".into(),
+                reason: "ok".into(),
+                decided_at_ms: 2_500,
+            },
+        );
+        let e10 = StoredEntry::new(
+            "frozen-run",
+            10,
+            e9.hash,
+            Entry::InDoubtResolved {
+                identity: CallIdentity {
+                    task_path: "root".into(),
+                    seq: 3,
+                },
+                effect_id: 9,
+                committed: false,
+                by: "reconciler".into(),
+            },
+        );
+        let e11 = StoredEntry::new(
+            "frozen-run",
+            11,
+            e10.hash,
+            Entry::Resumed {
+                code_version: Some("v2".into()),
+                code_changed: true,
+                jackline_version: "0.8.1".into(),
+                resumed_at_ms: 4_000,
+            },
+        );
+        let e12 = StoredEntry::new(
+            "frozen-run",
+            12,
+            e11.hash,
+            Entry::SubRunStarted {
+                identity: CallIdentity {
+                    task_path: "root".into(),
+                    seq: 4,
+                },
+                parent_account: 0,
+                account: 1,
+                budget: BudgetConfig::default(),
+                digest: "sub".into(),
+            },
+        );
+        let e13 = StoredEntry::new(
+            "frozen-run",
+            13,
+            e12.hash,
+            Entry::SubRunEnded {
+                account: 1,
+                spent: CostVector::default(),
+            },
+        );
         // Changing any serialized field of these entries (or the canonical
         // encoding / chain hash) changes these hashes: a format version bump
         // and migration are required instead.
@@ -510,7 +633,46 @@ mod tests {
             canonical::hex(&e4.hash),
             "a10ed75c46d3b77fd9adc3b6cde1df85dd268873837ebda80122de8a38c915b9"
         );
-        assert_eq!(verify_chain(&[e0, e1, e2, e3, e4]), Ok(()));
+        assert_eq!(
+            canonical::hex(&e5.hash),
+            "a11ce33ce9fbe9a752d2791ff5abfaf3bf946c9d7ac4504457d3b069363ad4c8"
+        );
+        assert_eq!(
+            canonical::hex(&e6.hash),
+            "36933cafbdd837b483c989e7a535c2051db56b9dc9ee5efd42fdb949899576a9"
+        );
+        assert_eq!(
+            canonical::hex(&e7.hash),
+            "3c19ce1337c133140273c891ab68c13011105efeff9de4c271ac21f127ca6d39"
+        );
+        assert_eq!(
+            canonical::hex(&e8.hash),
+            "aa0a17a505ed7e48d21a926304eea0bfb8b4bb11633d8ad46faaed182cbb9b97"
+        );
+        assert_eq!(
+            canonical::hex(&e9.hash),
+            "dea20253f8908e07b6f113f7a8376fd465db1a0d3e28f53d6b067d9dc29f1c18"
+        );
+        assert_eq!(
+            canonical::hex(&e10.hash),
+            "c4adcaa4096137f4b3f109e0d2bb8b2bf8a2805fa890f2384f286dd3fecedf14"
+        );
+        assert_eq!(
+            canonical::hex(&e11.hash),
+            "ca3514f6f0972cef52853046ca2697f3d64b28c83451a2a7693c2698c4f9f171"
+        );
+        assert_eq!(
+            canonical::hex(&e12.hash),
+            "d6dd762458bf1bafefc696d458ad94ab0c5d713b2dae578298e3121c8cbf1902"
+        );
+        assert_eq!(
+            canonical::hex(&e13.hash),
+            "11b8cc29d8c6398aaba502284d776041d730176be115ec13ac4310e2941d0728"
+        );
+        assert_eq!(
+            verify_chain(&[e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13]),
+            Ok(())
+        );
     }
 
     #[test]
