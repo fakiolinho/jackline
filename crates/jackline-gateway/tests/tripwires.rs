@@ -31,8 +31,10 @@ async fn fake_responses(State(seen): State<Arc<std::sync::Mutex<Seen>>>) -> Resp
         "input_tokens_details": {"cached_tokens": 400},
         "output_tokens": 50
     });
-    axum::Json(json!({"id": "r", "status": "completed", "output": [], "usage": usage}))
-        .into_response()
+    jackline_gateway::json_response(
+        json!({"id": "r", "status": "completed", "output": [], "usage": usage}),
+    )
+    .into_response()
 }
 
 fn temp_journal(name: &str) -> std::path::PathBuf {

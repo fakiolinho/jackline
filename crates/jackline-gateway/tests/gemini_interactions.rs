@@ -88,7 +88,7 @@ async fn interactions(State(log): State<Log>, req: Request) -> Response {
         "usage": usage,
     });
     if !stream {
-        return axum::Json(resp).into_response();
+        return jackline_gateway::json_response(resp).into_response();
     }
     let mut events = vec![json!({
         "event_type": "interaction.created",
