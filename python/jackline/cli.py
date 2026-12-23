@@ -7,6 +7,8 @@
     jackline replay module:agent RUN replay a run offline; exit 1 on divergence
     jackline verify module:agent     replay every finished run; for CI
     jackline policy simulate         re-evaluate a candidate policy over recorded calls
+    jackline snapshot RUN --until CALL -o OUT
+                                      cut a run into a test fixture journal
     jackline check PATH...           best-effort lint for agent code
 
 Every command takes ``--journal`` (default ``jackline.db``) and ``--json``.
@@ -24,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from . import journal as _journal
+from ._run import _open
 from ._run import replay as _replay
 from .errors import Divergence, JacklineError
 
@@ -461,6 +464,33 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
     _emit(out, args.json, render)
     return 0 if out["identical"] else 1
+
+
+def _snapshot_inputs(args: argparse.Namespace) -> tuple[str, str]:
+    if len(args.paths) == 2:
+        return args.paths[0], args.paths[1]
+    if len(args.paths) == 1:
+        return args.journal, args.paths[0]
+    raise _UsageError("snapshot takes [JOURNAL] RUN")
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    journal, run = _snapshot_inputs(args)
+    count = _open(journal).snapshot(run, args.out, args.until)
+    out = {
+        "run_id": run,
+        "source": str(journal),
+        "output": args.out,
+        "until": args.until,
+        "entries": count,
+    }
+
+    def render(o: dict[str, Any]):
+        cutoff = f"through {o['until']}" if o["until"] else "whole run"
+        print(f"snapshot {o['run_id']} -> {o['output']} ({o['entries']} entries, {cutoff})")
+
+    _emit(out, args.json, render)
+    return 0
 
 
 def cmd_policy_simulate(args: argparse.Namespace) -> int:
@@ -916,6 +946,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("saves", help="what the guardrails stopped: refused calls, denials, duplicates prevented")
     p.add_argument("--since", help="only runs started in the last 7d, 24h, 30m, ...")
     p.set_defaults(fn=cmd_saves)
+    p = sub.add_parser("snapshot", help="cut a run into a test fixture journal")
+    p.add_argument("paths", nargs="+", metavar="[JOURNAL] RUN")
+    p.add_argument("--until", metavar="CALL", help="call identity like root#3 to stop after")
+    p.add_argument("-o", "--out", required=True, help="new journal file to write")
+    p.set_defaults(fn=cmd_snapshot)
     p = sub.add_parser("policy", help="inspect and simulate policies")
     policy_sub = p.add_subparsers(dest="policy_command", required=True)
     ps = policy_sub.add_parser("simulate", help="re-evaluate a candidate policy over recorded calls")
@@ -928,7 +963,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         # Opening a journal that doesn't exist would create an empty one.
-        if args.command != "check":
+        if args.command == "snapshot":
+            source, _ = _snapshot_inputs(args)
+            if not Path(source).is_file():
+                raise _UsageError(f"no journal at {source} (pass --journal PATH before the command)")
+        elif args.command != "check":
             for journal in dict.fromkeys([args.journal, getattr(args, "journal_b", None)]):
                 if journal and not Path(journal).is_file():
                     raise _UsageError(f"no journal at {journal} (pass --journal PATH before the command)")

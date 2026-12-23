@@ -54,6 +54,42 @@ impl SqliteStore {
         )
     }
 
+    /// Write a new single-file journal containing `entries`. The output must
+    /// not exist. After writing, the WAL is checkpointed and the file is
+    /// switched out of WAL mode so the fixture can be copied on its own.
+    pub fn write_snapshot(
+        path: impl AsRef<Path>,
+        entries: &[StoredEntry],
+    ) -> Result<(), StoreError> {
+        let path = path.as_ref();
+        if path.exists() {
+            return Err(StoreError(format!(
+                "snapshot output `{}` already exists; choose another path",
+                path.display()
+            )));
+        }
+        if entries.is_empty() {
+            return Err(StoreError("cannot write an empty snapshot".into()));
+        }
+        let result = (|| {
+            let store = Self::open(path)?;
+            JournalStore::append(&store, entries)?;
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")
+                .map_err(err)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+            for suffix in ["-wal", "-shm"] {
+                let mut side = path.as_os_str().to_os_string();
+                side.push(suffix);
+                let _ = std::fs::remove_file(std::path::PathBuf::from(side));
+            }
+        }
+        result
+    }
+
     fn init(conn: Connection, key: Option<[u8; 32]>) -> Result<Self, StoreError> {
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(err)?;

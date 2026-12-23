@@ -156,6 +156,8 @@ pub enum KernelError {
     RunExists(String),
     #[error("run `{0}` is not in this journal")]
     RunNotFound(String),
+    #[error("no call `{call}` in run `{run_id}`; calls look like root#3 or root/0/1#0")]
+    UnknownCall { run_id: String, call: String },
     #[error("run `{0}` is not open")]
     UnknownRun(String),
     #[error("run `{0}` has already ended")]
@@ -2734,6 +2736,77 @@ impl Kernel {
 
     pub fn list_runs(&self) -> Result<Vec<String>, KernelError> {
         Ok(self.store.list_runs()?)
+    }
+
+    /// A verified prefix of a run for a snapshot fixture. With `until`, the
+    /// prefix ends just after that call's result (or refusal, sub-run end,
+    /// pause or in-doubt resolution); without it, the whole run is returned.
+    /// The entries keep their original sequence numbers and hash chain.
+    pub fn snapshot_entries(
+        &self,
+        run_id: &str,
+        until: Option<&str>,
+    ) -> Result<Vec<StoredEntry>, KernelError> {
+        let entries = self.entries(run_id)?;
+        let Some(call) = until else {
+            return Ok(entries);
+        };
+        let matching: Vec<(usize, &Entry)> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                entry_identity(&e.entry)
+                    .filter(|id| id.to_string() == call)
+                    .map(|_| (i, &e.entry))
+            })
+            .collect();
+        if matching.is_empty() {
+            return Err(KernelError::UnknownCall {
+                run_id: run_id.into(),
+                call: call.into(),
+            });
+        }
+        // Entries for one identity are in lifecycle order, so the last one is
+        // the furthest the call got (for example its result or resolution).
+        let mut cut = matching.last().expect("non-empty").0;
+        if let Some((i, Entry::Intent { effect_id, .. })) = matching
+            .iter()
+            .find(|(_, e)| matches!(e, Entry::Intent { .. }))
+        {
+            if let Some((j, _)) = entries.iter().enumerate().rev().find(
+                |(_, e)| matches!(&e.entry, Entry::Result { effect_id: id, .. } if id == effect_id),
+            ) {
+                if j > *i {
+                    cut = cut.max(j);
+                }
+            }
+        }
+        if let Some((i, Entry::SubRunStarted { account, .. })) = matching
+            .iter()
+            .find(|(_, e)| matches!(e, Entry::SubRunStarted { .. }))
+        {
+            if let Some((j, _)) = entries.iter().enumerate().rev().find(
+                |(_, e)| matches!(&e.entry, Entry::SubRunEnded { account: a, .. } if a == account),
+            ) {
+                if j > *i {
+                    cut = cut.max(j);
+                }
+            }
+        }
+        Ok(entries[..=cut].to_vec())
+    }
+}
+
+/// The call identity an entry belongs to, if it records a call.
+fn entry_identity(entry: &Entry) -> Option<&CallIdentity> {
+    match entry {
+        Entry::Intent { identity, .. }
+        | Entry::Refused { identity, .. }
+        | Entry::SubRunStarted { identity, .. }
+        | Entry::ApprovalRequested { identity, .. }
+        | Entry::ApprovalDecided { identity, .. }
+        | Entry::InDoubtResolved { identity, .. } => Some(identity),
+        _ => None,
     }
 }
 

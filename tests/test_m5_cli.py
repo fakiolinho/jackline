@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -126,6 +127,61 @@ async def test_diff_reports_refused_and_missing_calls(tmp_path):
     text = cli("--journal", str(db), "diff", "r1", "r2")
     assert "root#2 REFUSED refund" in text.stdout
     assert "only in r2" in text.stdout
+
+
+async def test_snapshot_cuts_a_run_into_a_portable_fixture_and_resumes(tmp_path):
+    @jl.tool(effect="read_only")
+    def lookup_num(n: int) -> int:
+        return n * 10
+
+    async def two(run: jl.Run):
+        first = await run.call(lookup_num, n=1)
+        second = await run.call(lookup_num, n=2)
+        return [run.reveal(first), run.reveal(second)]
+
+    src = tmp_path / "src.db"
+    out = tmp_path / "fixture.journal"
+    result = await jl.start(two, run_id="r1", journal=src)
+    assert result.status == "completed", result.error
+
+    snap = cli("snapshot", str(src), "r1", "--until", "root#0", "-o", str(out), cwd=tmp_path)
+    assert snap.returncode == 0, snap.stdout + snap.stderr
+    assert "snapshot r1 ->" in snap.stdout and "through root#0" in snap.stdout
+    assert not Path(str(out) + "-wal").exists()
+    assert not Path(str(out) + "-shm").exists()
+
+    entries = jl.journal.entries("r1", journal=out)
+    assert entries[-1]["kind"] == "result"
+    assert not any(e["kind"] == "run_ended" for e in entries)
+
+    copied = tmp_path / "copied.journal"
+    shutil.copyfile(out, copied)
+    assert jl.journal.entries("r1", journal=copied)[-1]["kind"] == "result"
+
+    resumed = await jl.resume(two, "r1", journal=out)
+    assert resumed.status == "completed", resumed.error
+    assert resumed.value == [10, 20]
+    final = jl.journal.entries("r1", journal=out)
+    assert final[-1]["kind"] == "run_ended" and final[-1]["status"] == "completed"
+
+    full = tmp_path / "full.journal"
+    whole = cli("--json", "--journal", str(src), "snapshot", "r1", "-o", str(full), cwd=tmp_path)
+    assert whole.returncode == 0, whole.stderr
+    whole_json = json.loads(whole.stdout)
+    assert whole_json["until"] is None and whole_json["entries"] > len(entries)
+    assert jl.journal.entries("r1", journal=full)[-1]["kind"] == "run_ended"
+
+    before = out.read_bytes()
+    existing = cli("snapshot", str(src), "r1", "--until", "root#0", "-o", str(out), cwd=tmp_path)
+    assert existing.returncode == 2
+    assert "already exists" in existing.stderr
+    assert out.read_bytes() == before
+
+    missing_out = tmp_path / "missing.journal"
+    missing = cli("snapshot", str(src), "r1", "--until", "root#99", "-o", str(missing_out), cwd=tmp_path)
+    assert missing.returncode == 2
+    assert "no call `root#99`" in missing.stderr
+    assert not missing_out.exists()
 
 
 def test_check_flags_non_determinism_and_unmediated_calls(tmp_path):

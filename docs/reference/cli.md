@@ -18,6 +18,7 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`diff RUN_A RUN_B`](#jackline-diff) | Compare two runs effect by effect. |
 | [`replay MODULE:FUNCTION RUN`](#jackline-replay) | Replay a run offline. |
 | [`verify MODULE:FUNCTION`](#jackline-verify) | Replay every finished run, for CI. |
+| [`snapshot [JOURNAL] RUN`](#jackline-snapshot) | Cut a run into a portable test fixture journal. |
 | [`saves [--since 7d]`](#jackline-saves) | What the guardrails stopped: refused calls, denials, duplicate actions prevented. |
 | [`policy simulate`](../guides/policy-simulation.md) | Re-evaluate a candidate policy over the calls a journal recorded (prototype). |
 | [`check PATH...`](#jackline-check) | Lint agent code for non-determinism and unmediated calls. |
@@ -311,6 +312,24 @@ With `--json`, the output is a list of the per-run objects that `replay --json` 
 
 !!! note
     Every run in the journal is replayed with the same agent function. Keep one journal per agent, or the other agents' runs will diverge.
+
+## `jackline snapshot`
+
+```text
+jackline snapshot [JOURNAL] RUN [--until CALL] -o OUT
+jackline [--journal J] [--json] snapshot RUN [--until CALL] -o OUT
+```
+
+Writes a new single-file journal containing a verified copy of `RUN` from its first entry through the call named `--until` (`root#3`, `root/0/1#0`, ...). The prefix includes that call's result, refusal, approval pause, sub-run end or in-doubt resolution, and drops the rest of the run and any `run_ended` entry. Without `--until`, the whole run is copied. Entries keep their original IDs, timestamps and hash chain; the run head is signed when `JACKLINE_JOURNAL_KEY` is set. The output is checkpointed out of SQLite WAL mode so it can be committed or copied as a single fixture file. The source journal is never changed, and `OUT` must not already exist.
+
+The input journal can be given positionally (as in the spec example `jackline snapshot runs.db ticket-4812 --until root#7 -o fixture.journal`) or with the global `--journal` option.
+
+```text
+$ jackline snapshot runs.db r1 --until root#0 -o fixture.journal
+snapshot r1 -> fixture.journal (4 entries, through root#0)
+```
+
+The fixture can be replayed offline with [`jackline replay`](#jackline-replay) or `jl.replay` for its recorded prefix, and resumed with `jl.resume(agent, RUN, journal=OUT)` to replay the recorded calls and run the remaining calls live (cut-point replay). With `--json`, the result has `run_id`, `source`, `output`, `until` and `entries`. A missing journal, an unknown run or call, or an existing output is an error (exit code 2); it leaves no partial output file behind and never overwrites an existing one.
 
 ## `jackline saves`
 

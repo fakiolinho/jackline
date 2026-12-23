@@ -104,6 +104,28 @@ fn record(k: &mut Kernel) {
 }
 
 #[test]
+fn snapshots_copy_a_verified_prefix_through_a_call() {
+    let mut k = kernel();
+    record(&mut k);
+    let all = k.entries("r1").unwrap();
+    let first = k.snapshot_entries("r1", Some("root#0")).unwrap();
+    assert!(first.len() < all.len());
+    assert_eq!(verify_chain(&first), Ok(()));
+    assert!(matches!(first.last().unwrap().entry, Entry::Result { .. }));
+
+    let second = k.snapshot_entries("r1", Some("root#1")).unwrap();
+    assert!(second.len() > first.len() && second.len() < all.len());
+    assert_eq!(verify_chain(&second), Ok(()));
+    assert!(matches!(second.last().unwrap().entry, Entry::Result { .. }));
+
+    assert_eq!(k.snapshot_entries("r1", None).unwrap().len(), all.len());
+    assert!(matches!(
+        k.snapshot_entries("r1", Some("root#99")),
+        Err(KernelError::UnknownCall { .. })
+    ));
+}
+
+#[test]
 fn replay_returns_recorded_results_in_any_task_order() {
     let mut k = kernel();
     record(&mut k);
