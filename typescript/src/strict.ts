@@ -1,15 +1,17 @@
 /**
- * Best-effort runtime guard against unmediated network calls.
+ * Best-effort runtime guard against unmediated network and subprocess calls.
  *
- * `strict(fn)` patches `net.Socket.prototype.connect` while it is active.
- * Connections opened during a Jackline-mediated effect (a tool, model adapter,
- * approver or reconciler) are allowed; TCP connections opened by host code
- * outside one are refused or warned about. Subprocesses, worker threads,
- * native code, Unix domain sockets, UDP and already-open sockets are not
- * intercepted. Use a sandbox for hard isolation.
+ * `strict(fn)` patches `net.Socket.prototype.connect` and `child_process`
+ * spawns while it is active. Connections and subprocesses opened during a
+ * Jackline-mediated effect (a tool, model adapter, approver or reconciler) are
+ * allowed; ones opened by host code outside one are refused or warned about.
+ * Worker threads (which don't inherit the async context), native code, Unix
+ * domain sockets, UDP and already-open sockets are not intercepted. Use a
+ * sandbox for hard isolation.
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import * as net from "node:net";
 
 import { UnmediatedCall } from "./errors.js";
@@ -24,6 +26,8 @@ const mediated = new AsyncLocalStorage<boolean>();
 let depth = 0;
 let refuse = 0;
 let savedConnect: PropertyDescriptor | undefined;
+let savedSpawn: PropertyDescriptor | undefined;
+let savedSync: Record<string, unknown> | undefined;
 
 /** Internal: mark the current async context as inside a mediated effect. */
 export function withMediatedEffect<T>(fn: () => T): T {
@@ -46,6 +50,8 @@ function isNetworkConnect(args: unknown[]): boolean {
 
 type ConnectFn = (this: net.Socket, ...args: unknown[]) => net.Socket;
 
+type AnyFn = (...args: unknown[]) => unknown;
+
 function install(): void {
   if (savedConnect !== undefined) return;
   savedConnect = Object.getOwnPropertyDescriptor(net.Socket.prototype, "connect");
@@ -59,12 +65,64 @@ function install(): void {
     configurable: true,
     writable: true,
   });
+
+  const require = createRequire(import.meta.url);
+  const cp = require("node:child_process") as Record<string, AnyFn> & {
+    ChildProcess?: { prototype: Record<string, unknown> };
+  };
+  const childPrototype = cp.ChildProcess?.prototype;
+  if (childPrototype !== undefined) {
+    savedSpawn = Object.getOwnPropertyDescriptor(childPrototype, "spawn");
+    const originalSpawn = savedSpawn?.value as AnyFn | undefined;
+    if (originalSpawn !== undefined) {
+      const guardedSpawn = function (this: unknown, ...args: unknown[]): unknown {
+        check("subprocess");
+        return originalSpawn.apply(this, args);
+      };
+      Object.defineProperty(childPrototype, "spawn", {
+        value: guardedSpawn,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+  savedSync = {};
+  for (const name of ["spawnSync", "execSync", "execFileSync"]) {
+    const originalFn = cp[name];
+    savedSync[name] = originalFn;
+    cp[name] = function (this: unknown, ...args: unknown[]): unknown {
+      check("subprocess");
+      return originalFn.apply(this, args);
+    };
+  }
+  syncBuiltinESMExports();
 }
 
 function uninstall(): void {
-  if (savedConnect === undefined) return;
-  Object.defineProperty(net.Socket.prototype, "connect", savedConnect);
-  savedConnect = undefined;
+  if (savedConnect !== undefined) {
+    Object.defineProperty(net.Socket.prototype, "connect", savedConnect);
+    savedConnect = undefined;
+  }
+  if (savedSpawn !== undefined) {
+    const require = createRequire(import.meta.url);
+    const cp = require("node:child_process") as {
+      ChildProcess?: { prototype: Record<string, unknown> };
+    };
+    const childPrototype = cp.ChildProcess?.prototype;
+    if (childPrototype !== undefined) {
+      Object.defineProperty(childPrototype, "spawn", savedSpawn);
+    }
+    savedSpawn = undefined;
+  }
+  if (savedSync !== undefined) {
+    const require = createRequire(import.meta.url);
+    const cp = require("node:child_process") as Record<string, unknown>;
+    for (const [name, fn] of Object.entries(savedSync)) {
+      cp[name] = fn;
+    }
+    savedSync = undefined;
+    syncBuiltinESMExports();
+  }
 }
 
 function enter(mode: "refuse" | "warn"): void {

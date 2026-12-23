@@ -118,3 +118,33 @@ async def test_a_model_adapter_inside_strict_mode_can_connect():
         assert result.value == "ok"
     finally:
         server.close()
+
+
+def test_strict_refuses_unmediated_subprocesses():
+    import os
+    import subprocess
+    import sys
+
+    with pytest.raises(jl.UnmediatedCall, match="unmediated subprocess"):
+        with jl.strict():
+            subprocess.run([sys.executable, "-c", "pass"], check=True)
+    with pytest.raises(jl.UnmediatedCall, match="unmediated subprocess"):
+        with jl.strict():
+            os.system("exit 0")
+
+
+async def test_a_tool_inside_strict_mode_can_spawn_a_subprocess():
+    import subprocess
+    import sys
+
+    @jl.tool(effect="read_only")
+    def run_tool():
+        return subprocess.run([sys.executable, "-c", "print('ok')"], capture_output=True, text=True, check=True).stdout
+
+    async def agent(run: jl.Run):
+        return run.reveal(await run.call(run_tool))
+
+    with jl.strict():
+        result = await jl.start(agent, journal=jl.journal.memory())
+    assert result.status == "completed", result.error
+    assert result.value.strip() == "ok"

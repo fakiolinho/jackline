@@ -1394,10 +1394,12 @@ export type Agent<A extends unknown[] = any[], R = unknown> = (run: Run, ...args
 function resolveCodeVersion(codeVersion: string | undefined): string | undefined {
   if (codeVersion !== "git") return codeVersion;
   try {
-    const sha = execFileSync("git", ["rev-parse", "HEAD"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
+    const sha = withMediatedEffect(() =>
+      execFileSync("git", ["rev-parse", "HEAD"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }),
+    );
     return `git:${sha.trim()}`;
   } catch {
     return undefined;

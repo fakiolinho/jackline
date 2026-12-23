@@ -1,3 +1,4 @@
+import { execFileSync, spawnSync } from "node:child_process";
 import * as net from "node:net";
 
 import { describe, expect, test, vi } from "vitest";
@@ -83,6 +84,29 @@ describe("strict mode", () => {
     }
     expect(Object.getOwnPropertyDescriptor(net.Socket.prototype, "connect")).toEqual(original);
     expect(() => jl.strict(() => undefined, { mode: "nope" as never })).toThrow(TypeError);
+  });
+
+  test("refuses direct host subprocesses", () => {
+    expect(() => jl.strict(() => spawnSync(process.execPath, ["-e", "0"]))).toThrow(jl.UnmediatedCall);
+    expect(() => jl.strict(() => execFileSync(process.execPath, ["-e", "0"]))).toThrow(jl.UnmediatedCall);
+  });
+
+  test("a tool can spawn a subprocess while strict mode is active", async () => {
+    const probe = jl.tool({ name: "probe_spawn", effect: "read_only" }, async () => {
+      return execFileSync(process.execPath, ["-e", "process.stdout.write('ok')"], { encoding: "utf8" });
+    });
+    const result = await jl.strict(() =>
+      jl.start(
+        async (run) => {
+          const handle = await run.call(probe);
+          return run.reveal(handle);
+        },
+        [],
+        { journal: jl.journal.memory() },
+      ),
+    );
+    expect(result.status, result.error).toBe("completed");
+    expect(result.value).toBe("ok");
   });
 
   test("a tool can connect while strict mode is active", async () => {

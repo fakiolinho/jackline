@@ -1,18 +1,22 @@
-"""Best-effort runtime guard against unmediated network calls.
+"""Best-effort runtime guard against unmediated network and subprocess calls.
 
-``jl.strict()`` patches ``socket.socket.connect`` (and ``connect_ex``) while it
-is active. Connections opened during a Jackline-mediated effect (a tool, model
-adapter, approver or reconciler) are allowed; connections opened by host code
-outside one are refused or warned about. It is best-effort: subprocesses,
-native extensions and already-connected sockets are not intercepted. Use a
-sandbox for hard isolation.
+``jl.strict()`` patches ``socket.socket.connect``/``connect_ex``,
+``subprocess.Popen`` and ``os.system`` while it is active. Network connections
+and subprocess launches during a Jackline-mediated effect (a tool, model
+adapter, approver or reconciler) are allowed; ones opened by host code outside
+one are refused or warned about. It is best-effort: native extensions,
+already-open sockets/handles, UDP sendto, threads that don't inherit the
+context and non-Python code are not intercepted. Use a sandbox for hard
+isolation.
 """
 
 from __future__ import annotations
 
 import contextlib
 import contextvars
+import os
 import socket
+import subprocess
 import threading
 import warnings
 from collections.abc import Iterator
@@ -31,6 +35,8 @@ _warn = 0
 _installed = False
 _orig_connect = None
 _orig_connect_ex = None
+_orig_popen_init = None
+_orig_os_system = None
 
 
 @contextlib.contextmanager
@@ -55,11 +61,13 @@ def _check(what: str) -> None:
 
 
 def _install() -> None:
-    global _installed, _orig_connect, _orig_connect_ex
+    global _installed, _orig_connect, _orig_connect_ex, _orig_popen_init, _orig_os_system
     if _installed:
         return
     _orig_connect = socket.socket.connect
     _orig_connect_ex = socket.socket.connect_ex
+    _orig_popen_init = subprocess.Popen.__init__
+    _orig_os_system = os.system
 
     def connect(self: socket.socket, address: object) -> None:
         if getattr(self, "family", None) in (socket.AF_INET, socket.AF_INET6):
@@ -73,21 +81,39 @@ def _install() -> None:
         assert _orig_connect_ex is not None
         return _orig_connect_ex(self, address)
 
+    def popen_init(self: subprocess.Popen[object], *args: object, **kwargs: object) -> None:
+        _check("subprocess")
+        assert _orig_popen_init is not None
+        return _orig_popen_init(self, *args, **kwargs)
+
+    def os_system(command: str) -> int:
+        _check("subprocess")
+        assert _orig_os_system is not None
+        return _orig_os_system(command)
+
     socket.socket.connect = connect  # type: ignore[method-assign]
     socket.socket.connect_ex = connect_ex  # type: ignore[method-assign]
+    subprocess.Popen.__init__ = popen_init  # type: ignore[method-assign]
+    os.system = os_system  # type: ignore[assignment]
     _installed = True
 
 
 def _uninstall() -> None:
-    global _installed, _orig_connect, _orig_connect_ex
+    global _installed, _orig_connect, _orig_connect_ex, _orig_popen_init, _orig_os_system
     if not _installed:
         return
     if _orig_connect is not None:
         socket.socket.connect = _orig_connect  # type: ignore[method-assign]
     if _orig_connect_ex is not None:
         socket.socket.connect_ex = _orig_connect_ex  # type: ignore[method-assign]
+    if _orig_popen_init is not None:
+        subprocess.Popen.__init__ = _orig_popen_init  # type: ignore[method-assign]
+    if _orig_os_system is not None:
+        os.system = _orig_os_system  # type: ignore[assignment]
     _orig_connect = None
     _orig_connect_ex = None
+    _orig_popen_init = None
+    _orig_os_system = None
     _installed = False
 
 
@@ -95,10 +121,11 @@ def _uninstall() -> None:
 def strict(mode: Literal["refuse", "warn"] = "refuse") -> Iterator[None]:
     """Guard against direct network calls from host code.
 
-    While active, opening an IPv4/IPv6 socket outside a Jackline-mediated
-    effect raises :class:`UnmediatedCall` (``mode="refuse"``, the default) or
-    emits :class:`UnmediatedCallWarning` (``mode="warn"``). Nested contexts
-    work, and the socket methods are restored when the outermost context exits.
+    While active, opening an IPv4/IPv6 socket or launching a subprocess
+    (``subprocess.Popen`` / ``os.system``) outside a Jackline-mediated effect
+    raises :class:`UnmediatedCall` (``mode="refuse"``, the default) or emits
+    :class:`UnmediatedCallWarning` (``mode="warn"``). Nested contexts work, and
+    the patched methods are restored when the outermost context exits.
     """
     global _depth, _refuse, _warn
     if mode not in ("refuse", "warn"):

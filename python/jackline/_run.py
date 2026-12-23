@@ -954,7 +954,10 @@ def _resolve_code_version(code_version: str | None) -> str | None:
     if code_version != "git":
         return code_version
     try:
-        sha = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        with mediated_effect():
+            sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
         return f"git:{sha}"
     except (OSError, subprocess.CalledProcessError):
         return None

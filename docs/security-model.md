@@ -77,7 +77,7 @@ From section 5 of the spec:
 
 | | Jackline does not... |
 |---|---|
-| N1 | ...stop code that bypasses it. As a library in your process, it can't prevent your code from calling an API, opening a socket or writing a file directly. `jackline check` flags common cases and `jl.strict()` in Python and TypeScript refuses or warns on direct socket connections; best-effort. True isolation needs a sandboxed process. |
+| N1 | ...stop code that bypasses it. As a library in your process, it can't prevent your code from calling an API, opening a socket or writing a file directly. `jackline check` flags common cases and `jl.strict()` in Python and TypeScript refuses or warns on direct socket connections and subprocess launches; best-effort. True isolation needs a sandboxed process. |
 | N2 | ...make the model's answers correct. It bounds what a wrong or manipulated model can *do*, not what it *says*. |
 | N3 | ...make the model immune to injection. Manipulation within what the policy allows is still possible. |
 | N4 | ...undo external effects. A payment made stays made; Jackline prevents duplicates and records what happened. |
@@ -92,7 +92,7 @@ From section 5 of the spec:
 
 ### It is a library
 
-Everything above applies to effects that go through `run`. Code that calls `requests`, a model SDK or `subprocess` directly is invisible to Jackline, and so is content your code obtains outside a handle. `jl.strict()` is a best-effort runtime guard in both hosts: Python's context manager and TypeScript's callback wrapper patch IPv4/IPv6/TCP socket connects while active, so connections outside a mediated tool, model adapter, approver or reconciler are refused (`"refuse"`, the default) or warned about (`"warn"`). Neither intercepts subprocesses, worker threads/background threads that don't inherit the context, native extensions, Unix domain sockets, UDP or already-open sockets. Review agent code, run `jackline check` in CI, keep consequential credentials inside tool functions, and use a sandbox for hard isolation.
+Everything above applies to effects that go through `run`. Code that calls `requests`, a model SDK or `subprocess` directly is invisible to Jackline, and so is content your code obtains outside a handle. `jl.strict()` is a best-effort runtime guard in both hosts: Python's context manager and TypeScript's callback wrapper patch IPv4/IPv6/TCP socket connects and subprocess launches while active, so calls outside a mediated tool, model adapter, approver or reconciler are refused (`"refuse"`, the default) or warned about (`"warn"`). Neither reliably intercepts worker/background threads that don't inherit the context, native extensions, Unix domain sockets, UDP or already-open sockets/handles. Review agent code, run `jackline check` in CI, keep consequential credentials inside tool functions, and use a sandbox for hard isolation.
 
 ### Strict labels cost utility
 
@@ -174,7 +174,7 @@ The spec describes the target. These parts of it are not implemented yet (as of 
 | G5 approval digest covering the capability and run | The digest covers the effect (kind, target, arguments), each argument's label and the call label. |
 | G7 cut-point replay (replay up to a point, then go live) | Not implemented. |
 | G9 detection of policy and Jackline version changes on resume | Only `code_version` is compared. |
-| N1 strict mode that patches HTTP and LLM clients | Python `jl.strict("refuse" | "warn")` and TypeScript `strict(fn, { mode })` guard socket connects outside mediated effects (best-effort; subprocesses/worker threads/native/UDP/Unix sockets not covered); `jackline check` lints code. |
+| N1 strict mode that patches HTTP and LLM clients | Python `jl.strict("refuse" | "warn")` and TypeScript `strict(fn, { mode })` guard socket connects and subprocess launches outside mediated effects (best-effort; worker threads/native/UDP/Unix sockets not covered); `jackline check` lints code. |
 | D2 hide-and-quarantine planner | Not implemented. |
 | Pluggable durable backends (Temporal, Restate, DBOS) | Only the SQLite journal exists. |
 

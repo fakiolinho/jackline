@@ -211,19 +211,21 @@ await jl.strict(() => jl.start(agent, [], { journal }));
 jl.strict(syncFn, { mode: "warn" });
 ```
 
-A best-effort runtime guard against unmediated TCP connections from host code.
-While `strict(fn)` is active, `net.Socket.prototype.connect` is patched: TCP
-connections opened outside a Jackline-mediated effect (a tool, model adapter,
-approver or reconciler) throw `jl.UnmediatedCall` in `"refuse"` mode (the
-default) or emit a Node process warning with code
-`JACKLINE_UNMEDIATED_CALL` in `"warn"` mode. Connections inside a mediated tool
-or model adapter are allowed, and the socket method is restored when the
+A best-effort runtime guard against unmediated TCP connections and subprocess
+launches from host code. While `strict(fn)` is active,
+`net.Socket.prototype.connect`, `ChildProcess.prototype.spawn` (so `spawn`,
+`exec`, `execFile`, `fork`) and the synchronous `spawnSync`, `execSync` and
+`execFileSync` exports are patched: calls outside a Jackline-mediated effect (a
+tool, model adapter, approver or reconciler) throw `jl.UnmediatedCall` in
+`"refuse"` mode (the default) or emit a Node process warning with code
+`JACKLINE_UNMEDIATED_CALL` in `"warn"` mode. Calls inside a mediated tool or
+model adapter are allowed, and the original methods are restored when the
 outermost context exits. Async callbacks keep the guard active until their
 promise settles; nested calls share one patch and refuse wins over warn.
 
-It does not intercept subprocesses, worker threads, native code, Unix domain
-sockets, UDP or already-open sockets. Use it as a warning rail alongside
-`jackline check` and a sandbox, not as the only control.
+It does not intercept worker threads (which don't inherit the async context),
+native code, Unix domain sockets, UDP or already-open sockets. Use it as a
+warning rail alongside `jackline check` and a sandbox, not as the only control.
 
 ## Errors
 
