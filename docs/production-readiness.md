@@ -43,7 +43,7 @@ Each workstream ends with an exit criterion that can be checked.
 - Compare the policy and the Jackline version on replay, not only `code_version` (guarantee G9).
 - ~~Move the gateway onto the kernel's run journal, so one CLI and one format cover both.~~ (done: gateway calls are `gateway_call` intents/results in the shared `entries`/`heads` format and `jackline` CLI/Python/TypeScript readers can read them; `crates/jackline-gateway/tests/kernel_interop.rs` opens and verifies a gateway journal with the kernel store, and gateway verify covers edited bodies/fields/kinds, truncation and signed heads. Old `jackline-gateway-2` journals are migrated with `jackline-gateway migrate --journal old.db --out new.db`, which verifies the old chain/heads/erasures first and copies calls, payloads, erasures, labels, approvals and controls.)
 
-**Exit:** a test for each kind of tampering that `verify` claims to catch, and one journal format for the library and the gateway.
+**Exit:** a test for each kind of tampering that `verify` claims to catch, and one journal format for the library and the gateway. `jackline-journal` and the gateway journal tests cover edited bodies, added fields, changed `kind` columns, removed middle/last entries, rewritten links/heads and signatures; the kernel and gateway share format version `1`.
 
 ### 3. Utility
 

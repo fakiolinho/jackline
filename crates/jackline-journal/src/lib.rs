@@ -424,6 +424,30 @@ mod tests {
     }
 
     #[test]
+    fn removed_middle_entries_and_relinked_hashes_are_detected() {
+        // A middle entry removed: the head still matches the last entry, but
+        // the chain's sequence has a gap.
+        let (_, store) = recorded("middle", None);
+        exec(&store, "DELETE FROM entries WHERE seq = 2");
+        let kernel = Kernel::new(Arc::new(store));
+        let err = kernel.entries("r").unwrap_err().to_string();
+        assert!(err.contains("damaged or was edited"), "{err}");
+        assert!(err.contains("entry 3"), "{err}");
+
+        // A rewritten previous-hash link: the stored hash column is intact,
+        // but the link to the entry before it is not.
+        let (_, store) = recorded("relink", None);
+        exec(
+            &store,
+            "UPDATE entries SET prev_hash = zeroblob(32) WHERE seq = 1",
+        );
+        let entries = store.read("r").unwrap();
+        assert_eq!(verify_chain(&entries), Err(1));
+        let kernel = Kernel::new(Arc::new(store));
+        assert!(kernel.entries("r").is_err());
+    }
+
+    #[test]
     fn journals_from_before_heads_still_load() {
         let (_, store) = recorded("old", None);
         exec(&store, "DELETE FROM heads");

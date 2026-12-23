@@ -75,7 +75,7 @@ def check(root: Path, released: str | None = None) -> list[str]:
     try:
         sections = changelog_sections(changelog)
     except ValueError as exc:
-        return problems + [str(exc)]
+        return [*problems, str(exc)]
     names = [s[0] for s in sections]
     if "Unreleased" not in names:
         problems.append("CHANGELOG.md has no [Unreleased] section")
@@ -104,7 +104,9 @@ def check(root: Path, released: str | None = None) -> list[str]:
                 if minor not in minors:
                     minors.append(minor)
                 if minor in minors[:2] and BREAKING.search(body):
-                    problems.append(f"1.0.0 requires no Breaking entry in the two previous minor versions; {name} has one")
+                    problems.append(
+                        f"1.0.0 requires no Breaking entry in the two previous minor versions; {name} has one"
+                    )
                 if len(minors) >= 2 and minor not in minors[:2]:
                     break
     return problems

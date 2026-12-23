@@ -1733,7 +1733,7 @@ fn refuse_old_format(conn: &Connection, path: &Path) -> Result<()> {
     };
     if old_calls > 0 || old_meta.is_some() {
         bail!(
-            "{} uses the old gateway journal format; this gateway writes the shared Jackline run journal format. Start a new journal; migrating old gateway journals isn't built yet.",
+            "{} uses the old gateway journal format; this gateway writes the shared Jackline run journal format. Move it with `jackline-gateway migrate --journal <old.db> --out <new.db>`, or start a new journal.",
             path.display()
         );
     }
@@ -2593,12 +2593,18 @@ mod tests {
             Ok(_) => panic!("old gateway journal must be refused"),
             Err(e) => format!("{e:#}"),
         };
-        assert!(err.contains("old gateway journal format"), "{err}");
+        assert!(
+            err.contains("old gateway journal format") && err.contains("jackline-gateway migrate"),
+            "{err}"
+        );
         let err = match Journal::open_read_only(&path) {
             Ok(_) => panic!("old gateway journal must be refused"),
             Err(e) => format!("{e:#}"),
         };
-        assert!(err.contains("old gateway journal format"), "{err}");
+        assert!(
+            err.contains("old gateway journal format") && err.contains("jackline-gateway migrate"),
+            "{err}"
+        );
     }
 
     #[test]
