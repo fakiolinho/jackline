@@ -8,7 +8,7 @@ language, the coverage report, and one real journal written by the kernel.
 from __future__ import annotations
 
 import jackline as jl
-from jackline.simulate import _glob, simulate, simulate_runs
+from jackline.simulate import _glob, format_report, simulate, simulate_runs
 
 TRUSTED = {"integrity": "trusted", "readers": {"kind": "public"}, "tags": [], "sources": []}
 UNTRUSTED = {
@@ -153,3 +153,15 @@ async def test_simulate_reads_a_real_journal(tmp_path):
     assert out["candidate"]["allow"] == 1
     assert out["candidate"]["refuse"] == 1
     assert out["runs_blocked"] == 1
+
+
+def test_gateway_runs_are_skipped_not_counted_as_library_runs():
+    entries = [
+        {"kind": "run_started", "started_at_ms": 1, "input": {"gateway": True}},
+        {"kind": "intent", "effect_kind": "gateway_call", "target": "responses:gpt-test", "args": {}},
+    ]
+    out = simulate_runs(jl.Policy([]), [("gw-1", entries)])
+    assert out["runs"] == 0
+    assert out["skipped_gateway_runs"] == 1
+    report = format_report(out)
+    assert "skipped 1 gateway runs" in report

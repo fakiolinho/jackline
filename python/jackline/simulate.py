@@ -226,6 +226,10 @@ def _identity(entry: dict[str, Any]) -> str:
     return f"{identity.get('task_path')}#{identity.get('seq')}"
 
 
+def _is_gateway_call(entry: dict[str, Any]) -> bool:
+    return entry.get("kind") == "intent" and entry.get("effect_kind") == "gateway_call"
+
+
 def _calls(run_id: str, entries: list[dict[str, Any]]) -> list[_Call]:
     approvals = {_identity(e) for e in entries if e.get("kind") == "approval_requested"}
     calls: list[_Call] = []
@@ -284,6 +288,7 @@ def simulate_runs(
 
     cutoff = None if since_ms is None else int(time.time() * 1000) - since_ms
     runs_total = runs_blocked = runs_need_human = runs_with_refusals = 0
+    skipped_gateway_runs = 0
     calls_total = evaluated = 0
     candidate = {"allow": 0, "approval": 0, "refuse": 0}
     skipped: dict[str, int] = {}
@@ -295,6 +300,9 @@ def simulate_runs(
             continue
         started = entries[0].get("started_at_ms")
         if cutoff is not None and (started is None or started < cutoff):
+            continue
+        if any(_is_gateway_call(e) for e in entries):
+            skipped_gateway_runs += 1
             continue
 
         runs_total += 1
@@ -342,6 +350,7 @@ def simulate_runs(
     return {
         "policy_rules": len(candidate_rules),
         "runs": runs_total,
+        "skipped_gateway_runs": skipped_gateway_runs,
         "runs_blocked": runs_blocked,
         "runs_need_human": runs_need_human,
         "runs_complete": runs_total - runs_blocked - runs_need_human,
@@ -378,7 +387,10 @@ def _percent(part: int, whole: int) -> str:
 
 def format_report(out: dict[str, Any]) -> str:
     """Human-readable text for :func:`simulate`'s result."""
+    gateway = out.get("skipped_gateway_runs", 0)
     if not out["runs"]:
+        if gateway:
+            return f"No library runs matched (skipped {gateway} gateway runs; gateway calls aren't library tool calls)."
         return "No runs matched."
 
     lines = [
@@ -405,6 +417,8 @@ def format_report(out: dict[str, Any]) -> str:
     ]
     if out["runs_with_recorded_refusals"]:
         lines.append(f"  had refusals in the recording {out['runs_with_recorded_refusals']} (not re-evaluated)")
+    if gateway:
+        lines.append(f"Skipped {gateway} gateway runs (gateway calls aren't library tool calls)")
 
     recorded = out["recorded_policy"]
     if recorded["reproduced"] or recorded["mismatched"]:

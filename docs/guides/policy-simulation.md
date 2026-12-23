@@ -75,8 +75,10 @@ each argument for calls that ran. So:
 
 Skipped calls are reported, never guessed. Calls that were **refused** in the
 recording are counted but not re-evaluated, because their labels were not
-recorded either. The simulator answers *"what would the policy have decided
-about this recorded call"*, not *"what would the agent have done next"*.
+recorded either. Gateway runs in the same journal are skipped and counted as
+such, since `gateway_call` entries are model calls rather than library tool
+calls. The simulator answers *"what would the policy have decided about this
+recorded call"*, not *"what would the agent have done next"*.
 
 ## The next step
 

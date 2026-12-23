@@ -291,6 +291,14 @@ _SAVE_KINDS = {
     "approval_required": "that needed a person's approval none was there to give",
 }
 
+_GATEWAY_REFUSALS = {
+    "refused_budget": "budget",
+    "refused_rate": "budget",
+    "refused_unknown_price": "no_price",
+    "refused_unapproved_model": "policy",
+    "refused_burn_rate": "policy",
+}
+
 
 def _parse_since(text: str | None) -> int | None:
     if not text:
@@ -326,6 +334,69 @@ def _saves(journal: str, since_ms: int | None) -> dict[str, Any]:
         runs += 1
         for e in entries:
             kind = e["kind"]
+            if _is_gateway_call(e):
+                args = e.get("args") or {}
+                verdict = str(args.get("verdict") or "")
+                code = _GATEWAY_REFUSALS.get(verdict)
+                if code is not None:
+                    refused[code] = refused.get(code, 0) + 1
+                    target = str(args.get("model") or args.get("endpoint") or "?")
+                    by_target[target] = by_target.get(target, 0) + 1
+                    if code == "budget":
+                        refused_up_to_micros += int(args.get("reserved_micros") or 0)
+                    recent.append(
+                        {
+                            "at_ms": args.get("started_ms") or started,
+                            "run_id": run_id,
+                            "call": _identity(e),
+                            "kind": code,
+                            "what": f"gateway {args.get('endpoint') or 'call'} {target}: {verdict}",
+                        }
+                    )
+                continue
+            if kind == "result":
+                out = e.get("outcome") or {}
+                val = out.get("value") if out.get("status") == "ok" else None
+                if isinstance(val, dict) and val.get("gateway_call"):
+                    detail = val.get("tool_detail")
+                    try:
+                        findings = json.loads(detail) if isinstance(detail, str) and detail else []
+                    except ValueError:
+                        findings = []
+                    for f in findings if isinstance(findings, list) else []:
+                        if not isinstance(f, dict):
+                            continue
+                        approval = f.get("approval")
+                        status = approval.get("status") if isinstance(approval, dict) else None
+                        if status == "denied":
+                            denied += 1
+                            recent.append(
+                                {
+                                    "at_ms": val.get("finished_ms") or started,
+                                    "run_id": run_id,
+                                    "call": f.get("call_id") or "?",
+                                    "kind": "denied",
+                                    "what": f"denied by {approval.get('by') or 'a person'}: "
+                                    + _short(approval.get("reason", ""), 120),
+                                }
+                            )
+                            continue
+                        if not f.get("blocked"):
+                            continue
+                        tool = str(f.get("tool") or "?")
+                        refused["policy"] = refused.get("policy", 0) + 1
+                        by_target[tool] = by_target.get(tool, 0) + 1
+                        recent.append(
+                            {
+                                "at_ms": val.get("finished_ms") or started,
+                                "run_id": run_id,
+                                "call": f.get("call_id") or "?",
+                                "kind": "policy",
+                                "what": f"{tool}: {f.get('rule') or 'policy'}: "
+                                + _short(" ".join(str(f.get("message") or "").split()), 160),
+                            }
+                        )
+                    continue
             if kind == "refused":
                 ref = e.get("refusal", {})
                 code = ref.get("code", "other")

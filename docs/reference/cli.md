@@ -317,7 +317,7 @@ Most recent (see each with `jackline explain RUN CALL`):
 Money is an upper bound: each refused call's worst case, not a proven saving. A refusal means a call broke a rule, not that it was an attack.
 ```
 
-A run that fails verification is listed as possible tampering, and the command exits with 1. With `--json`, the counts come as one object, for dashboards. For the gateway, use [`jackline-gateway report --saves`](../guides/gateway.md#what-the-guardrails-stopped).
+A run that fails verification is listed as possible tampering, and the command exits with 1. With `--json`, the counts come as one object, for dashboards. Gateway journals work too: refused gateway calls are counted by reason (`refused_budget`/`refused_rate` as `budget`, `refused_unknown_price` as `no_price`, tripwires as `policy`) with their reserved worst-case spend, blocked tool findings as policy refusals, and denied approvals as denials. For gateway-specific reporting use [`jackline-gateway report --saves`](../guides/gateway.md#what-the-guardrails-stopped).
 
 ## `jackline check`
 
