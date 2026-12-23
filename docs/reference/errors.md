@@ -2,7 +2,7 @@
 
 Every Jackline exception: when it is raised, what it carries, and how to handle it.
 
-All classes are available at the top level (`jl.BudgetExceeded`) and in `jackline.errors`. The messages quoted below were produced by running the code.
+All classes are available at the top level (`jl.BudgetExceeded`) and in `jackline.errors` in Python, and from the TypeScript package. `UnmediatedCall` is raised by strict mode in both hosts. The messages quoted below were produced by running the code.
 
 ## Hierarchy
 
@@ -258,10 +258,13 @@ TypeError at root#0: can't record a value of type object; return plain data, a p
 
 ### `UnmediatedCall`
 
-Raised by `with jl.strict():` (or `jl.strict("refuse")`) when host code outside a
-Jackline-mediated effect opens an IPv4/IPv6 socket. `jl.strict("warn")` emits
-`UnmediatedCallWarning` (a `UserWarning`) instead and lets the operation
-continue. Call the service through a tool or model adapter instead.
+Raised by `with jl.strict():` (or `jl.strict("refuse")`) in Python, or
+`jl.strict(fn)` in TypeScript, when host code outside a Jackline-mediated effect
+opens a network socket. Warn mode (`jl.strict("warn")` in Python,
+`jl.strict(fn, { mode: "warn" })` in TypeScript) emits `UnmediatedCallWarning`
+(a `UserWarning`) or a Node process warning with code
+`JACKLINE_UNMEDIATED_CALL` instead and lets the operation continue. Call the
+service through a tool or model adapter instead.
 
 ### `HandleMisuse`
 

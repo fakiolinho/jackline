@@ -1,0 +1,138 @@
+import * as net from "node:net";
+
+import { describe, expect, test, vi } from "vitest";
+
+import * as jl from "../src/index.js";
+
+async function listener(): Promise<{ server: net.Server; port: number }> {
+  const server = net.createServer((socket) => socket.end());
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (typeof address !== "object" || address === null) throw new Error("no listener address");
+  return { server, port: address.port };
+}
+
+function connect(port: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: "127.0.0.1", port }, () => {
+      socket.end();
+      resolve();
+    });
+    socket.on("error", reject);
+  });
+}
+
+describe("strict mode", () => {
+  test("refuses direct host network calls and restores the socket method", () => {
+    const original = Object.getOwnPropertyDescriptor(net.Socket.prototype, "connect");
+    expect(() =>
+      jl.strict(() => {
+        const socket = new net.Socket();
+        try {
+          socket.connect({ host: "127.0.0.1", port: 1 });
+        } finally {
+          socket.destroy();
+        }
+      }),
+    ).toThrow(jl.UnmediatedCall);
+    expect(Object.getOwnPropertyDescriptor(net.Socket.prototype, "connect")).toEqual(original);
+  });
+
+  test("warn mode emits a warning and keeps the original call", () => {
+    const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    try {
+      jl.strict(
+        () => {
+          const socket = new net.Socket();
+          socket.on("error", () => {});
+          socket.connect({ host: "127.0.0.1", port: 1 });
+          socket.destroy();
+        },
+        { mode: "warn" },
+      );
+      expect(warning).toHaveBeenCalledOnce();
+      expect(String(warning.mock.calls[0]?.[0])).toContain("unmediated network connection");
+      expect(warning.mock.calls[0]?.[1]).toMatchObject({ code: "JACKLINE_UNMEDIATED_CALL" });
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  test("nested contexts are refcounted and restore the socket method", () => {
+    const original = Object.getOwnPropertyDescriptor(net.Socket.prototype, "connect");
+    const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    try {
+      jl.strict(
+        () => {
+          expect(() =>
+            jl.strict(() => {
+              const socket = new net.Socket();
+              socket.connect({ host: "127.0.0.1", port: 1 });
+            }),
+          ).toThrow(jl.UnmediatedCall);
+          const socket = new net.Socket();
+          socket.on("error", () => {});
+          socket.connect({ host: "127.0.0.1", port: 1 });
+          socket.destroy();
+        },
+        { mode: "warn" },
+      );
+      expect(warning).toHaveBeenCalled();
+    } finally {
+      warning.mockRestore();
+    }
+    expect(Object.getOwnPropertyDescriptor(net.Socket.prototype, "connect")).toEqual(original);
+    expect(() => jl.strict(() => undefined, { mode: "nope" as never })).toThrow(TypeError);
+  });
+
+  test("a tool can connect while strict mode is active", async () => {
+    const { server, port } = await listener();
+    try {
+      const probe = jl.tool({ name: "probe", effect: "read_only" }, async () => {
+        await connect(port);
+        return "connected";
+      });
+      const result = await jl.strict(() =>
+        jl.start(
+          async (run) => {
+            const handle = await run.call(probe);
+            return run.reveal(handle);
+          },
+          [],
+          { journal: jl.journal.memory() },
+        ),
+      );
+      expect(result.status, result.error).toBe("completed");
+      expect(result.value).toBe("connected");
+    } finally {
+      server.close();
+    }
+  });
+
+  test("a model adapter can connect while strict mode is active", async () => {
+    const { server, port } = await listener();
+    try {
+      class NetModel extends jl.Model {
+        override target = "test:net";
+        override async execute() {
+          await connect(port);
+          return { text: "ok", stop_reason: "end_turn", model: "test", usage: {} };
+        }
+      }
+      const result = await jl.strict(() =>
+        jl.start(
+          async (run) => {
+            const handle = await run.llm(new NetModel(), [jl.user("hi")]);
+            return run.reveal(handle).text;
+          },
+          [],
+          { journal: jl.journal.memory() },
+        ),
+      );
+      expect(result.status, result.error).toBe("completed");
+      expect(result.value).toBe("ok");
+    } finally {
+      server.close();
+    }
+  });
+});

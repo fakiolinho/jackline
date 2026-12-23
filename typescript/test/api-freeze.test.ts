@@ -38,6 +38,8 @@ const FROZEN_RUNTIME = [
   "RunFinished",
   "RunNotFound",
   "StepLimit",
+  "UnmediatedCall",
+  "strict",
   "Journal",
   "PRICE_TABLE_VERSION",
   "canonicalHex",

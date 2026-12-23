@@ -48,10 +48,7 @@ def _check(what: str) -> None:
         return
     with _lock:
         refuse = _refuse > 0
-    message = (
-        f"unmediated {what} outside a Jackline-mediated effect; "
-        "call it through a Jackline tool or model adapter"
-    )
+    message = f"unmediated {what} outside a Jackline-mediated effect; call it through a Jackline tool or model adapter"
     if refuse:
         raise UnmediatedCall(message)
     warnings.warn(message, UnmediatedCallWarning, stacklevel=4)

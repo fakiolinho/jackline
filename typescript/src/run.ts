@@ -38,6 +38,7 @@ import { openJournal, type JournalLike } from "./journal.js";
 import { manifestDigest, modelMessage, type NativeKernel } from "./native.js";
 import { readers, type Constraint, type Label, type LabelSpec, type Policy, type Readers } from "./policy.js";
 import { strictSchema, validate, type JsonSchema } from "./schema.js";
+import { withMediatedEffect } from "./strict.js";
 
 export type EffectClass = "read_only" | "idempotent" | "irreversible";
 
@@ -861,7 +862,7 @@ export class Run {
       const data = toData(args, this, inputs);
       let cost: Json | null = null;
       if (o.cost && s.mode !== "replay") {
-        const c = o.cost();
+        const c = withMediatedEffect(() => o.cost());
         cost = c instanceof Promise ? await c : c;
       }
       if (ticket.wait) await ticket.wait;
@@ -913,7 +914,7 @@ export class Run {
     let timer: NodeJS.Timeout | undefined;
     let result: unknown;
     try {
-      const work = Promise.resolve().then(() => execute(ctx));
+      const work = Promise.resolve().then(() => withMediatedEffect(() => execute(ctx)));
       if (deadline == null) {
         result = await work;
       } else {
@@ -951,7 +952,7 @@ export class Run {
       if (proposal.status === "needs_approval") {
         const req = approvalRequestFromKernel(proposal.request as Json);
         if (s.mode === "replay" || s.approver === null) throw (s.interrupt = new Paused(req));
-        const decision: Decision = await ask(s.approver, req);
+        const decision: Decision = await withMediatedEffect(() => ask(s.approver, req));
         if (decision.kind === "pause") throw (s.interrupt = new Paused(req));
         s.check();
         proposal = s.guard(
@@ -969,7 +970,9 @@ export class Run {
           args: (proposal.args as Record<string, unknown> | null) ?? {},
           idempotencyKey: proposal.idempotency_key as string,
         };
-        const receipt = reconcile ? await reconcile({ ...info.args }, info.idempotencyKey) : null;
+        const receipt = reconcile
+          ? await withMediatedEffect(() => reconcile({ ...info.args }, info.idempotencyKey))
+          : null;
         if (!receipt || receipt.kind === "unknown") throw (s.interrupt = new InDoubtSignal(info));
         const isCommitted = receipt.kind === "committed";
         const value = isCommitted ? toData(receipt.value, this) : null;

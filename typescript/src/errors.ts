@@ -74,6 +74,14 @@ export class EffectFailed extends JacklineError {
 /** `run.agent()` reached `maxSteps` while the model was still calling tools. */
 export class StepLimit extends JacklineError {}
 
+/**
+ * Strict mode refused a direct network call from host code.
+ *
+ * Thrown by `strict()` in refuse mode when code outside a Jackline-mediated
+ * effect opens a TCP socket. Call the service through a tool or model adapter.
+ */
+export class UnmediatedCall extends JacklineError {}
+
 /** A handle was used as if it were a plain value. Use `run.reveal(handle)`. */
 export class HandleMisuse extends JacklineError {}
 

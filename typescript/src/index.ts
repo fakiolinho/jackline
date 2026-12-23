@@ -55,6 +55,7 @@ export {
   RunFinished,
   RunNotFound,
   StepLimit,
+  UnmediatedCall,
   type Finding,
   type RefusalData,
 } from "./errors.js";
@@ -120,4 +121,5 @@ export {
   type ToolOptions,
   type Usage,
 } from "./run.js";
+export { strict, type StrictOptions } from "./strict.js";
 export { ValidationError, strictSchema, type JsonSchema } from "./schema.js";
