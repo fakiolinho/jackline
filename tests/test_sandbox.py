@@ -41,7 +41,7 @@ def test_sandbox_init_generates_hardened_files_and_refuses_dangerous_mounts(tmp_
     assert compose.count('security_opt: ["no-new-privileges:true"]') == 2
     assert "pids_limit: 128" in compose and "mem_limit: 1g" in compose and "cpus: 1.5" in compose
     assert "/tmp:rw,noexec,nosuid,size=256m" in compose
-    assert f'"{repo.resolve()}:/workspace:rw"' in compose
+    assert f'"{repo.resolve().as_posix()}:/workspace:rw"' in compose
     assert "/var/run/docker.sock" not in compose
     assert str(Path.home()) not in compose
     assert "agents%2Ftask%3A42" in compose
