@@ -122,7 +122,7 @@ jl.journal.entries("run-id", journal="runs.db")
 
 ## CLI
 
-`jackline runs`, `jackline show RUN`, `jackline explain RUN root#3`, `jackline diff RUN_A RUN_B` (`--journal-b PATH` for the second journal), `jackline replay module:agent RUN`, `jackline verify module:agent` (CI), `jackline snapshot [JOURNAL] RUN --until root#3 -o OUT`, `jackline policy simulate --policy FILE` (prototype), `jackline check PATH`. All take `--journal PATH` and `--json`, placed before the command: `jackline --journal runs.db show RUN`.
+`jackline runs`, `jackline show RUN`, `jackline explain RUN root#3`, `jackline diff RUN_A RUN_B` (`--journal-b PATH` for the second journal), `jackline replay module:agent RUN`, `jackline verify module:agent` (CI), `jackline snapshot [JOURNAL] RUN --until root#3 -o OUT`, `jackline playground RUN --agent module:function --prompt TEXT --model module:model --out-journal FILE`, `jackline policy simulate --policy FILE` (prototype), `jackline check PATH`. All take `--journal PATH` and `--json`, placed before the command: `jackline --journal runs.db show RUN`.
 
 ## TypeScript
 
