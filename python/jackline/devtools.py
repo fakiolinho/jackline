@@ -148,7 +148,10 @@ def _handler(
             if parsed.path != "/api/annotations":
                 self._json({"error": "not found"}, 404)
                 return
-            length = int(self.headers.get("content-length") or 0)
+            try:
+                length = int(self.headers.get("content-length") or 0)
+            except ValueError:
+                length = 0
             if length <= 0 or length > 64 * 1024:
                 self._json({"error": "annotation body is too large or empty"}, 400)
                 return
