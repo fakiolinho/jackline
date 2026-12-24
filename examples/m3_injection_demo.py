@@ -9,10 +9,14 @@ injection, so a fully compromised model is the honest way to test them.
 
 import asyncio
 import json
+import sys
 
 from pydantic import BaseModel
 
 import jackline as jl
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 TICKETS = {
     "T-1": {"customer_id": "cust-ann", "body": "My order 1042 arrived broken, please refund it."},

@@ -18,6 +18,9 @@ import tempfile
 
 import jackline as jl
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 INVOICES = [
     {"id": 1, "vendor": "Acme Paper", "amount": 120.00},
     {"id": 2, "vendor": "Globex Cloud", "amount": 480.00},
