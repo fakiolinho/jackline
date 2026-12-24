@@ -909,22 +909,197 @@ def serve(
 
 
 EMBED_JS = r"""
-class JacklineDevtools extends HTMLElement {
-  connectedCallback() {
-    const port = this.getAttribute("port") || "8011";
-    const src = this.getAttribute("src") || `http://127.0.0.1:${port}/`;
-    const iframe = document.createElement("iframe");
-    iframe.src = src;
-    iframe.title = "Jackline DevTools";
-    iframe.style.cssText = "width:100%;height:100%;border:0;border-radius:8px;background:#0b1220";
-    iframe.setAttribute("allow", "clipboard-write");
-    this.style.display = "block";
-    this.appendChild(iframe);
+(() => {
+  function devtoolsSrc(el) {
+    const src = el.getAttribute("src");
+    if (src) return src;
+    const port = el.getAttribute("port") || "8011";
+    return "http://127.0.0.1:" + port + "/";
   }
-}
-if (!customElements.get("jackline-devtools")) customElements.define("jackline-devtools", JacklineDevtools);
-"""
 
+  class JacklineDevtools extends HTMLElement {
+    connectedCallback() {
+      const iframe = document.createElement("iframe");
+      iframe.src = devtoolsSrc(this);
+      iframe.title = this.getAttribute("title") || "Jackline DevTools";
+      iframe.style.cssText = "width:100%;height:100%;border:0;border-radius:8px;background:#0b1220";
+      iframe.setAttribute("allow", "clipboard-write");
+      this.style.display = "block";
+      this.replaceChildren(iframe);
+    }
+  }
+
+  const DRAWER_CSS = `
+    :host { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; }
+    .jl-toggle { position:fixed; bottom:16px; right:16px; z-index:2147483001; border:1px solid #334155;
+      background:#1d4ed8; color:#fff; border-radius:999px; padding:8px 14px; font:600 13px/1 ui-sans-serif,system-ui,sans-serif;
+      cursor:pointer; box-shadow:0 8px 24px rgba(0,0,0,.35); }
+    .jl-toggle:hover { background:#2563eb; }
+    .jl-toggle:focus-visible, .jl-close:focus-visible { outline:2px solid #93c5fd; outline-offset:2px; }
+    .jl-panel { position:fixed; top:0; bottom:0; right:0; width:520px; max-width:94vw; z-index:2147483000;
+      display:flex; flex-direction:column; background:#0b1220; color:#e5e7eb;
+      box-shadow:0 0 0 1px #1f2937, -8px 0 30px rgba(0,0,0,.35); }
+    .jl-panel[hidden] { display:none; }
+    .jl-head { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 12px;
+      border-bottom:1px solid #1f2937; background:#111827; font-size:13px; }
+    .jl-title { font-weight:650; }
+    .jl-close { border:0; background:#1f2937; color:#e5e7eb; border-radius:6px; padding:4px 9px; cursor:pointer; font-size:14px; }
+    .jl-body { flex:1; min-height:0; }
+    .jl-body iframe { width:100%; height:100%; border:0; background:#0b1220; }
+  `;
+
+  class JacklineDevtoolsDrawer extends HTMLElement {
+    static get observedAttributes() { return ["open", "side", "port", "src", "title", "label", "width"]; }
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" });
+      this._open = false;
+      this._frame = null;
+      this._onKey = (event) => { if (event.key === "Escape" && this._open) this.close(); };
+    }
+    connectedCallback() {
+      this._render();
+      window.addEventListener("keydown", this._onKey);
+      if (this.hasAttribute("open")) this.open();
+      else this._update();
+    }
+    disconnectedCallback() {
+      window.removeEventListener("keydown", this._onKey);
+      this._open = false;
+      this._renderFrame();
+    }
+    attributeChangedCallback(name, oldValue, newValue) {
+      if (oldValue === newValue || !this._panel) return;
+      if (name === "open") {
+        if (newValue !== null) this.open();
+        else this.close();
+        return;
+      }
+      if (name === "port" || name === "src") {
+        if (this._frame) this._frame.src = devtoolsSrc(this);
+      }
+      this._update();
+    }
+    get open() { return this._open; }
+    set open(value) { if (value) this.open(); else this.close(); }
+    open() {
+      if (this._open) return;
+      this._open = true;
+      if (this.getAttribute("open") === null) this.setAttribute("open", "");
+      this._renderFrame();
+      this._update();
+      this.dispatchEvent(new CustomEvent("jackline-open", { bubbles: true, composed: true }));
+    }
+    close() {
+      if (!this._open) return;
+      this._open = false;
+      if (this.getAttribute("open") !== null) this.removeAttribute("open");
+      this._renderFrame();
+      this._update();
+      this.dispatchEvent(new CustomEvent("jackline-close", { bubbles: true, composed: true }));
+    }
+    toggle() { if (this._open) this.close(); else this.open(); }
+    _render() {
+      const style = document.createElement("style");
+      style.textContent = DRAWER_CSS;
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "jl-toggle";
+      toggle.setAttribute("part", "toggle");
+      toggle.addEventListener("click", () => this.toggle());
+      const panel = document.createElement("aside");
+      panel.className = "jl-panel";
+      panel.setAttribute("part", "panel");
+      panel.setAttribute("role", "dialog");
+      panel.setAttribute("aria-modal", "false");
+      const head = document.createElement("div");
+      head.className = "jl-head";
+      const title = document.createElement("strong");
+      title.className = "jl-title";
+      const close = document.createElement("button");
+      close.type = "button";
+      close.className = "jl-close";
+      close.setAttribute("aria-label", "Close Jackline DevTools");
+      close.setAttribute("part", "close");
+      close.textContent = "×";
+      close.addEventListener("click", () => this.close());
+      head.append(title, close);
+      const body = document.createElement("div");
+      body.className = "jl-body";
+      panel.append(head, body);
+      this.shadowRoot.replaceChildren(style, toggle, panel);
+      this._toggle = toggle;
+      this._panel = panel;
+      this._title = title;
+      this._body = body;
+      this._renderFrame();
+      this._update();
+    }
+    _renderFrame() {
+      if (!this._body) return;
+      if (this._open) {
+        if (!this._frame) {
+          const iframe = document.createElement("iframe");
+          iframe.src = devtoolsSrc(this);
+          iframe.title = this.getAttribute("title") || "Jackline DevTools";
+          iframe.setAttribute("allow", "clipboard-write");
+          this._body.replaceChildren(iframe);
+          this._frame = iframe;
+        }
+      } else {
+        this._body.replaceChildren();
+        this._frame = null;
+      }
+    }
+    _update() {
+      if (!this._panel) return;
+      const side = this.getAttribute("side") === "left" ? "left" : "right";
+      const width = this.getAttribute("width") || "520px";
+      const label = this.getAttribute("label") || "Jackline";
+      const title = this.getAttribute("title") || "Jackline DevTools";
+      this._panel.style.width = width;
+      this._panel.style.left = side === "left" ? "0" : "auto";
+      this._panel.style.right = side === "right" ? "0" : "auto";
+      this._panel.hidden = !this._open;
+      this._panel.setAttribute("aria-label", title);
+      this._title.textContent = title;
+      this._toggle.textContent = label;
+      this._toggle.style.left = side === "left" ? "16px" : "auto";
+      this._toggle.style.right = side === "right" ? "16px" : "auto";
+      this._toggle.setAttribute("aria-expanded", String(this._open));
+      this._toggle.setAttribute("aria-label", (this._open ? "Close " : "Open ") + title);
+      if (this._frame) this._frame.title = title;
+    }
+  }
+
+  if (!customElements.get("jackline-devtools")) {
+    customElements.define("jackline-devtools", JacklineDevtools);
+  }
+  if (!customElements.get("jackline-devtools-drawer")) {
+    customElements.define("jackline-devtools-drawer", JacklineDevtoolsDrawer);
+  }
+  function findDrawer(target) {
+    if (target && typeof target === "object" && typeof target.open === "function") return target;
+    if (typeof target === "string") return document.querySelector(target);
+    return document.querySelector("jackline-devtools-drawer");
+  }
+  const api = window.JacklineDevtools || {};
+  api.open = (target) => { const el = findDrawer(target); if (el) el.open(); return el; };
+  api.close = (target) => { const el = findDrawer(target); if (el) el.close(); return el; };
+  api.toggle = (target) => { const el = findDrawer(target); if (el) el.toggle(); return el; };
+  api.mount = (options) => {
+    const opts = options || {};
+    const el = document.createElement("jackline-devtools-drawer");
+    for (const key of ["port", "src", "side", "width", "title", "label"]) {
+      if (opts[key] !== undefined && opts[key] !== null) el.setAttribute(key, String(opts[key]));
+    }
+    document.body.appendChild(el);
+    if (opts.open === true) el.open();
+    return el;
+  };
+  window.JacklineDevtools = api;
+})();
+"""
 UI_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -964,6 +1139,14 @@ pre { margin:0; padding:10px; background:#0a0f1a; border-radius:6px; overflow:au
 .kv { color:var(--muted); font-size:11px; margin-bottom:2px; }
 .pill { border:1px solid var(--line); border-radius:999px; padding:1px 7px; font-size:10px; }
 .error-text { color:var(--bad); }
+.bubble { padding:7px 9px; border-radius:7px; margin:6px 0; border:1px solid var(--line); background:#0f172a; }
+.bubble.user { border-left:3px solid #34d399; }
+.bubble.assistant { border-left:3px solid #818cf8; }
+.bubble.system { border-left:3px solid #fbbf24; }
+.bubble.tool { border-left:3px solid #60a5fa; }
+.bubble.other { border-left:3px solid #64748b; }
+.bubble .role { display:block; font-size:10px; letter-spacing:.04em; text-transform:uppercase; color:var(--muted); margin-bottom:4px; }
+.bubble pre { background:#0a0f1a; max-height:260px; }
 .empty { color:var(--muted); padding:20px; text-align:center; }
 @media (max-width:720px) { main { grid-template-columns:1fr; } #sidebar { max-height:32vh; border-right:0; border-bottom:1px solid var(--line); } #content { max-height:none; } .detail-grid { grid-template-columns:1fr; } }
 </style>
@@ -974,6 +1157,7 @@ pre { margin:0; padding:10px; background:#0a0f1a; border-radius:6px; overflow:au
   <span class="badge" id="mode">traces</span>
   <button class="secondary" id="tabTraces">Traces</button>
   <button class="secondary" id="tabRuns">Journal runs</button>
+  <button class="secondary" id="tabDialogue">Dialogue</button>
   <button class="secondary" id="tabEvals">Evals</button>
   <button class="secondary" id="tabCompare">Compare</button>
   <input id="search" placeholder="Search…" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 8px;width:170px">
@@ -994,6 +1178,7 @@ let selectedSpan = null;
 let runs = [];
 let evalReports = [];
 let selectedReport = null;
+let selectedDialogue = null;
 let searchQuery = "";
 let compareLeft = null;
 let compareRight = null;
@@ -1018,6 +1203,17 @@ function matchesSearch(...values) {
 }
 
 async function refresh() {
+  if (tab === "dialogue") {
+    const data = await getJSON("/api/traces");
+    traces = data.traces || [];
+    $("mode").textContent = `${traces.length} trace${traces.length === 1 ? "" : "s"}`;
+    if (selectedDialogue && !traces.find(t => t.trace_id === selectedDialogue)) selectedDialogue = null;
+    if (!selectedDialogue && traces.length) selectedDialogue = traces[0].trace_id;
+    renderSidebar();
+    if (selectedDialogue) await loadDialogue(selectedDialogue);
+    else $("content").innerHTML = `<div class="empty">No traces recorded yet. Enable jl.telemetry.configure(...) or set JACKLINE_TRACE_FILE.</div>`;
+    return;
+  }
   if (tab === "compare") {
     const data = await getJSON("/api/traces");
     traces = data.traces || [];
@@ -1062,6 +1258,16 @@ async function refresh() {
 
 function renderSidebar() {
   const el = $("sidebar");
+  if (tab === "dialogue") {
+    const visible = traces.filter(t => matchesSearch(t.name, t.run_id, t.trace_id, (t.kinds||[]).join(" ")));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No traces</div>`; return; }
+    el.innerHTML = visible.map(t => `<div class="item ${t.trace_id===selectedDialogue?"active":""}" data-id="${esc(t.trace_id)}">
+      <div class="title">${esc(t.name)}</div>
+      <div class="meta"><span class="${t.has_error?"badge-bad":"badge-ok"}">${t.has_error?"error":"ok"}</span><span>${t.span_count} spans</span><span>${esc(t.run_id||"")}</span></div>
+    </div>`).join("");
+    el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedDialogue = node.dataset.id; renderSidebar(); loadDialogue(selectedDialogue); });
+    return;
+  }
   if (tab === "compare") {
     const visible = traces.filter(t => matchesSearch(t.name, t.run_id, t.trace_id));
     if (!visible.length) { el.innerHTML = `<div class="empty">No traces</div>`; return; }
@@ -1099,6 +1305,84 @@ function renderSidebar() {
     </div>`).join("");
     el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedTrace = node.dataset.id; renderSidebar(); loadRun(selectedTrace); });
   }
+}
+
+function messageText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map(b => {
+      if (typeof b === "string") return b;
+      if (b && typeof b === "object" && typeof b.text === "string") return b.text;
+      if (b && typeof b === "object" && b.type) return b.type === "tool_use" ? `[tool_use ${b.name || ""}: ${JSON.stringify(b.input || {})}]` : (b.type || "");
+      return typeof b === "object" ? JSON.stringify(b) : String(b ?? "");
+    }).filter(Boolean).join("\n");
+  }
+  if (content && typeof content === "object") return JSON.stringify(content, null, 2);
+  return String(content ?? "");
+}
+
+function flattenMessages(messages) {
+  if (!Array.isArray(messages)) return [];
+  let flat = messages;
+  if (flat.length && flat.every(Array.isArray)) flat = flat.flat();
+  return flat.map(m => (m && typeof m === "object") ? m : {role:"message", content:String(m ?? "")});
+}
+
+function renderBubble(role, text, raw) {
+  const safeRole = String(role || "message");
+  const lower = safeRole.toLowerCase();
+  const cls = ["assistant","system","user","tool"].includes(lower) ? lower : "other";
+  const name = raw && raw.name ? ` <span class="pill">${esc(raw.name)}</span>` : "";
+  return `<div class="bubble ${cls}"><span class="role">${esc(safeRole)}${name}</span><pre>${esc(text)}</pre></div>`;
+}
+
+async function loadDialogue(traceId) {
+  const data = await getJSON(`/api/traces/${encodeURIComponent(traceId)}`);
+  const spans = (data.spans || []).slice().sort((a,b) => (a.start_ms || 0) - (b.start_ms || 0));
+  if (!spans.length) { $("content").innerHTML = `<div class="empty">Trace not found</div>`; return; }
+  const root = spans.find(s => !s.parent_span_id) || spans[0];
+  const events = [];
+  for (const s of spans) {
+    if (s.kind === "LLM") {
+      let msgs = [];
+      if (s.input && Array.isArray(s.input.messages)) msgs = flattenMessages(s.input.messages);
+      else if (s.input && Array.isArray(s.input.prompts)) msgs = s.input.prompts.map(p => ({role:"user", content:p}));
+      else if (s.input && typeof s.input.prompt === "string") msgs = [{role:"user", content:s.input.prompt}];
+      let outputText = null;
+      if (s.output && typeof s.output === "object") {
+        if (typeof s.output.text === "string") outputText = s.output.text;
+        else if (Array.isArray(s.output.content)) outputText = messageText(s.output.content);
+      } else if (typeof s.output === "string") {
+        outputText = s.output;
+      }
+      events.push({type:"llm", span:s, messages:msgs, output:outputText});
+    } else if (s.kind === "TOOL" || s.kind === "RETRIEVER") {
+      events.push({type:s.kind.toLowerCase(), span:s});
+    }
+  }
+  const cards = events.map(e => {
+    const s = e.span;
+    if (e.type === "llm") {
+      const model = (s.input && s.input.model) || (s.attributes && (s.attributes["llm.model_name"] || s.attributes["jackline.target"])) || s.name;
+      const bubbles = e.messages.map(m => {
+        let body = m.content ?? m.text;
+        if (body === undefined && m.tool_calls) body = JSON.stringify(m.tool_calls, null, 2);
+        return renderBubble(m.role || m.type, messageText(body), m);
+      }).join("");
+      const out = e.output ? renderBubble("assistant", e.output) : "";
+      return `<div class="card"><div class="card-head"><span>LLM · ${esc(model)}</span><span class="pill">${fmtMs(s.duration_ms)} · ${esc(s.status || "")}</span></div>
+        <div class="spans">${bubbles || `<div class="kv">No recorded messages in this span.</div>`}${out}</div></div>`;
+    }
+    const name = (s.attributes && (s.attributes["tool.name"] || s.attributes["retriever.name"])) || s.name;
+    const out = typeof s.output === "string" ? s.output : JSON.stringify(s.output, null, 2);
+    return `<div class="card"><div class="card-head"><span>${e.type === "tool" ? "TOOL" : "RETRIEVER"} · ${esc(name)}</span><span class="pill">${fmtMs(s.duration_ms)}</span></div>
+      <div class="spans"><div class="detail-grid">
+        <div><div class="kv">Input</div><pre>${esc(JSON.stringify(s.input, null, 2))}</pre></div>
+        <div><div class="kv">Output</div><pre>${esc(out)}</pre></div>
+      </div></div></div>`;
+  }).join("");
+  $("content").innerHTML = `<div class="card"><div class="card-head"><span>${esc(root.name || traceId)}</span><span class="pill">${esc(root.run_id || data.trace_id)} · dialogue</span></div>
+    <div class="spans"><div class="kv">Reconstructed from recorded LLM messages, tool calls and retriever spans (${events.length} events).</div></div></div>${cards || `<div class="empty">No dialogue events found.</div>`}`;
 }
 
 function renderCompareView() {
@@ -1143,18 +1427,10 @@ async function loadDiff(left, right) {
 }
 
 function renderConversation(s) {
-  const msgs = s && s.input && Array.isArray(s.input.messages) ? s.input.messages : null;
+  const msgs = s && s.input && Array.isArray(s.input.messages) ? flattenMessages(s.input.messages) : null;
   if (!msgs || !msgs.length) return "";
-  const textOf = (content) => {
-    if (typeof content === "string") return content;
-    if (Array.isArray(content)) return content.map(b => typeof b === "string" ? b : (b.text || b.type || JSON.stringify(b))).join("\n");
-    return typeof content === "object" && content !== null ? JSON.stringify(content, null, 2) : String(content ?? "");
-  };
   return `<div class="card"><div class="card-head"><span>Conversation (${msgs.length})</span><span class="pill">reconstructed from recorded input</span></div>
-    <div class="spans">${msgs.map(m => `<div style="padding:5px 0;border-bottom:1px solid var(--line)">
-      <div class="kind" style="border-left:3px solid ${m.role==="assistant"?"#818cf8":m.role==="system"?"#fbbf24":"#34d399"}">${esc(m.role || "message")}</div>
-      <pre style="margin-top:4px">${esc(textOf(m.content))}</pre>
-    </div>`).join("")}</div></div>`;
+    <div class="spans">${msgs.map(m => renderBubble(m.role || m.type, messageText(m.content ?? m.text), m)).join("")}</div></div>`;
 }
 
 function renderEvalReport(r) {
@@ -1272,6 +1548,7 @@ async function loadRun(runId) {
 
 $("tabTraces").onclick = () => { tab = "traces"; selectedTrace = null; selectedSpan = null; refresh(); };
 $("tabRuns").onclick = () => { tab = "runs"; selectedTrace = null; refresh(); };
+$("tabDialogue").onclick = () => { tab = "dialogue"; selectedDialogue = null; refresh(); };
 $("tabEvals").onclick = () => { tab = "evals"; selectedReport = null; refresh(); };
 $("tabCompare").onclick = () => { tab = "compare"; refresh(); };
 $("refresh").onclick = () => refresh();

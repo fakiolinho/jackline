@@ -365,3 +365,28 @@ def test_devtools_ingests_otlp_json_gateway_spans(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_devtools_dialogue_tab_and_embed_drawer(tmp_path):
+    from urllib.request import urlopen
+
+    from jackline.devtools import create_server
+
+    traces = tmp_path / "traces.jsonl"
+    traces.write_text("")
+    server = create_server(traces=traces, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        html = urlopen(f"{base}/").read().decode()
+        assert "tabDialogue" in html and "loadDialogue" in html and "renderBubble" in html
+        assert "Reconstructed from recorded LLM messages" in html
+        embed = urlopen(f"{base}/embed.js").read().decode()
+        assert "jackline-devtools-drawer" in embed and "jackline-devtools" in embed
+        assert "JacklineDevtoolsDrawer" in embed and "api.mount" in embed and "api.open" in embed
+        assert 'role", "dialog"' in embed and "jackline-open" in embed and "jackline-close" in embed
+        assert "Escape" in embed and "attachShadow" in embed
+    finally:
+        server.shutdown()
+        server.server_close()
