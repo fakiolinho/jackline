@@ -10,6 +10,7 @@
     jackline snapshot RUN --until CALL -o OUT
                                       cut a run into a test fixture journal
     jackline ui [--port 8011]         local trace and journal devtools UI
+    jackline annotate RUN --label L   add quality feedback to a run or span
     jackline check PATH...           best-effort lint for agent code
 
 Every command takes ``--journal`` (default ``jackline.db``) and ``--json``.
@@ -532,6 +533,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
             host=args.host,
             port=args.port,
             project=args.project,
+            annotations=args.annotations,
         )
     except OSError as exc:
         raise _UsageError(str(exc)) from None
@@ -591,6 +593,60 @@ def cmd_eval(args: argparse.Namespace) -> int:
     _emit(report, args.json, render)
     regressions = bool(report.get("comparison", {}).get("regressions"))
     return 1 if report["failed"] or regressions else 0
+
+
+def _annotations_file(args: argparse.Namespace) -> Path:
+    from . import annotations
+
+    return Path(args.annotations) if args.annotations else annotations.default_path(args.journal)
+
+
+def cmd_annotate(args: argparse.Namespace) -> int:
+    from . import annotations
+
+    target = "span" if args.span else "run"
+    target_id = args.span or args.run
+    try:
+        record = annotations.add(
+            _annotations_file(args),
+            target=target,
+            target_id=target_id,
+            label=args.label,
+            note=args.note or "",
+            author=args.author or "local",
+            run_id=args.run,
+            span_id=args.span,
+            trace_id=args.trace,
+        )
+    except ValueError as exc:
+        raise _UsageError(str(exc)) from None
+    _emit(record, args.json, lambda o: print(f"{o['id']} {o['target']} {o['target_id']} [{o['label']}]"))
+    return 0
+
+
+def cmd_annotations(args: argparse.Namespace) -> int:
+    from . import annotations
+
+    rows = annotations.all(
+        _annotations_file(args),
+        run_id=args.run,
+        span_id=args.span,
+        trace_id=args.trace,
+        label=args.label,
+    )
+
+    def render(rows):
+        if not rows:
+            print("No annotations.")
+            return
+        for row in rows:
+            note = f" — {row['note']}" if row.get("note") else ""
+            print(
+                f"{row['id']} {row['target']}:{row['target_id']} [{row['label']}] {row.get('author') or 'local'}{note}"
+            )
+
+    _emit(rows, args.json, render)
+    return 0
 
 
 def cmd_policy_simulate(args: argparse.Namespace) -> int:
@@ -1056,6 +1112,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, help="port (default: reuse the project port, or pick a free one in 8011-8100)")
     p.add_argument("--traces", help="JSONL span file (default: JACKLINE_TRACE_FILE)")
     p.add_argument("--project", help="project label used to reuse/track ports (default: current directory name)")
+    p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
     p.add_argument("--status", action="store_true", help="list active Jackline devtools servers and exit")
     p.add_argument("--stop", action="store_true", help="stop the matching project's devtools server and exit")
     p.set_defaults(fn=cmd_ui)
@@ -1066,6 +1123,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", help="write the JSON eval report to this file")
     p.add_argument("--baseline", help="previous JSON report; fail on regressions")
     p.set_defaults(fn=cmd_eval)
+    p = sub.add_parser("annotate", help="add quality feedback to a run or trace span")
+    p.add_argument("run", help="run id")
+    p.add_argument("--label", required=True, help="short label such as good, bad, unsafe, needs-review")
+    p.add_argument("--note", default="", help="optional note")
+    p.add_argument("--author", default="local", help="who added the annotation")
+    p.add_argument("--span", help="span id to annotate (default: the run itself)")
+    p.add_argument("--trace", help="trace id for span annotations")
+    p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
+    p.set_defaults(fn=cmd_annotate)
+    p = sub.add_parser("annotations", help="list local quality annotations")
+    p.add_argument("--run")
+    p.add_argument("--span")
+    p.add_argument("--trace")
+    p.add_argument("--label")
+    p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
+    p.set_defaults(fn=cmd_annotations)
     p = sub.add_parser("policy", help="inspect and simulate policies")
     policy_sub = p.add_subparsers(dest="policy_command", required=True)
     ps = policy_sub.add_parser("simulate", help="re-evaluate a candidate policy over recorded calls")
@@ -1082,7 +1155,7 @@ def main(argv: list[str] | None = None) -> int:
             source, _ = _snapshot_inputs(args)
             if not Path(source).is_file():
                 raise _UsageError(f"no journal at {source} (pass --journal PATH before the command)")
-        elif args.command not in ("check", "ui"):
+        elif args.command not in ("check", "ui", "annotate", "annotations"):
             for journal in dict.fromkeys([args.journal, getattr(args, "journal_b", None)]):
                 if journal and not Path(journal).is_file():
                     raise _UsageError(f"no journal at {journal} (pass --journal PATH before the command)")
