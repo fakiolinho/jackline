@@ -13,6 +13,7 @@ import json
 import os
 import signal
 import socket
+import threading
 import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -53,6 +54,124 @@ def _load_spans(path: str | Path | None) -> list[dict[str, Any]]:
         if isinstance(item, dict) and item.get("span_id"):
             spans.append(item)
     return spans
+
+
+_INGEST_LOCK = threading.Lock()
+
+
+def _otlp_attr_value(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    if "stringValue" in value:
+        return value["stringValue"]
+    if "boolValue" in value:
+        return bool(value["boolValue"])
+    if "doubleValue" in value:
+        try:
+            return float(value["doubleValue"])
+        except (TypeError, ValueError):
+            return value["doubleValue"]
+    if "intValue" in value:
+        try:
+            return int(str(value["intValue"]))
+        except (TypeError, ValueError):
+            return value["intValue"]
+    if "arrayValue" in value:
+        inner = value["arrayValue"]
+        values = inner.get("values") if isinstance(inner, dict) else None
+        return [_otlp_attr_value(v) for v in values] if isinstance(values, list) else []
+    if "kvlistValue" in value:
+        inner = value["kvlistValue"]
+        values = inner.get("values") if isinstance(inner, dict) else None
+        return _otlp_attributes(values if isinstance(values, list) else [])
+    if "bytesValue" in value:
+        return value["bytesValue"]
+    return value
+
+
+def _otlp_attributes(items: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and "key" in item:
+                out[str(item["key"])] = _otlp_attr_value(item.get("value"))
+    return out
+
+
+def _ns_to_ms(value: Any, fallback: int = 0) -> int:
+    try:
+        return int(str(value)) // 1_000_000
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _maybe_json(value: Any) -> Any:
+    if isinstance(value, str) and value[:1] in "[{":
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    return value
+
+
+def _otlp_json_spans(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict):
+        raise ValueError("OTLP payload must be a JSON object")
+    resource_spans = payload.get("resourceSpans", [])
+    if not isinstance(resource_spans, list):
+        raise ValueError("OTLP resourceSpans must be a list")
+    out: list[dict[str, Any]] = []
+    for resource_span in resource_spans:
+        if not isinstance(resource_span, dict):
+            continue
+        resource = resource_span.get("resource")
+        resource_attrs = _otlp_attributes(resource.get("attributes", []) if isinstance(resource, dict) else [])
+        scope_spans = resource_span.get("scopeSpans", [])
+        if not isinstance(scope_spans, list):
+            continue
+        for scope_span in scope_spans:
+            if not isinstance(scope_span, dict):
+                continue
+            for raw in scope_span.get("spans", []) or []:
+                if not isinstance(raw, dict):
+                    continue
+                trace_id = str(raw.get("traceId") or "")
+                span_id = str(raw.get("spanId") or "")
+                if not trace_id or not span_id:
+                    continue
+                attrs = _otlp_attributes(raw.get("attributes", []))
+                if "service.name" in resource_attrs:
+                    attrs.setdefault("service.name", resource_attrs["service.name"])
+                kind = str(attrs.get("openinference.span.kind") or "CHAIN").upper()
+                start_ms = _ns_to_ms(raw.get("startTimeUnixNano"), 0)
+                end_ms = _ns_to_ms(raw.get("endTimeUnixNano"), start_ms)
+                status_obj = raw.get("status") if isinstance(raw.get("status"), dict) else {}
+                code = status_obj.get("code")
+                is_error = str(code).upper() in ("STATUS_CODE_ERROR", "2", "ERROR")
+                error = str(status_obj.get("message") or "") if is_error else None
+                parent = raw.get("parentSpanId")
+                parent_id = str(parent) if parent else None
+                run_id = attrs.get("jackline.run_id") or attrs.get("session.id")
+                out.append(
+                    {
+                        "trace_id": trace_id,
+                        "span_id": span_id,
+                        "parent_span_id": parent_id,
+                        "name": str(raw.get("name") or "span"),
+                        "kind": kind,
+                        "start_ms": start_ms,
+                        "end_ms": end_ms,
+                        "duration_ms": max(0, end_ms - start_ms),
+                        "status": "ERROR" if is_error else "OK",
+                        "error": error,
+                        "run_id": run_id if isinstance(run_id, str) else None,
+                        "input": _maybe_json(attrs.get("input.value")),
+                        "output": _maybe_json(attrs.get("output.value")),
+                        "attributes": attrs,
+                        "ingested_from": "otlp-json",
+                    }
+                )
+    return out
 
 
 def _trace_summaries(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -274,8 +393,56 @@ def _handler(
             host = self.headers.get("host") or ""
             return parsed.scheme in ("http", "https") and bool(host) and parsed.netloc == host
 
+        def _ingest_otlp(self, length: int) -> None:
+            content_type = (self.headers.get("content-type") or "").lower()
+            if "application/x-protobuf" in content_type:
+                self._json(
+                    {"error": 'OTLP JSON only: configure the exporter with format = "json"'},
+                    415,
+                )
+                return
+            try:
+                raw = self.rfile.read(length)
+                payload = json.loads(raw.decode("utf-8"))
+                spans = _otlp_json_spans(payload)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._json({"error": f"invalid OTLP JSON: {exc}"}, 400)
+                return
+            sink = Path(traces_path) if traces_path is not None else None
+            if sink is None:
+                value = os.environ.get("JACKLINE_TRACE_FILE")
+                sink = Path(value) if value else None
+            if sink is None:
+                self._json({"error": "devtools has no trace file; start it with --traces FILE"}, 503)
+                return
+            if spans:
+                lines = "".join(json.dumps(span, ensure_ascii=False) + "\n" for span in spans)
+                with _INGEST_LOCK:
+                    sink.parent.mkdir(parents=True, exist_ok=True)
+                    with sink.open("a", encoding="utf-8") as fh:
+                        fh.write(lines)
+            self._json({"accepted": len(spans)}, 200)
+
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
+            if parsed.path in ("/v1/traces", "/api/otlp/traces", "/v1/logs"):
+                if not self._same_origin():
+                    self._json({"error": "cross-origin trace writes are not allowed"}, 403)
+                    return
+                try:
+                    length = int(self.headers.get("content-length") or 0)
+                except ValueError:
+                    length = 0
+                if length <= 0 or length > 16 * 1024 * 1024:
+                    self._json({"error": "OTLP body is too large or empty"}, 400)
+                    return
+                if parsed.path == "/v1/logs":
+                    # Drain the body and accept logs; the local UI renders spans.
+                    self.rfile.read(length)
+                    self._json({"accepted": 0}, 200)
+                    return
+                self._ingest_otlp(length)
+                return
             if parsed.path != "/api/annotations":
                 self._json({"error": "not found"}, 404)
                 return

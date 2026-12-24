@@ -157,3 +157,34 @@ the annotation form supports comma-separated tags.
 
 The diff endpoint is read-only and loopback-only like the rest of the devtools
 API.
+
+
+## Gateway OTLP JSON ingestion
+
+The local DevTools server accepts OTLP/HTTP JSON spans on `POST /v1/traces`
+(also `/api/otlp/traces`) and appends them to the configured trace file so
+gateway or SDK traces appear in the same local UI without a Phoenix collector.
+Only JSON is accepted; protobuf requests return `415` with a hint to set the
+exporter format. Cross-origin writes are rejected and request bodies are
+capped at 16 MB.
+
+Point a gateway at the local UI with JSON export:
+
+```toml
+[otel]
+endpoint = "http://127.0.0.1:8011"
+format = "json"
+logs = false
+```
+
+```bash
+jackline ui --traces gateway-traces.jsonl
+```
+
+The converter extracts OpenInference span kinds, `tool.name`, `llm.*`,
+`jackline.*`, `session.id` and parsed `input.value`/`output.value`, maps OTLP
+status codes to `ERROR`/`OK`, and keeps the original attributes (plus
+`service.name`) for span detail. `POST /v1/logs` is accepted and ignored, so a
+collector-style exporter can send both without errors. Python/TS OTLP exports
+use protobuf by default and should keep going to Phoenix/collectors; their
+local JSONL tracing already feeds DevTools.
