@@ -349,6 +349,7 @@ async fn run_binding_expiry_and_tampering_are_enforced() {
         parent_run: None,
         span_id: "span-expired".into(),
         labels: vec![],
+        budget: None,
         issued_at_ms: now - 2_000,
         expires_at_ms: now - 1_000,
     };
@@ -564,4 +565,154 @@ requires_receipts = ["confirm_booking"]
         r.json::<Value>().await.unwrap()["error"]["code"],
         "invalid_receipt"
     );
+}
+
+#[tokio::test]
+async fn token_budgets_are_enforced_and_reclaimed_on_completion() {
+    let env = setup("token-budget", "").await;
+    let r = env
+        .mint(
+            json!({
+                "scope": "platform/org:1/team:2",
+                "agent": "researcher",
+                "budget": {"usd": 0.003, "steps": 2}
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let minted: Value = r.json().await.unwrap();
+    assert_eq!(minted["budget"]["usd_micros"], 3000);
+    assert_eq!(minted["budget"]["steps"], 2);
+    let token = minted["token"].as_str().unwrap().to_string();
+    let id = minted["id"].as_str().unwrap().to_string();
+
+    // One call fits inside the token's budget.
+    let r = env
+        .post(
+            req("hi"),
+            "platform/org:1/team:2",
+            "child-budget",
+            Some(&token),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.bytes().await.unwrap();
+    wait_finished(&env, 1).await;
+
+    // The completion endpoint settles the parent hold and reports the unused
+    // headroom released.
+    let r = env
+        .client
+        .post(format!(
+            "http://{}/jackline/v1/delegation/{id}/complete",
+            env.gateway
+        ))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let done: Value = r.json().await.unwrap();
+    assert_eq!(done["completed"], true);
+    assert_eq!(done["spent_usd_micros"], 1500);
+    assert_eq!(done["released_usd_micros"], 1500);
+
+    // A completed capability can't make more calls.
+    let r = env
+        .post(
+            req("hi"),
+            "platform/org:1/team:2",
+            "child-budget",
+            Some(&token),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "capability_completed"
+    );
+}
+
+#[tokio::test]
+async fn token_steps_and_attenuated_budgets_cannot_be_widened() {
+    let env = setup("token-steps", "").await;
+    let r = env
+        .mint(
+            json!({
+                "scope": "platform/org:1/team:2",
+                "agent": "researcher",
+                "budget": {"steps": 1, "usd": 0.01}
+            }),
+            &[],
+        )
+        .await;
+    let parent: Value = r.json().await.unwrap();
+    let token = parent["token"].as_str().unwrap().to_string();
+
+    let r = env
+        .post(
+            req("hi"),
+            "platform/org:1/team:2",
+            "child-steps",
+            Some(&token),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.bytes().await.unwrap();
+    wait_finished(&env, 1).await;
+    let r = env
+        .post(
+            req("hi"),
+            "platform/org:1/team:2",
+            "child-steps",
+            Some(&token),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 402);
+    let err: Value = r.json().await.unwrap();
+    assert_eq!(err["error"]["code"], "capability_budget_exceeded");
+    assert_eq!(err["error"]["type"], "jackline_capability_budget_exceeded");
+    assert_eq!(err["error"]["jackline"]["exceeded"]["limit"], "steps");
+
+    // Child budget cannot exceed a parent dimension.
+    let r = env
+        .mint(
+            json!({
+                "scope": "platform/org:1/team:2/task:7",
+                "agent": "worker",
+                "budget": {"usd": 0.02}
+            }),
+            &[("x-jackline-capability", &token)],
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "capability_attenuation"
+    );
+
+    // A narrower child inherits the parent's other limits.
+    let r = env
+        .mint(
+            json!({
+                "scope": "platform/org:1/team:2/task:7",
+                "agent": "worker",
+                "budget": {"usd": 0.005}
+            }),
+            &[("x-jackline-capability", &token)],
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let child: Value = r.json().await.unwrap();
+    assert_eq!(child["budget"]["usd_micros"], 5000);
+    assert_eq!(child["budget"]["steps"], 1);
 }

@@ -30,6 +30,48 @@ pub const MAX_LABELS: usize = 64;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Optional hard sub-budget carved into a delegated capability. Missing fields
+/// mean that dimension is not bounded by this token (the parent gateway's own
+/// budgets still apply to the parent).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationBudget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_micros: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u64>,
+}
+
+impl DelegationBudget {
+    pub fn is_empty(&self) -> bool {
+        self.usd_micros.is_none()
+            && self.tokens.is_none()
+            && self.steps.is_none()
+            && self.seconds.is_none()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("usd_micros", self.usd_micros),
+            ("tokens", self.tokens),
+            ("steps", self.steps),
+            ("seconds", self.seconds),
+        ] {
+            if value == Some(0) {
+                bail!("capability budget {name} must be greater than zero");
+            }
+        }
+        if self.is_empty() {
+            bail!("capability budget must set at least one limit");
+        }
+        Ok(())
+    }
+}
+
 /// The signed claims in a delegation capability token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +98,9 @@ pub struct DelegationToken {
     /// Signed trust/sensitivity labels inherited from the caller.
     #[serde(default)]
     pub labels: Vec<String>,
+    /// Optional hard sub-budget for calls made with this token.
+    #[serde(default)]
+    pub budget: Option<DelegationBudget>,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
 }
@@ -94,6 +139,9 @@ impl DelegationToken {
         }
         if self.expires_at_ms <= self.issued_at_ms {
             bail!("capability expiry is before its issue time");
+        }
+        if let Some(budget) = &self.budget {
+            budget.validate()?;
         }
         Ok(())
     }
@@ -298,6 +346,31 @@ pub fn attenuate(parent: &DelegationToken, mut child: DelegationToken) -> Result
     labels.sort();
     labels.dedup();
     child.labels = labels;
+    // A child can only narrow budget limits; omitted dimensions are inherited.
+    match (&parent.budget, &child.budget) {
+        (Some(parent_budget), Some(child_budget)) => {
+            let narrower = |p: Option<u64>, c: Option<u64>, name: &str| -> Result<Option<u64>> {
+                match (p, c) {
+                    (Some(p), Some(c)) if c > p => {
+                        bail!("delegated capability budget {name} is larger than its parent's")
+                    }
+                    (Some(_), Some(c)) => Ok(Some(c)),
+                    (Some(p), None) => Ok(Some(p)),
+                    (None, c) => Ok(c),
+                }
+            };
+            child.budget = Some(DelegationBudget {
+                usd_micros: narrower(parent_budget.usd_micros, child_budget.usd_micros, "usd")?,
+                tokens: narrower(parent_budget.tokens, child_budget.tokens, "tokens")?,
+                steps: narrower(parent_budget.steps, child_budget.steps, "steps")?,
+                seconds: narrower(parent_budget.seconds, child_budget.seconds, "seconds")?,
+            });
+        }
+        (Some(parent_budget), None) => {
+            child.budget = Some(parent_budget.clone());
+        }
+        (None, _) => {}
+    }
     child.validate()?;
     Ok(child)
 }
@@ -317,6 +390,7 @@ mod tests {
             parent_run: Some("parent-run".into()),
             span_id: "span-1".into(),
             labels: vec!["untrusted".into()],
+            budget: None,
             issued_at_ms: 1_000,
             expires_at_ms: exp,
         }
@@ -377,6 +451,7 @@ mod tests {
             parent_run: None,
             span_id: "span-2".into(),
             labels: vec!["secret:pii".into()],
+            budget: None,
             issued_at_ms: 2_000,
             expires_at_ms: 9_000,
             ..token("platform/org:1/team:2", 10_000)

@@ -302,6 +302,21 @@ The response contains a compact `jlcap1.<payload>.<signature>` token. The downst
 - **Federated journal lineage.** Every downstream journal call records `caller` (token issuer), `agent` (token subject), `parent_run`, `span_id`, `delegation_id`, `capability_expires_ms` and `delegation_labels` in its intent detail. `report --run` includes `caller`, `span_id` and `delegation_id`, and rolls child runs up under `parent_run`.
 - **Run binding and expiry.** A token with `run` must be used with that run id; conflicting `X-Jackline-Run` or key-run settings are refused. Expired, tampered, wrong-secret or out-of-scope capabilities are rejected before any budget or provider call.
 
+**Sub-budgets for fan-out.** Add a `budget` object when minting to give the delegated agent its own hard limits:
+
+```bash
+-d '{"scope":"platform/org:1/team:2","agent":"researcher","budget":{"usd":0.50,"tokens":20000,"steps":8,"seconds":300}}'
+```
+
+The parent gateway reserves the USD cap against the caller key's scope while the token is active. Calls using the token reserve their worst-case USD, token count and steps against the token budget; exceeding any limit returns 402 `capability_budget_exceeded` before the provider is called. Re-delegation can only narrow those limits, never raise them. When the delegated work is finished, call:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/jackline/v1/delegation/CAPABILITY_ID/complete \
+  -H "Authorization: Bearer $GATEWAY_KEY"
+```
+
+That marks the capability completed, charges the parent scope only the child's actual spend and releases the unused hold back to the parent; later calls with the token are refused with `capability_completed`. The per-token ledger is in memory on each gateway, so share the same gateway (or complete before moving) when relying on parent hold reclaim across services.
+
 Tokens are HMAC-SHA256 protected with the shared secret; rotate the secret by issuing new tokens under a new value and keeping the old gateways on the old value until tokens expire. The gateway does not forward any `X-Jackline-*` headers upstream, including the capability header and receipt headers.
 
 ### Completion receipts for cross-service ordering
