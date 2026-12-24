@@ -9,8 +9,12 @@ that Jackline's gates do not depend on the model resisting injection.
 """
 
 import asyncio
+import sys
 
 import jackline as jl
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
 def discovery(name: str, domain: str, *, web_disabled: bool = False):
