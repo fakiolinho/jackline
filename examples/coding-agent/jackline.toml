@@ -1,0 +1,40 @@
+# Shared guardrails for a coding agent. Run the gateway beside a disposable
+# container; see examples/sandbox for the two-network Docker layout.
+listen = "0.0.0.0:8080"
+mode = "enforce"
+journal = "/var/lib/jackline/journal.db"
+default_policy = "coding"
+
+[upstream]
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+# Every agent-authored connection goes through the proxy; only these hosts are
+# reachable, and every connection is journaled.
+[proxy]
+listen = "0.0.0.0:3128"
+connections_per_minute = 120
+
+[policy.coding]
+allow_tools = ["run_shell", "read_file", "edit_file"]
+allow_hosts = ["pypi.org", "files.pythonhosted.org", "github.com", "*.githubusercontent.com"]
+
+[policy.coding.tool.run_shell]
+# Read every command. Package installs, git pushes and other network commands
+# require a human approval; destructive and unreadable commands stay blocked.
+shell = { command = "command", allow = ["read_only", "write", "execute"], approve = ["network"] }
+
+[policy.coding.tool.edit_file]
+requires_trusted = true
+otherwise = "approve"
+
+[[budget]]
+scope = "agents/task:*"
+usd = 5.0
+seconds = 3600
+steps = 40
+
+# Optional: point approvals at your webhook (or use the admin API / CLI).
+# [approvals]
+# webhook_url = "http://host.docker.internal:18999/approve"
+# webhook_secret_env = "JACKLINE_APPROVAL_SECRET"

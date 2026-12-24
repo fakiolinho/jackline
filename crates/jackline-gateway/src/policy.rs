@@ -81,6 +81,9 @@ struct RawShell {
     command: String,
     /// The classes of command the agent may run.
     allow: Vec<crate::shell::Class>,
+    /// Classes that are allowed only after a human approves this exact call.
+    #[serde(default)]
+    approve: Vec<crate::shell::Class>,
 }
 
 fn default_command_arg() -> String {
@@ -123,6 +126,7 @@ struct ToolRule {
 struct ShellRule {
     command: String,
     allow: BTreeSet<crate::shell::Class>,
+    approve: BTreeSet<crate::shell::Class>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,9 +205,15 @@ impl Policy {
                             "policy {name}: tool {tool}: shell can't allow unknown: it means the command couldn't be read"
                         );
                     }
+                    if s.approve.contains(&crate::shell::Class::Unknown) {
+                        bail!(
+                            "policy {name}: tool {tool}: shell can't approve unknown: it means the command couldn't be read"
+                        );
+                    }
                     Some(ShellRule {
                         command: s.command,
                         allow: s.allow.into_iter().collect(),
+                        approve: s.approve.into_iter().collect(),
                     })
                 }
             };
@@ -300,10 +310,15 @@ impl Policy {
             let rule = &self.tools[name];
             if let Some(sh) = &rule.shell {
                 let kinds: Vec<&str> = sh.allow.iter().map(|c| c.as_str()).collect();
-                out.push(format!(
+                let mut line = format!(
                     "{name} runs shell commands. Allowed kinds: {}. Commands of any other kind (network, destructive, ...), and commands that can't be read with confidence, are blocked; keep commands plain and one step at a time.",
                     kinds.join(", ")
-                ));
+                );
+                if !sh.approve.is_empty() {
+                    let approvals: Vec<&str> = sh.approve.iter().map(|c| c.as_str()).collect();
+                    line.push_str(&format!(" A human must approve: {}.", approvals.join(", ")));
+                }
+                out.push(line);
             }
             if rule.requires_trusted && rule.approve {
                 out.push(format!(
@@ -479,7 +494,17 @@ fn check_shell(tool: &str, arguments: &str, rule: &ShellRule) -> Result<(), Viol
         });
     };
     let parts = crate::shell::classify(&command);
-    if let Some(p) = parts.iter().find(|p| !rule.allow.contains(&p.class)) {
+    let mut needs_approval: Option<&crate::shell::Part> = None;
+    for p in &parts {
+        if rule.allow.contains(&p.class) {
+            continue;
+        }
+        if rule.approve.contains(&p.class) {
+            if needs_approval.is_none() {
+                needs_approval = Some(p);
+            }
+            continue;
+        }
         return Err(Violation {
             rule: "shell",
             approval: false,
@@ -489,6 +514,20 @@ fn check_shell(tool: &str, arguments: &str, rule: &ShellRule) -> Result<(), Viol
                 p.class.as_str(),
                 p.why,
                 allowed()
+            ),
+            class: Some(p.class.as_str()),
+        });
+    }
+    if let Some(p) = needs_approval {
+        return Err(Violation {
+            rule: "shell",
+            approval: true,
+            message: format!(
+                "`{}` is {} ({}), and this agent needs a human's approval for {} commands",
+                p.text,
+                p.class.as_str(),
+                p.why,
+                p.class.as_str()
             ),
             class: Some(p.class.as_str()),
         });
@@ -997,6 +1036,51 @@ mod tests {
         let v = call("bash", json!({"cmd": "ls"})).unwrap_err();
         assert!(v.message.contains("no command"), "{}", v.message);
         assert!(call("bash", json!({"command": 42})).is_err());
+    }
+
+    #[test]
+    fn shell_classes_can_require_approval_but_unknown_cannot_be_approved() {
+        let raw: RawPolicy = toml::from_str(
+            "[tool.bash]\nshell = { allow = [\"read_only\", \"write\"], approve = [\"network\"] }",
+        )
+        .unwrap();
+        let policy = Policy::from_raw("coding", raw).unwrap();
+        let labels = BTreeSet::new();
+        // Allowed without approval.
+        assert!(policy
+            .check("bash", &json!({"command": "ls -la"}).to_string(), &labels)
+            .is_ok());
+        // Network needs approval (the toolgate opens an exact-call approval).
+        let v = policy
+            .check(
+                "bash",
+                &json!({"command": "git push origin main"}).to_string(),
+                &labels,
+            )
+            .unwrap_err();
+        assert_eq!(
+            (v.rule, v.approval, v.class),
+            ("shell", true, Some("network"))
+        );
+        // A mixed command with an unreadable part is refused, never approved.
+        let v = policy
+            .check(
+                "bash",
+                &json!({"command": "git push && eval $X"}).to_string(),
+                &labels,
+            )
+            .unwrap_err();
+        assert_eq!((v.rule, v.approval), ("shell", false));
+        // Destructive commands are not allowed or approvable.
+        let v = policy
+            .check("bash", &json!({"command": "rm -rf /"}).to_string(), &labels)
+            .unwrap_err();
+        assert_eq!((v.rule, v.approval), ("shell", false));
+        let raw = toml::from_str::<RawPolicy>(
+            "[tool.bash]\nshell = { allow = [\"read_only\"], approve = [\"unknown\"] }",
+        )
+        .unwrap();
+        assert!(Policy::from_raw("p", raw).is_err());
     }
 
     #[test]
