@@ -121,6 +121,7 @@ nav:
       - Coding agents: guides/coding-agents.md
       - Coding-agent guardrails: guides/coding-agent-guardrails.md
       - Hardened sandbox runner: guides/sandbox.md
+      - One line across dev/prod/postmortem: guides/stages.md
       - Gateway (preview): guides/gateway.md
       - Personal agents (Poppy): guides/poppy.md
       - Minimal harnesses: guides/minimal-harnesses.md

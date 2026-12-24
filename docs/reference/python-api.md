@@ -507,6 +507,22 @@ mounted). `init` raises `ValueError` for dangerous mounts (`/`, home or an
 ancestor of home) and `FileExistsError` unless `force=True`. See
 [Hardened sandbox](../guides/sandbox.md).
 
+### `jl.postmortem`
+
+```python
+report = jl.postmortem.report(
+    "RUN-ID", journal="runs.db", traces="traces.jsonl",
+    annotations="runs.db.annotations.jsonl", baseline="good-run",
+)
+print(jl.postmortem.render_text(report))
+```
+
+Builds a postmortem from recorded journal entries, traces, annotations and an
+optional baseline comparison without executing the agent. Returns `status`,
+`spent`, `counts`, `timeline`, `traces`, `annotations`, `findings`,
+`suggestions` and `baseline` fields. See
+[One line across dev/prod/postmortem](../guides/stages.md).
+
 ### `jl.playground`
 
 Re-run a recorded run with edited prompt/model under budget:

@@ -89,12 +89,37 @@ Use an iframe:
 <iframe src="http://127.0.0.1:8011/" style="width:100%;height:100%;border:0"></iframe>
 ```
 
-Or load `http://127.0.0.1:8011/embed.js` and use the custom element:
+Or load `http://127.0.0.1:8011/embed.js` and use a custom element:
 
 ```html
 <script src="http://127.0.0.1:8011/embed.js"></script>
+
+<!-- Available DOM element (no drawer chrome, an existing container or iframe slot) -->
 <jackline-devtools port="8011" style="height:600px"></jackline-devtools>
+
+<!-- Floating DevTools side drawer/dialog with a toggle button, shadow-DOM isolated -->
+<jackline-devtools-drawer port="8011" side="right" width="520px" label="Jackline"></jackline-devtools-drawer>
 ```
+
+The drawer attaches a floating **Jackline** button and opens a non-modal side
+dialog (`role="dialog"`, Escape closes, focus-visible styles, `jackline-open` /
+`jackline-close` events). It creates the DevTools iframe only when open so a
+closed drawer keeps no page loaded. Attributes: `port`, `src`, `side`
+(`right`/`left`), `width`, `title`, `label`, and boolean `open`. Methods:
+`.open()`, `.close()`, `.toggle()`. A global helper is also available:
+
+```js
+const drawer = JacklineDevtools.mount({ port: 8011, side: "right", open: true });
+JacklineDevtools.open(drawer);
+JacklineDevtools.close(drawer);
+```
+
+React works with the same script: React 19 can render
+`<jackline-devtools-drawer port="8011" />` directly; for React 18 or control
+via refs, render the tag with `ref` and call `ref.current.open()`/`.close()` in
+an effect, or call `JacklineDevtools.mount(...)` inside a `useEffect` and
+`remove()` it in cleanup. The component is dependency-free and the drawer
+styles live in shadow DOM, so host app CSS does not leak in.
 
 ## Annotations
 
@@ -147,6 +172,10 @@ the annotation form supports comma-separated tags.
 - **Live polling** — tick **Live** to refresh the current tab every 2 seconds.
 - **Conversation reconstruction** — selecting an LLM span shows the recorded
   messages as a role/content conversation above the span detail panels.
+- **Dialogue tab** — reconstructs the whole selected trace as a chat/timeline:
+  LLM messages as role bubbles plus recorded assistant output, with TOOL and
+  RETRIEVER spans as tool/retrieval cards in timestamp order. Multiple LLM
+  calls show their own messages so agent loops and tool turns stay readable.
 - **Before / after comparison** — the **Compare** tab calls
   `GET /api/diff?left=TRACE_ID&right=TRACE_ID` and aligns spans by kind, name
   and occurrence. Spans are reported as `same`, `changed`, `added` or
@@ -157,3 +186,34 @@ the annotation form supports comma-separated tags.
 
 The diff endpoint is read-only and loopback-only like the rest of the devtools
 API.
+
+
+## Gateway OTLP JSON ingestion
+
+The local DevTools server accepts OTLP/HTTP JSON spans on `POST /v1/traces`
+(also `/api/otlp/traces`) and appends them to the configured trace file so
+gateway or SDK traces appear in the same local UI without a Phoenix collector.
+Only JSON is accepted; protobuf requests return `415` with a hint to set the
+exporter format. Cross-origin writes are rejected and request bodies are
+capped at 16 MB.
+
+Point a gateway at the local UI with JSON export:
+
+```toml
+[otel]
+endpoint = "http://127.0.0.1:8011"
+format = "json"
+logs = false
+```
+
+```bash
+jackline ui --traces gateway-traces.jsonl
+```
+
+The converter extracts OpenInference span kinds, `tool.name`, `llm.*`,
+`jackline.*`, `session.id` and parsed `input.value`/`output.value`, maps OTLP
+status codes to `ERROR`/`OK`, and keeps the original attributes (plus
+`service.name`) for span detail. `POST /v1/logs` is accepted and ignored, so a
+collector-style exporter can send both without errors. Python/TS OTLP exports
+use protobuf by default and should keep going to Phoenix/collectors; their
+local JSONL tracing already feeds DevTools.

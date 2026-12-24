@@ -255,3 +255,138 @@ def test_devtools_diff_api_and_trace_ui_features(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_devtools_ingests_otlp_json_gateway_spans(tmp_path):
+    import json
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    from jackline.devtools import create_server
+
+    traces = tmp_path / "traces.jsonl"
+    traces.write_text("")
+    server = create_server(traces=traces, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def post(path, body, headers=None):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        req = Request(
+            f"{base}{path}",
+            data=data,
+            headers={"content-type": "application/json", **(headers or {})},
+            method="POST",
+        )
+        try:
+            with urlopen(req) as resp:
+                return resp.status, json.loads(resp.read())
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    payload = {
+        "resourceSpans": [
+            {
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "jackline-gateway"}}]},
+                "scopeSpans": [
+                    {
+                        "scope": {"name": "jackline-gateway"},
+                        "spans": [
+                            {
+                                "traceId": "a" * 32,
+                                "spanId": "b" * 16,
+                                "parentSpanId": "",
+                                "name": "gateway call",
+                                "kind": 3,
+                                "startTimeUnixNano": "1700000000000000000",
+                                "endTimeUnixNano": "1700000001500000000",
+                                "attributes": [
+                                    {"key": "openinference.span.kind", "value": {"stringValue": "LLM"}},
+                                    {"key": "jackline.run_id", "value": {"stringValue": "gw-run"}},
+                                    {"key": "llm.system", "value": {"stringValue": "openai"}},
+                                    {"key": "llm.token_count.prompt", "value": {"intValue": "120"}},
+                                    {"key": "jackline.cache_hit", "value": {"boolValue": True}},
+                                    {"key": "input.value", "value": {"stringValue": '{"q":"hi"}'}},
+                                ],
+                                "status": {"code": 1},
+                            },
+                            {
+                                "traceId": "a" * 32,
+                                "spanId": "c" * 16,
+                                "parentSpanId": "b" * 16,
+                                "name": "tool refund",
+                                "startTimeUnixNano": "1700000000020000000",
+                                "endTimeUnixNano": "1700000000080000000",
+                                "attributes": [
+                                    {"key": "openinference.span.kind", "value": {"stringValue": "TOOL"}},
+                                    {"key": "tool.name", "value": {"stringValue": "refund"}},
+                                    {"key": "output.value", "value": {"stringValue": "[]"}},
+                                ],
+                                "status": {"code": 2, "message": "blocked by policy"},
+                            },
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    try:
+        status, accepted = post("/v1/traces", payload)
+        assert status == 200 and accepted == {"accepted": 2}
+        data = json.loads(urlopen(f"{base}/api/traces").read())
+        assert len(data["traces"]) == 1
+        summary = data["traces"][0]
+        assert summary["trace_id"] == "a" * 32 and summary["span_count"] == 2
+        assert summary["run_id"] == "gw-run" and summary["has_error"] is True
+        assert summary["kinds"] == ["LLM", "TOOL"]
+        spans = {s["span_id"]: s for s in data["spans"]}
+        parent = spans["b" * 16]
+        assert parent["parent_span_id"] is None and parent["kind"] == "LLM"
+        assert parent["duration_ms"] == 1500 and parent["output"] is None
+        assert parent["input"] == {"q": "hi"}
+        assert parent["attributes"]["llm.token_count.prompt"] == 120
+        assert parent["attributes"]["jackline.cache_hit"] is True
+        assert parent["attributes"]["service.name"] == "jackline-gateway"
+        child = spans["c" * 16]
+        assert child["parent_span_id"] == "b" * 16 and child["kind"] == "TOOL"
+        assert child["status"] == "ERROR" and child["error"] == "blocked by policy"
+        assert child["output"] == []
+
+        # Logs are accepted and ignored; invalid/auth cases fail closed.
+        status, _ = post("/v1/logs", {"resourceLogs": []})
+        assert status == 200
+        status, err = post("/v1/traces", b"{not json}")
+        assert status == 400 and "invalid OTLP JSON" in err["error"]
+        status, err = post("/v1/traces", b"\x0a\x00", headers={"content-type": "application/x-protobuf"})
+        assert status == 415 and "OTLP JSON only" in err["error"]
+        status, err = post("/v1/traces", payload, headers={"origin": "http://evil.example"})
+        assert status == 403 and "cross-origin" in err["error"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_devtools_dialogue_tab_and_embed_drawer(tmp_path):
+    from urllib.request import urlopen
+
+    from jackline.devtools import create_server
+
+    traces = tmp_path / "traces.jsonl"
+    traces.write_text("")
+    server = create_server(traces=traces, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        html = urlopen(f"{base}/").read().decode()
+        assert "tabDialogue" in html and "loadDialogue" in html and "renderBubble" in html
+        assert "Reconstructed from recorded LLM messages" in html
+        embed = urlopen(f"{base}/embed.js").read().decode()
+        assert "jackline-devtools-drawer" in embed and "jackline-devtools" in embed
+        assert "JacklineDevtoolsDrawer" in embed and "api.mount" in embed and "api.open" in embed
+        assert 'role", "dialog"' in embed and "jackline-open" in embed and "jackline-close" in embed
+        assert "Escape" in embed and "attachShadow" in embed
+    finally:
+        server.shutdown()
+        server.server_close()

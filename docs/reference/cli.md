@@ -23,6 +23,7 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`eval CASES`](#jackline-eval) | Run labelled eval cases over recorded runs and compare regressions. |
 | [`playground RUN`](#jackline-playground) | Re-run a recorded input with edited prompt/model under budget. |
 | [`sandbox init DIR`](#jackline-sandbox) | Generate and run a hardened two-network coding-agent Docker sandbox. |
+| [`postmortem RUN`](#jackline-postmortem) | Analyse a recorded run from journal, traces, annotations and baseline. |
 | [`annotate RUN`](#jackline-annotate-and-jackline-annotations) | Add quality feedback to a run or trace span. |
 | [`annotations`](#jackline-annotate-and-jackline-annotations) | List local run/span annotations. |
 | [`saves [--since 7d]`](#jackline-saves) | What the guardrails stopped: refused calls, denials, duplicate actions prevented. |
@@ -389,6 +390,20 @@ eval dataset with `--save-case`. See [Prompt playground](../guides/playground.md
 `--judge-model MODULE:MODEL` uses the built-in `jl.evals.llm_judge` with an
 optional `--rubric` and per-case hard `--judge-budget-usd` cap (default $0.25).
 It is mutually exclusive with `--judge`. See [Evals](../guides/evals.md).
+
+## `jackline postmortem`
+
+```text
+jackline [--journal J] [--json] postmortem RUN [--traces FILE] [--annotations FILE]
+  [--baseline RUN] [--out REPORT.json]
+```
+
+Builds a local incident report for a run from its journal entries, optional
+OpenInference JSONL spans, annotations and an optional baseline run: outcome,
+spend, call/refusal/approval timeline, trace errors, findings and suggested next
+steps (`annotate`, `snapshot`, promote eval case, simulate policy). Returns exit
+code 1 when journal verification fails. See
+[One line across dev/prod/postmortem](../guides/stages.md).
 
 ## `jackline sandbox`
 
