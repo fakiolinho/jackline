@@ -419,6 +419,20 @@ A run records an `AGENT` root span, nested `LLM`/`TOOL` spans for effects, and
 your custom spans. `JACKLINE_TRACE_PAYLOADS=0` or `capture_payloads=False` omits
 inputs/outputs. `recent()` returns the in-memory spans; `reset()` clears state.
 
+### `jl.evals`
+
+Replay-backed evaluation helpers:
+
+```python
+name, cases = jl.evals.load_cases("cases.json")
+report = jl.evals.run_eval(cases, journal="runs.db", agent=None, judge=None)
+diff = jl.evals.compare_reports(baseline, report)
+```
+
+`run_eval` checks case expectations (status, refusals, tools, effects, result
+text, cost), optionally replays through `jl.replay` with `agent=`, and supports
+custom judges. See [Evals and regression runs](../guides/evals.md).
+
 ## Values and labels
 
 ### `jl.Handle`

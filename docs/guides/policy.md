@@ -104,7 +104,7 @@ allow_tools = ["bash", "read_file", "write_file"]
 shell = { command = "command", allow = ["read_only", "write", "execute"] }
 ```
 
-`command` can be a string or an argv list (including `["bash", "-lc", "..."]`). Each part is classified as `read_only`, `write`, `network`, `execute`, `destructive`, or `unknown`; every part must be allowed. `unknown` can never be allowed. This reads commands; it is not a sandbox. Run shell agents in a container whose only way out is the gateway.
+`command` can be a string or an argv list (including `["bash", "-lc", "..."]`). Each part is classified as `read_only`, `write`, `network`, `execute`, `destructive`, or `unknown`; every part must be allowed or explicitly routed through `approve` for a human decision. `approve = ["network"]` holds package installs, `git push` and `curl` for approval while allowing ordinary edits; `unknown` can never be allowed or approved. This reads commands; it is not a sandbox. Run shell agents in a container whose only way out is the gateway.
 
 ### 3. Secrets may not leave
 
