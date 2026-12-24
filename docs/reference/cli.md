@@ -21,6 +21,7 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`snapshot [JOURNAL] RUN`](#jackline-snapshot) | Cut a run into a portable test fixture journal. |
 | [`ui [--port 8011]`](#jackline-ui) | Serve the local trace and journal devtools UI. |
 | [`eval CASES`](#jackline-eval) | Run labelled eval cases over recorded runs and compare regressions. |
+| [`playground RUN`](#jackline-playground) | Re-run a recorded input with edited prompt/model under budget. |
 | [`annotate RUN`](#jackline-annotate-and-jackline-annotations) | Add quality feedback to a run or trace span. |
 | [`annotations`](#jackline-annotate-and-jackline-annotations) | List local run/span annotations. |
 | [`saves [--since 7d]`](#jackline-saves) | What the guardrails stopped: refused calls, denials, duplicate actions prevented. |
@@ -360,6 +361,19 @@ with `cases`; see [Evals and regression runs](../guides/evals.md) for the case
 format and judges. `--out` writes the JSON report, and `--baseline` compares it
 with a previous experiment, reporting regressions and exiting 1 on a failure or
 regression.
+
+## `jackline playground`
+
+```text
+jackline [--journal J] [--json] playground RUN --agent MODULE:FUNCTION
+  [--prompt TEXT] [--system TEXT] [--model MODULE:ATTR] [--budget-usd N]
+  [--out-journal FILE] [--save-case CASES.json]
+```
+
+Re-runs the agent with the recorded input args, original policy/grants and a
+hard budget, optionally replacing the first prompt/system and model adapter.
+Writes the new run to `--out-journal` and can append a regression case to an
+eval dataset with `--save-case`. See [Prompt playground](../guides/playground.md).
 
 ## `jackline annotate` and `jackline annotations`
 

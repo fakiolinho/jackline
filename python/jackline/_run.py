@@ -34,6 +34,8 @@ T = TypeVar("T")
 
 # The current task path, e.g. "root" or "root/0/1". Asyncio tasks inherit it.
 _task_path: contextvars.ContextVar[str] = contextvars.ContextVar("jackline_task_path", default="root")
+# Internal hook used by jl.playground to edit prompts or swap model adapters.
+_llm_hook: contextvars.ContextVar[Any] = contextvars.ContextVar("jackline_llm_hook", default=None)
 
 
 def _now_ms() -> int:
@@ -631,6 +633,9 @@ class Run:
         (structured output), and the handle points at the validated object.
         The result carries the labels of everything the model read (spec G4).
         """
+        hook = _llm_hook.get()
+        if hook is not None:
+            model, messages, options = hook(model, list(messages), dict(options))
         inputs: list[list[Any]] = []
         data_options = _to_data(options, self, inputs)
         if output is not None:

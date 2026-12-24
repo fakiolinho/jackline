@@ -451,6 +451,22 @@ rows = jl.annotations.all(path, run_id="r1", label="good")
 `trace_id` and `label`. The same store backs the devtools annotations UI and
 `jackline annotate`.
 
+### `jl.playground`
+
+Re-run a recorded run with edited prompt/model under budget:
+
+```python
+report = await jl.playground.run_async(
+    agent, "r1", journal="runs.db", prompt="new prompt", model=cheap_model,
+    out_journal="playground.db",
+)
+jl.playground.save_case("cases.json", report)
+```
+
+`run` is the synchronous wrapper. The new run keeps the recorded input args,
+policy and grants; the default budget is $1 / 2 minutes. See
+[Prompt playground](../guides/playground.md).
+
 ## Values and labels
 
 ### `jl.Handle`
