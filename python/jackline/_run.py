@@ -499,6 +499,8 @@ class Run:
             try:
                 handle = await self._effect_inner(kind, target, args, execute, effect_class, **kwargs)
                 span.output = _telemetry.value_of(handle)
+                if kind == "llm":
+                    _telemetry.enrich_llm(span, span.output, target)
                 return handle
             except BaseException as exc:
                 span.set_status("ERROR", f"{type(exc).__name__}: {exc}")
@@ -989,6 +991,8 @@ async def _drive(
         result = await _drive_inner(kernel, run, agent, args)
         if result.status == "completed":
             span.output = result.value
+            if isinstance(result.spent, dict):
+                span.set_attribute("jackline.spent", result.spent)
         else:
             detail = f"{result.status}: {result.error}" if result.error is not None else result.status
             span.set_status("ERROR", detail)
