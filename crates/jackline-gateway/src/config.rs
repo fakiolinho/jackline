@@ -92,6 +92,8 @@ struct RawConfig {
     approvals: ApprovalsConfig,
     #[serde(default)]
     otel: OtelConfig,
+    #[serde(default)]
+    delegation: Option<DelegationConfig>,
 }
 
 /// The `[approvals]` section: the webhook asked to approve tool calls whose
@@ -150,6 +152,38 @@ pub struct MeterConfig {
     /// Off by default: shadow mode promises an unchanged response.
     #[serde(default)]
     pub headers: bool,
+}
+
+/// The `[delegation]` section: signed capability tokens for delegating
+/// narrowed scopes, labels and lineage between agents and services.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationConfig {
+    /// Environment variable holding the shared HMAC signing secret.
+    #[serde(default = "default_delegation_secret_env")]
+    pub secret_env: String,
+    /// Longest token lifetime that can be minted, in seconds.
+    #[serde(default = "default_delegation_ttl")]
+    pub token_ttl_seconds: u64,
+    /// Largest capability header accepted, in bytes.
+    #[serde(default = "default_delegation_max_bytes")]
+    pub max_token_bytes: usize,
+    /// Default lifetime of issued completion receipts, in seconds.
+    #[serde(default = "default_receipt_ttl")]
+    pub receipt_ttl_seconds: u64,
+}
+
+fn default_delegation_secret_env() -> String {
+    "JACKLINE_DELEGATION_SECRET".into()
+}
+fn default_delegation_ttl() -> u64 {
+    3600
+}
+fn default_delegation_max_bytes() -> usize {
+    16 * 1024
+}
+fn default_receipt_ttl() -> u64 {
+    86_400
 }
 
 /// The `[admin]` section: authentication for the controls API.
@@ -357,6 +391,8 @@ pub enum StoreKind {
     Memory,
     /// In Redis, shared by every gateway that points at it.
     Redis,
+    /// In PostgreSQL, shared by every gateway that points at it.
+    Postgres,
 }
 
 /// Where budget counters live (`[budget_store]`).
@@ -694,6 +730,7 @@ pub struct Config {
     pub brakes: crate::brake::BrakesConfig,
     pub approvals: ApprovalsConfig,
     pub otel: OtelConfig,
+    pub delegation: Option<DelegationConfig>,
 }
 
 fn micros(usd: f64, what: &str) -> Result<u64> {
@@ -720,7 +757,12 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let raw: RawConfig = toml::from_str(text)?;
+        let mut raw: RawConfig = toml::from_str(text)?;
+        if raw.budget_store.kind == StoreKind::Postgres
+            && raw.budget_store.url_env == default_redis_env()
+        {
+            raw.budget_store.url_env = "JACKLINE_POSTGRES_URL".into();
+        }
         let mut book = PriceBook::default();
         for (model, p) in &raw.prices {
             let input = micros(p.input, "input price")?;
@@ -828,6 +870,17 @@ impl Config {
         if raw.tripwires.window_seconds == 0 {
             bail!("tripwires.window_seconds must be at least 1");
         }
+        if let Some(d) = &raw.delegation {
+            if d.token_ttl_seconds == 0 {
+                bail!("delegation.token_ttl_seconds must be at least 1");
+            }
+            if d.max_token_bytes < 128 {
+                bail!("delegation.max_token_bytes must be at least 128");
+            }
+            if d.receipt_ttl_seconds == 0 {
+                bail!("delegation.receipt_ttl_seconds must be at least 1");
+            }
+        }
         let burn_rate_micros_per_minute = raw
             .tripwires
             .burn_rate_usd_per_minute
@@ -881,6 +934,7 @@ impl Config {
             brakes: raw.brakes,
             approvals: raw.approvals,
             otel: raw.otel,
+            delegation: raw.delegation,
         })
     }
 }
@@ -1060,6 +1114,38 @@ mod tests {
         assert_eq!(c.auth.keys_env, "JACKLINE_GATEWAY_KEYS");
         assert!(!c.auth.disabled);
         assert_eq!(c.upstream.api_key_env, "OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn parses_postgres_budget_store_and_its_default_env() {
+        let c = Config::parse(
+            r#"
+            journal = "j.db"
+            [upstream]
+            base_url = "https://api.openai.com/v1"
+            [budget_store]
+            kind = "postgres"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.budget_store.kind, StoreKind::Postgres);
+        assert_eq!(c.budget_store.url_env, "JACKLINE_POSTGRES_URL");
+        let c = Config::parse(
+            r#"
+            journal = "j.db"
+            [upstream]
+            base_url = "https://api.openai.com/v1"
+            [budget_store]
+            kind = "postgres"
+            url_env = "MY_PG_URL"
+            key_prefix = "team"
+            on_error = "open"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.budget_store.url_env, "MY_PG_URL");
+        assert_eq!(c.budget_store.key_prefix, "team");
+        assert_eq!(c.budget_store.on_error, OnJournalError::Open);
     }
 
     #[test]

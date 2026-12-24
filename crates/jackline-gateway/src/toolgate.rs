@@ -75,6 +75,7 @@ pub struct ToolGate {
     chat_calls: BTreeMap<(u64, u64), ChatCall>,
     pub findings: Vec<Finding>,
     approvals: Option<Arc<ApprovalService>>,
+    receipts: std::collections::BTreeSet<String>,
     run_id: String,
     scope: String,
     key_id: Option<String>,
@@ -138,10 +139,18 @@ impl ToolGate {
             chat_calls: BTreeMap::new(),
             findings: Vec::new(),
             approvals: None,
+            receipts: std::collections::BTreeSet::new(),
             run_id: String::new(),
             scope: String::new(),
             key_id: None,
         }
+    }
+
+    /// Give the gate the tools for which this request carries valid signed
+    /// completion receipts.
+    pub fn with_receipts(mut self, receipts: std::collections::BTreeSet<String>) -> Self {
+        self.receipts = receipts;
+        self
     }
 
     /// Give the gate the approval webhook and the run it is checking.
@@ -161,7 +170,27 @@ impl ToolGate {
 
     /// Check a call; returns the refusal text if it is to be replaced.
     async fn decide(&mut self, call_id: &str, tool: &str, arguments: &str) -> Option<String> {
-        match self.policy.check(tool, arguments, &self.labels) {
+        let missing: Vec<&str> = self
+            .policy
+            .required_receipts(tool)
+            .iter()
+            .filter(|needed| !self.receipts.contains(needed.as_str()))
+            .map(String::as_str)
+            .collect();
+        let check = if missing.is_empty() {
+            self.policy.check(tool, arguments, &self.labels)
+        } else {
+            Err(crate::policy::Violation {
+                rule: "receipt",
+                message: format!(
+                    "`{tool}` requires a signed completion receipt for {}",
+                    missing.join(", ")
+                ),
+                class: None,
+                approval: false,
+            })
+        };
+        match check {
             Ok(()) => {
                 self.allowed += 1;
                 self.findings.push(Finding {

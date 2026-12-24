@@ -112,6 +112,7 @@ nav:
       - MCP tools: guides/mcp.md
       - Sub-agents: guides/sub-agents.md
       - Observability and tracing: guides/observability.md
+      - Local devtools UI: guides/devtools.md
       - Testing with replay: guides/testing-with-replay.md
       - Crash recovery and pausing: guides/crash-recovery.md
       - Jackline in CI: guides/ci.md
@@ -128,6 +129,7 @@ nav:
       - CLI: reference/cli.md
       - Errors: reference/errors.md
       - Journal format: reference/journal-format.md
+      - Versioning and support: reference/versioning.md
       - Glossary: glossary.md
   - TypeScript:
       - Jackline for TypeScript: typescript/index.md

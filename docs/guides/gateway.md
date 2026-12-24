@@ -102,6 +102,18 @@ on_error = "closed"             # refuse calls if Redis is down; "open" lets the
 
 Each reservation is one Lua script, so every limit on a call's path is checked and reserved atomically across all gateways. Daily counters expire after three days, per-minute counters after two minutes. Each gateway keeps its own journal. A gateway that stops mid-call settles that call's reservation as spent when it next starts; if it never restarts, that reservation stays held in Redis until the daily key expires (lifetime limits keep it).
 
+PostgreSQL works the same way when your team already runs Postgres:
+
+```toml
+[budget_store]
+kind = "postgres"
+url_env = "JACKLINE_POSTGRES_URL"  # default when kind = "postgres"; postgres://user:pass@host:5432/db?sslmode=require
+key_prefix = "jackline"             # namespaces rows in shared tables
+on_error = "closed"                 # refuse calls if Postgres is down; "open" lets them through unchecked
+```
+
+The gateway creates `jackline_budget_counters`, `jackline_budget_runs` and `jackline_budget_run_sets` on first start. Each reservation is one transaction serialized by a transaction-scoped advisory lock per `key_prefix`, so checks and reservations are atomic across gateways; settlements and run-label writes use the same tables. TLS uses rustls with Mozilla roots for `sslmode=require`/`verify-full`; `sslmode=disable` is for a local or already-isolated connection. Daily/minute counter rows and expired run sets are cleaned up on reservations, and crash settlement works as for Redis. Tests run against PostgreSQL when `JACKLINE_TEST_POSTGRES_URL` is set (Linux CI starts a Postgres container).
+
 ```bash
 OPENAI_API_KEY=sk-... JACKLINE_GATEWAY_KEYS=gw-key-1 jackline-gateway serve --config jackline.toml
 ```
@@ -180,6 +192,7 @@ Send these headers with each request:
 | `X-Jackline-Run` | Run ID; requests with the same ID are one run in the journal | A new ID per request |
 | `X-Jackline-Agent` | Optional agent label (up to 256 characters) recorded on the call for run-tree reporting | unset |
 | `X-Jackline-Parent-Run` | Optional parent run ID (up to 256 characters) for a child run; `report --run` rolls up direct children | unset |
+| `X-Jackline-Capability` | Optional signed delegation capability token; narrows scope, binds run/identity/labels, and wins over unsigned headers | unset |
 | `X-Jackline-Mode` | `shadow` turns an enforcing gateway to shadow for this request; it can't turn shadow into enforce | The config's mode |
 
 A call is charged to every scope on its path that a budget matches. In a pattern, `name:*` matches any `name:<id>`, and `*` matches any segment. Limits:
@@ -259,6 +272,74 @@ send_email is blocked once untrusted tool output (web pages, emails, documents) 
 ```
 
 It covers the budgets on the scope's path and the policy a request on that scope gets (`--policy` picks another). It reads the same in shadow mode, so shadow mode sees the behaviour enforcing will.
+
+## Delegating capabilities across services
+
+A parent agent can hand a narrowed, signed capability to another agent or service without sharing its gateway key's full scope. Configure one shared HMAC secret on the gateways that mint and verify tokens:
+
+```toml
+[delegation]
+secret_env = "JACKLINE_DELEGATION_SECRET"   # default
+token_ttl_seconds = 3600                    # longest token lifetime
+max_token_bytes = 16384
+receipt_ttl_seconds = 86400                 # default lifetime for completion receipts
+```
+
+Mint a token with a gateway key (or narrow an existing capability by also sending it in `X-Jackline-Capability`):
+
+```bash
+curl -s http://127.0.0.1:8080/jackline/v1/delegate \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -H "X-Jackline-Agent: planner" \
+  -H "X-Jackline-Run: parent-run" \
+  -d '{"scope":"platform/org:1/team:2","agent":"researcher","labels":["untrusted","secret:pii"]}'
+```
+
+The response contains a compact `jlcap1.<payload>.<signature>` token. The downstream agent sends it in `X-Jackline-Capability` with its normal gateway key:
+
+- **Attenuation only.** A token can narrow scope and expiry and add labels; it cannot widen scope, extend expiry, or drop a parent's labels. Re-delegating with a parent token sets the new `issuer` to the parent's `subject` and inherits the parent's labels and parent run.
+- **Signed labels.** Labels in the token are added to the run's policy context with source `delegation:<id>`, so `requires_trusted` and `no_flow` rules cannot be reset by crossing a service boundary. They stay with the run like other labels.
+- **Federated journal lineage.** Every downstream journal call records `caller` (token issuer), `agent` (token subject), `parent_run`, `span_id`, `delegation_id`, `capability_expires_ms` and `delegation_labels` in its intent detail. `report --run` includes `caller`, `span_id` and `delegation_id`, and rolls child runs up under `parent_run`.
+- **Run binding and expiry.** A token with `run` must be used with that run id; conflicting `X-Jackline-Run` or key-run settings are refused. Expired, tampered, wrong-secret or out-of-scope capabilities are rejected before any budget or provider call.
+
+**Sub-budgets for fan-out.** Add a `budget` object when minting to give the delegated agent its own hard limits:
+
+```bash
+-d '{"scope":"platform/org:1/team:2","agent":"researcher","budget":{"usd":0.50,"tokens":20000,"steps":8,"seconds":300}}'
+```
+
+The parent gateway reserves the USD cap against the caller key's scope while the token is active. Calls using the token reserve their worst-case USD, token count and steps against the token budget; exceeding any limit returns 402 `capability_budget_exceeded` before the provider is called. Re-delegation can only narrow those limits, never raise them. When the delegated work is finished, call:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/jackline/v1/delegation/CAPABILITY_ID/complete \
+  -H "Authorization: Bearer $GATEWAY_KEY"
+```
+
+That marks the capability completed, charges the parent scope only the child's actual spend and releases the unused hold back to the parent; later calls with the token are refused with `capability_completed`. The per-token ledger is in memory on each gateway, so share the same gateway (or complete before moving) when relying on parent hold reclaim across services.
+
+Tokens are HMAC-SHA256 protected with the shared secret; rotate the secret by issuing new tokens under a new value and keeping the old gateways on the old value until tokens expire. The gateway does not forward any `X-Jackline-*` headers upstream, including the capability header and receipt headers.
+
+### Completion receipts for cross-service ordering
+
+A tool service can sign a completion receipt with the admin key, tied to a tool, run and correlation id:
+
+```bash
+curl -s http://127.0.0.1:8080/jackline/v1/admin/receipts \
+  -H "Authorization: Bearer $JACKLINE_ADMIN_KEY" \
+  -d '{"tool":"confirm_booking","run_id":"booking-run","correlation_id":"corr-1","issuer":"booking-service"}'
+```
+
+The response carries a `jlrct1.<payload>.<signature>` token. Downstream requests send one or more receipts in `X-Jackline-Receipts` (comma-separated) with `X-Jackline-Correlation-Id` when it isn't the run id. A policy tool rule can require them:
+
+```toml
+[policy.booking]
+allow_tools = ["confirm_booking", "cancel_booking"]
+
+[policy.booking.tool.cancel_booking]
+requires_receipts = ["confirm_booking"]
+```
+
+A call to `cancel_booking` is blocked with rule `receipt` unless a valid, unexpired receipt for `confirm_booking` exists for the same run and correlation id. Receipts are verified locally with the delegation secret; tampered or expired receipts are rejected with 403 before the provider is called. The journal records the request's `correlation_id` and the tools covered by valid `receipts`.
 
 ## Shadow mode, then enforce
 
@@ -474,7 +555,7 @@ allow_tools = ["search_documents", "refund_order"]
 flat_history = true
 ```
 
-Both are kept in the gateway's journal, like endorsements. With `[budget_store] kind = "redis"`, gateways also share them, with endorsements and the tool calls each gateway sent, through the same Redis (kept for a week), so a run can move between gateways. If Redis can't be reached, `on_error` decides as for budgets: `closed` refuses the call, `open` falls back to this gateway's journal. With the in-memory store, keep a run on one gateway.
+Both are kept in the gateway's journal, like endorsements. With `[budget_store] kind = "redis"` or `"postgres"`, gateways also share them, with endorsements and the tool calls each gateway sent, through the same store (kept for a week), so a run can move between gateways. If the shared store can't be reached, `on_error` decides as for budgets: `closed` refuses the call, `open` falls back to this gateway's journal. With the in-memory store, keep a run on one gateway.
 
 **Blocking.** The gateway never holds back text, only the events that make up a tool call, and only until the call is complete. In `enforce`, a blocked call is replaced by text the model and the client can read: the `refusal_text`, with `{tool}` and `{reason}` filled in.
 
@@ -607,6 +688,16 @@ jackline-gateway erase --run conv-77:3 --entries
 `--entries` also deletes the calls themselves, as whole runs. Every erasure, and every retention pass, is recorded in a hash-chained log, and `verify` reports them as erasures, not tampering.
 
 Set `JACKLINE_JOURNAL_KEY` (in the gateway's environment, and wherever you run `verify`) to sign each run's head, so removing a run's last calls, or rewriting them, needs the key. See the [journal format](../reference/journal-format.md#signing-run-heads-with-a-journal-key). The gateway applies retention every hour; `jackline-gateway prune` applies it now.
+
+The gateway writes the shared Jackline run journal format (format 1): each gateway call is a kernel `run_started`/`intent`/`result` entry with `effect_kind = "gateway_call"`. That means `jackline --journal gateway.db runs`, `show RUN` and `saves` (which counts gateway refusals and blocked tool findings) and the Python/TypeScript journal readers can inspect gateway runs; `policy simulate` skips gateway runs and reports how many it skipped. `jackline-gateway verify` checks the same chains, heads and signatures. Gateway-only tables (payloads, erasures, labels, approvals, controls) share the same SQLite file.
+
+Old `jackline-gateway-2` journals are refused by `serve` and `verify`. Move one to the shared format in a new file, without changing the original:
+
+```bash
+JACKLINE_JOURNAL_KEY=... jackline-gateway migrate --journal gateway.db --out gateway-shared.db
+```
+
+Migration verifies the old calls, heads (including signatures when the key is set) and erasure log first, refuses a tampered source, and refuses to overwrite an existing output file. It keeps call ids and timestamps, preserves unfinished calls (the next start closes them as interrupted), and copies payloads, erasures, endorsements, labels, suspensions, freeze state, upstream brakes and approvals. Set `JACKLINE_JOURNAL_KEY` for both the migration and the new gateway so the new heads are signed; a legacy journal that had signed heads but is migrated without the key is copied with unsigned new heads. Then point `journal = "gateway-shared.db"` at the new file and verify it with `jackline-gateway verify`.
 
 ## Egress proxy for sandboxed agents
 
@@ -747,7 +838,7 @@ Replayed responses are the stored, redacted text, so a test sees `[redacted:emai
 
 ## Latency
 
-`crates/jackline-gateway/examples/load.rs` measures what the gateway adds: a fake provider that answers at once, the gateway in front of it with its journal on local disk, and Responses calls at a fixed rate, JSON and streamed. It reports the gateway's own time before forwarding (auth, the budget reservation, the policy and the journal write, from the journal's `overhead_us`) and the end-to-end latency with and without the gateway:
+`crates/jackline-gateway/examples/load.rs` measures what the gateway adds: a fake provider that answers at once, the gateway in front of it with its journal on local disk, and Responses calls at a fixed rate, JSON and streamed. It uses memory budgets by default, or Redis/PostgreSQL when `JACKLINE_TEST_REDIS_URL`/`JACKLINE_TEST_POSTGRES_URL` is set. It reports the gateway's own time before forwarding (auth, the budget reservation, the policy and the journal write, from the journal's `overhead_us`) and the end-to-end latency with and without the gateway:
 
 ```bash
 cargo run --release -p jackline-gateway --example load -- 200 30

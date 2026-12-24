@@ -53,6 +53,11 @@ impl Scope {
         &self.segments
     }
 
+    /// Whether `other` is equal to or inside this scope.
+    pub fn is_prefix_of(&self, other: &Scope) -> bool {
+        other.segments.starts_with(&self.segments)
+    }
+
     pub fn as_string(&self) -> String {
         self.segments.join("/")
     }

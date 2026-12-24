@@ -2,7 +2,7 @@
 
 How a Jackline journal is stored: the SQLite schema, every entry kind, the canonical encoding, the BLAKE3 hash chain, and what verification does and doesn't catch.
 
-This describes journal format version `1`, as written by Jackline 0.1.0-alpha.4 and later (heads were added then; older journals load without them). The source of truth is `crates/jackline-core/src/entry.rs` (entries and the chain), `crates/jackline-core/src/canonical.rs` (encoding) and `crates/jackline-journal/src/lib.rs` (SQLite). For how the journal is used, see [concepts/journal-and-replay.md](../concepts/journal-and-replay.md).
+This describes journal format version `1`, as written by Jackline 0.1.0-alpha.4 and later (heads were added then; older journals load without them). Format version `1` is frozen for 1.0; breaking changes require a new format version and a migration, and compatible schema/serialization changes are guarded by tests. The source of truth is `crates/jackline-core/src/entry.rs` (entries and the chain), `crates/jackline-core/src/canonical.rs` (encoding) and `crates/jackline-journal/src/lib.rs` (SQLite). For how the journal is used, see [concepts/journal-and-replay.md](../concepts/journal-and-replay.md).
 
 ## Overview
 
@@ -31,7 +31,8 @@ CREATE TABLE heads (
     mac       BLOB                -- its signature, when a journal key is set
 );
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
--- meta holds one row: ('format_version', '1')
+-- meta holds one row: ('format_version', '1')  (gateway journals also keep a
+-- gateway_next_call_id row and gateway tables, see Gateway calls below)
 ```
 
 | Column | Meaning |
@@ -45,7 +46,7 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 `heads` holds each run's head: the position and hash of its last entry, updated in the same transaction as every append. Journals written before heads existed have no rows there and still load.
 
-The database is opened with `journal_mode=WAL` and `synchronous=FULL`. Each append is one SQLite transaction, and the call returns only after it is committed, so an intent survives a crash before the effect is allowed to run.
+The database is opened with `journal_mode=WAL`, `synchronous=FULL` and a five-second `busy_timeout`. Each append is one SQLite transaction, and the call returns only after it is committed, so an intent survives a crash before the effect is allowed to run; concurrent CLI operations such as `prune` or a report writer wait for the lock instead of failing immediately.
 
 You can read a journal with any SQLite client:
 
@@ -177,7 +178,7 @@ An explicit `run.endorse` or `run.declassify`.
 | Field | Meaning |
 |---|---|
 | `identity`, `account`, `target` | The call. |
-| `digest` | Hex BLAKE3 of the canonical `{"effect": <intent digest>, "args": {name: <label>}, "call": <call label>}`. A decision applies only to a call with the same digest. |
+| `digest` | Hex BLAKE3 of the canonical `{"effect": <intent digest>, "args": {name: <label>}, "call": <call label>, "run": <run id>, "capability": <capability id or null>}`. A decision applies only to a call with the same digest. |
 | `summary` | The text shown to the human, written by the kernel. |
 | `findings` | Why a human is asked. |
 | `requested_at_ms`, `expires_ms` | Unix milliseconds. |
@@ -233,6 +234,37 @@ Written at the start of each `jl.resume`.
 
 A resumed run has more than one `run_ended`; the last one is current. A run with no `run_ended`, or whose last entry is `resumed`, crashed or is still running.
 
+### Gateway calls
+
+A gateway journal is the same format and SQLite schema. Each client run ID is
+a run: its first call writes `run_started` with `input` containing
+`{"gateway": true, "scope": ..., "endpoint": ...}`, each model call writes an
+`intent` with `effect_kind: "gateway_call"` and `target:
+"<endpoint>:<model>"`, and its finish writes a `result`. Gateway call metadata
+is in the intent's `args` (`scope`, `endpoint`, `model`, `price_key`, `stream`,
+`mode`, `key_id`, `verdict`, `detail`, `reserved_micros`, `input_bound`,
+`output_cap`, `request_hash`, `overhead_us`, `payload_mode`, `started_ms`) and
+in the result's `outcome.value` (`gateway_call: true`, `finished_ms`, `status`,
+`cost_micros`, `estimated`, token counts, `ttfb_ms`, `response_hash`, `note`,
+`tool_verdict`, `tool_detail`, `upstream_host`, `tls_version`, `tls_group`,
+`egress`, `response_id`, `response_meta`); prompt and output text is only in
+the separate gateway `payloads` table in `full` mode, redacted. A refused call
+still writes an intent and result pair (with its HTTP refusal status and no
+provider call). Gateway runs usually have no `run_ended` because the gateway
+doesn't know when a conversation ends; `jackline runs` shows their status as
+`gateway`.
+
+Gateway-specific tables live in the same SQLite file but aren't part of the
+kernel format: `payloads`, `erasures` (its own hash-chained log),
+`endorsements`, `run_labels`, `suspensions`, `gateway_controls`,
+`upstream_brakes`, `approvals`, plus a `calls` view that exposes gateway entries
+in the gateway's row shape. Old gateway-only journals (format
+`jackline-gateway-2`, with a `calls` table and a different row chain) are
+refused; `jackline-gateway migrate --journal old.db --out new.db` verifies the
+old calls, heads and erasure log, then writes them in the shared format (call
+ids and timestamps preserved; payloads, erasures, labels, approvals and
+controls copied) without changing the source.
+
 ## Canonical encoding
 
 Every value Jackline hashes is first encoded as **deterministic CBOR** (RFC 8949, section 4.2.1), so the same data gives the same bytes in any language:
@@ -287,7 +319,7 @@ Other digests use the same encoding:
 | Digest | Input |
 |---|---|
 | Effect `digest` | `{"kind", "target", "args"}` |
-| Approval `digest` | `{"effect", "args" (labels), "call" (label)}` |
+| Approval `digest` | `{"effect", "args" (labels), "call" (label), "run", "capability"}` |
 | `output_digest` | the agent's output |
 | `manifest_digest` | the MCP manifest `{"name", "description", "input_schema"}` |
 | Sub-run `digest` | the effect digest of kind `spawn`, target `sub-run`, args = the sub-run's limits |
@@ -327,5 +359,5 @@ Set the key when you create the journal. With a key set, a run without a signed 
 ## Compatibility
 
 - Fields added in later milestones have defaults, so older journals still load: an M1 `result` entry with only `effect_id` and `outcome` reads with `overshoot: false` and no labels.
-- The `meta.format_version` row is written but not yet checked on open.
+- The `meta.format_version` row is `1` and is checked on open: journals with a newer format version are refused with a clear error, and a missing row gets `1` when opened for writing. Breaking changes increment the version and ship with a migration (see [Versioning and support](versioning.md#journal-formats)).
 - Entries are matched in replay by call identity and effect digest, not by `effect_id`, which is not unique across resumes.

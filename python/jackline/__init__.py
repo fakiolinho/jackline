@@ -18,7 +18,7 @@ re-run, irreversible calls cut off by a crash are never re-run automatically.
 See https://github.com/fakiolinho/jackline/tree/main/docs/spec
 """
 
-from . import approvals, journal, mcp, mock, models, poppy, simulate
+from . import approvals, journal, mcp, mock, models, poppy, simulate, telemetry
 from ._jackline import __version__
 from ._run import (
     Budget,
@@ -82,6 +82,7 @@ from .policy import (
     trusted,
     untrusted,
 )
+from .strict import UnmediatedCall, UnmediatedCallWarning, strict
 
 __all__ = [
     "ApprovalDenied",
@@ -119,6 +120,8 @@ __all__ = [
     "StepLimit",
     "SubRun",
     "Tool",
+    "UnmediatedCall",
+    "UnmediatedCallWarning",
     "__version__",
     "approvals",
     "approve",
@@ -147,7 +150,9 @@ __all__ = [
     "resume",
     "simulate",
     "start",
+    "strict",
     "system",
+    "telemetry",
     "tool",
     "trusted",
     "unknown",

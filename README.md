@@ -13,7 +13,7 @@ Every LLM call, tool call, approval and sub-agent that goes through Jackline is:
 - **policy-checked on data flow:** untrusted or secret data can't reach the tools the policy forbids;
 - **journaled:** recorded before and after it runs, so runs can be resumed safely, audited and replayed as tests.
 
-> **Status: pre-1.0, not yet ready for production.** The library works end to end from Python and TypeScript (Node.js 20+, newer and less tried): recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI. A [gateway](https://fakiolinho.github.io/jackline/guides/gateway/) brings budgets, tool policy, a privacy-aware journal and replay to agents in any language; since 0.2.0 it also enforces time limits and shows agents the budget they have left, and refuses calls in a form agents can act on; since 0.3.0 it reads the commands in shell tool calls and keeps a run's labels when the history is edited; since 0.4.0 an egress proxy checks and records an agent's own connections; since 0.5.0 it routes Gemini, gives each agent a key that stands for its scope, and shares a run's labels across gateways. On 2026-12-20 the Real APIs workflow ran 22/22 framework runs through the gateway against real OpenAI and Anthropic models (JSON and streaming), refused every refund and verified the journal. On [AgentDojo](benchmarks/agentdojo/README.md), a fully hijacked scripted model got none of 935 action-based attacks through. With Claude Haiku 5.5, strict labels completed 35% of legitimate tasks against 90% undefended, which is the known cost of strict labels. The API and the journal format may still change. What's left before production use is in the [road to production](docs/production-readiness.md).
+> **Status: pre-1.0, not yet ready for production.** The library works end to end from Python and TypeScript (Node.js 20+, newer and less tried): recording, offline replay, hard budgets, capabilities, data-flow policy, human approvals, crash-safe resume, tool-using agent loops and a CLI. A [gateway](https://fakiolinho.github.io/jackline/guides/gateway/) brings budgets, tool policy, a privacy-aware journal and replay to agents in any language; since 0.2.0 it also enforces time limits and shows agents the budget they have left, and refuses calls in a form agents can act on; since 0.3.0 it reads the commands in shell tool calls and keeps a run's labels when the history is edited; since 0.4.0 an egress proxy checks and records an agent's own connections; since 0.5.0 it routes Gemini, gives each agent a key that stands for its scope, and shares a run's labels across gateways. The gateway now writes the shared kernel journal format, shares budgets in Redis or PostgreSQL, and migrates old `jackline-gateway-2` journals. Python and TypeScript include a best-effort `strict` mode that refuses direct socket, UDP and subprocess calls outside mediated effects. Journal format version `1` and the public API surface are frozen for 1.0 with compatibility tests. On 2026-12-20 the Real APIs workflow ran 22/22 framework runs through the gateway against real OpenAI and Anthropic models (JSON and streaming), refused every refund and verified the journal. On [AgentDojo](benchmarks/agentdojo/README.md), a fully hijacked scripted model got none of 935 action-based attacks through. With Claude Haiku 5.5, strict labels completed 35% of legitimate tasks against 90% undefended, which is the known cost of strict labels. What's left before production use is in the [road to production](docs/production-readiness.md).
 
 **Documentation: https://fakiolinho.github.io/jackline/**: [quickstart](https://fakiolinho.github.io/jackline/getting-started/quickstart/), [concepts](https://fakiolinho.github.io/jackline/concepts/overview/), [guides](https://fakiolinho.github.io/jackline/guides/anthropic/), [API reference](https://fakiolinho.github.io/jackline/reference/python-api/) and the [security model](https://fakiolinho.github.io/jackline/security-model/).
 
@@ -31,7 +31,7 @@ For TypeScript, from npmjs.org (pre-releases are under the `next` tag):
 npm install jackline@next
 ```
 
-It works on macOS and Linux; the Windows build isn't published yet. See [Jackline for TypeScript](https://fakiolinho.github.io/jackline/typescript/).
+Tests run on macOS, Linux and Windows; the Windows npm package isn't published yet. See [Jackline for TypeScript](https://fakiolinho.github.io/jackline/typescript/).
 
 ## What works today
 
@@ -41,7 +41,7 @@ It works on macOS and Linux; the Windows build isn't published yet. See [Jacklin
 - **Any recorded run replays offline** with zero model or tool calls, and returns the same result.
 - **Changes are caught.** If the agent's code makes a different call, skips one or returns something else, replay raises `Divergence` naming the exact call and showing both versions.
 - **Parallel calls replay correctly** in any completion order (`run.gather`).
-- **Edited journals are detected** through the hash chain.
+- **Edited journals are detected** through the hash chain, and each run's head is recorded (and can be signed with `JACKLINE_JOURNAL_KEY`) to catch truncation. Journal format version `1` is checked on open.
 - **An Anthropic adapter** uses your own `anthropic` client, with server-side refusal fallbacks on by default.
 
 ```python
@@ -89,7 +89,7 @@ result.spent  # {"usd": 1.90, "input_tokens": 25200, "output_tokens": 84000, "st
 
 Run `python examples/m3_injection_demo.py` to watch a fully compromised model try four injection attacks on a refund agent. One genuine refund goes through; the other three are refused.
 
-**Honest limits:** Jackline is a library, so it can't stop your own code from calling an API directly (spec N1). Strict labels refuse some legitimate work: research on a similar design solved about half the tasks an undefended agent did (spec G4). The MCP adapter has been tested against a fake session only, and nothing has yet run against a real model API.
+**Honest limits:** Jackline is a library, so it can't stop your own code from calling an API directly (spec N1). Best-effort `jl.strict()` in Python and TypeScript refuses or warns on common socket, UDP and subprocess bypasses, and `jackline check` lints agent code, but isolation needs a sandbox. Strict labels refuse some legitimate work: research on a similar design solved about half the tasks an undefended agent did (spec G4). The MCP adapter is tested against fake sessions in this build (see the [MCP guide](docs/guides/mcp.md)); real-model AgentDojo results are in [Benchmarks](docs/benchmarks.md).
 
 ### Approvals and crash-safe resume (M4)
 
@@ -104,9 +104,10 @@ Run `python examples/m3_injection_demo.py` to watch a fully compromised model tr
 ### Agent loops, CLI and docs for coding agents (M5)
 
 - **`run.agent(model, prompt, tools=[...])`** runs a tool-using loop. Every call the model proposes carries the label of everything the model has read, so a model that read an attacker's email can't trigger a tool your policy reserves for trusted decisions. Refusals reach the model in fixed words that never repeat the attacker's text.
-- **A CLI:** `jackline runs`, `show`, `explain RUN root#3` (why a call was allowed or refused, with its data sources), `replay` and `verify` (replay recorded runs in CI), `check` (lint agent code for non-deterministic or unmediated calls), and `policy simulate` (re-evaluate a candidate policy over a journal, prototype).
+- **A CLI:** `jackline runs`, `show`, `explain RUN root#3` (why a call was allowed or refused, with its data sources), `replay` and `verify` (replay recorded runs in CI), `saves` (what the guardrails stopped, including gateway journals), `check` (lint agent code for non-deterministic or unmediated calls, resolving import aliases and common HTTP/model SDKs), and `policy simulate` (re-evaluate a candidate policy over a journal, prototype). Gateway runs use the same journal format, so `runs`, `show` and `saves` inspect them too.
+- **Strict mode:** `jl.strict()` in Python and `strict(fn)` in TypeScript guard direct IPv4/IPv6/TCP/UDP and subprocess calls outside Jackline-mediated effects, refusing or warning in `"refuse"`/`"warn"` mode while allowing mediated tools and model adapters.
 - **[llms.txt](llms.txt)** is a compact reference for coding agents, and [docs/AGENTS.template.md](docs/AGENTS.template.md) can be copied into projects that use Jackline.
-- **CI** runs every test and demo on Linux and macOS, and builds wheels for Linux, macOS and Windows on version tags.
+- **CI** runs tests on Linux, macOS and Windows (Python and Node.js), and builds wheels for Linux, macOS and Windows on version tags.
 
 TypeScript: the same runtime on the same kernel, through a native addon ([`typescript/`](typescript)). It has the same guarantees and journal format, so the CLI inspects TypeScript journals; its API is the Python one in camelCase, with [a few deliberate differences](https://fakiolinho.github.io/jackline/typescript/api/#differences-from-python).
 
@@ -120,10 +121,10 @@ Demos: `python examples/m1_replay_demo.py`, `python examples/m2_budget_demo.py`,
 
 `jackline-gateway` runs the kernel as an HTTP server in front of the model provider, so an agent in any language uses Jackline by changing one base URL. It covers OpenAI's Responses, Chat Completions and embeddings APIs, Anthropic's Messages API and Google's Gemini API, streaming included. It adds:
 
-- **Budgets:** hard budgets on nested scopes (platform, organisation, store, conversation), shared across gateways through Redis.
+- **Budgets:** hard budgets on nested scopes (platform, organisation, store, conversation), shared across gateways through Redis or PostgreSQL (`[budget_store]`), with crash-reservation settlement.
 - **Shadow mode:** a report of what enforcing would have broken.
 - **Tool and data-flow policy:** checks on every tool call before the client sees it, with one clear native TOML model ([writing policies](docs/guides/policy.md)). `otherwise = "approve"` holds a tool call while an approval webhook decides that exact call.
-- **A journal you can keep under GDPR:** hashes by default; full payloads only where you choose, redacted first; retention and erasure.
+- **A journal you can keep under GDPR:** hashes by default; full payloads only where you choose, redacted first; retention and erasure. Gateway calls are recorded in the kernel's shared run journal format (format version `1`), so the `jackline` CLI and Python/TypeScript journal readers inspect them, and `jackline-gateway migrate --journal old.db --out new.db` moves old `jackline-gateway-2` journals with verification.
 - **Replay:** recorded runs served back for offline tests.
 - **Post-quantum egress:** prefers hybrid post-quantum key exchange (X25519MLKEM768) with providers, records the key exchange of every call in the journal, can refuse calls that aren't post-quantum, and exports the evidence for an auditor (`evidence export`).
 - **Tripwires and kill switch:** `[tripwires]` auto-suspends a key on an unapproved model or a burn-rate spike; `[admin]` + `jackline-gateway kill` freeze the gateway or suspend one key, persisted in the journal.

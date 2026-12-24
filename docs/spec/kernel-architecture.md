@@ -281,7 +281,7 @@ crates/
   jackline-pricing   versioned price tables and token-bound helpers (data, updated often)
   jackline-py        PyO3 binding
   (CLI)              built in Python instead (python/jackline/cli.py): replay and verify must
-                     import and re-run the user's agent code. `diff` and `snapshot` aren't built yet.
+                     import and re-run the user's agent code.
 python/jackline/     the pure-Python package
 ```
 

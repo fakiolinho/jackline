@@ -5,7 +5,7 @@ Jackline's TypeScript package gives Node.js agents the same guarantees as the Py
 !!! warning "Early prototype"
     The TypeScript package is new. Its API follows the Python one but may change before 1.0. Not for production use.
 
-The package is ESM only and needs **Node.js 20 or newer**. It is written in strict TypeScript and ships its own types.
+The package is ESM only and needs **Node.js 20 or newer**. It is written in strict TypeScript and ships its own types. See [Versioning and support](../reference/versioning.md) for supported platforms, versioning and the deprecation policy.
 
 ## Install
 

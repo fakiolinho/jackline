@@ -1,24 +1,36 @@
-//! The gateway's journal: one row per call, in SQLite.
+//! The gateway's journal: the shared Jackline run journal (format 1) in
+//! SQLite, plus gateway tables for payloads, erasures, labels, approvals and
+//! controls.
 //!
-//! A row is written before the call is forwarded and completed when it
-//! finishes. Completed rows of a run form a hash chain in the order they
-//! finished; `verify` checks it.
+//! Each gateway call is recorded as a kernel journal entry: a `run_started`
+//! entry when a run first appears, an `intent` before forwarding, and a
+//! `result` after it finishes. The entries use the kernel's canonical encoding,
+//! BLAKE3 hash chain, run heads and signatures, so the `jackline` CLI and the
+//! Python/TypeScript journal readers can read gateway runs too. A SQLite view
+//! named `calls` exposes those entries in the old row shape for the gateway's
+//! reports and replay code.
 //!
 //! The chain covers BLAKE3 hashes of the prompt and the output, never their
 //! text. In `full` payload mode the redacted texts are stored in a separate
 //! table, so they can be erased (`erase`) or expire (`prune`) without breaking
 //! the chain. Every erasure is itself recorded, in a hash-chained log.
-//!
-//! The gateway keeps its own tables. Moving it onto the kernel's run journal,
-//! so the `jackline` CLI can read it, is still to do.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use jackline_core::entry::{
+    BudgetConfig, CallIdentity, CostVector, EffectClass, Entry, Outcome, JOURNAL_FORMAT_VERSION,
+};
+use jackline_core::pricing::PriceBook;
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
+/// Prefix for the gateway's erasure-log hash chain. Run entries use the shared
+/// journal format's chain, not this prefix.
 pub const FORMAT: &str = "jackline-gateway-2";
 
 /// What is known when a call starts.
@@ -137,19 +149,6 @@ pub struct ResponseChain {
     pub unresolved: Option<String>,
 }
 
-/// Columns added after `FORMAT` was fixed. They are hashed only when set, so
-/// rows written before them keep their hashes, and setting or clearing one
-/// later still breaks the chain.
-const LATER_COLUMNS: [&str; 7] = [
-    "upstream_host",
-    "tls_version",
-    "tls_group",
-    "egress",
-    "key_id",
-    "response_id",
-    "response_meta",
-];
-
 /// A call the gateway stopped in the middle of, closed at the next start.
 #[derive(Debug, Clone)]
 pub struct Interrupted {
@@ -160,9 +159,6 @@ pub struct Interrupted {
 
 pub struct Journal {
     conn: Mutex<Connection>,
-    /// Which of `LATER_COLUMNS` this journal has (a read-only older one may
-    /// lack some or all of them).
-    later_columns: Vec<&'static str>,
     /// Signs run heads (`JACKLINE_JOURNAL_KEY`), so truncation is detected.
     key: Option<[u8; 32]>,
 }
@@ -313,7 +309,7 @@ fn approval_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
 }
 
 impl Journal {
-    /// Open the journal; run heads are signed with `JACKLINE_JOURNAL_KEY` if set.
+    /// Open the journal; run heads are signed with `JACKLINE_JOURNAL_KEY` if it is set.
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_key(path, jackline_core::seal::key_from_env())
     }
@@ -321,7 +317,7 @@ impl Journal {
     pub fn open_with_key(path: &Path, key: Option<[u8; 32]>) -> Result<Self> {
         let conn =
             Connection::open(path).with_context(|| format!("can't open {}", path.display()))?;
-        Self::init(conn, key)
+        Self::init(conn, path, key)
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self> {
@@ -329,61 +325,51 @@ impl Journal {
             anyhow::bail!("no journal at {}", path.display());
         }
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let later = existing_columns(&conn)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        refuse_old_format(&conn, path)?;
+        let has_entries: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='entries'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_entries == 0 {
+            anyhow::bail!("{} has no Jackline journal entries table", path.display());
+        }
+        check_format_version(&conn, path)?;
         Ok(Journal {
-            later_columns: LATER_COLUMNS
-                .into_iter()
-                .filter(|c| later.iter().any(|h| h == c))
-                .collect(),
             conn: Mutex::new(conn),
             key: jackline_core::seal::key_from_env(),
         })
     }
 
-    fn init(conn: Connection, key: Option<[u8; 32]>) -> Result<Self> {
+    fn init(conn: Connection, path: &Path, key: Option<[u8; 32]>) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        // A row survives the gateway crashing; NORMAL may lose the last rows on
-        // power loss, which only makes the next start count less spend.
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Same durability as the kernel journal: an entry written before a call
+        // is forwarded survives a crash.
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        refuse_old_format(&conn, path)?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS calls (
-                id              INTEGER PRIMARY KEY,
-                run_id          TEXT    NOT NULL,
-                seq             INTEGER NOT NULL,
-                started_ms      INTEGER NOT NULL,
-                finished_ms     INTEGER,
-                scope           TEXT    NOT NULL,
-                endpoint        TEXT    NOT NULL,
-                model           TEXT,
-                price_key       TEXT,
-                stream          INTEGER NOT NULL,
-                mode            TEXT    NOT NULL,
-                verdict         TEXT    NOT NULL,
-                detail          TEXT,
-                reserved_micros INTEGER NOT NULL,
-                input_bound     INTEGER NOT NULL,
-                output_cap      INTEGER NOT NULL,
-                request_hash    TEXT    NOT NULL,
-                overhead_us     INTEGER NOT NULL,
-                payload_mode    TEXT    NOT NULL,
-                status          INTEGER,
-                cost_micros     INTEGER,
-                estimated       INTEGER,
-                input_tokens    INTEGER,
-                cached_tokens   INTEGER,
-                output_tokens   INTEGER,
-                ttfb_ms         INTEGER,
-                response_hash   TEXT,
-                note            TEXT,
-                tool_verdict    TEXT,
-                tool_detail     TEXT,
-                fseq            INTEGER,
-                prev_hash       TEXT,
-                hash            TEXT,
-                UNIQUE (run_id, seq)
+            "CREATE TABLE IF NOT EXISTS entries (
+                run_id    TEXT    NOT NULL,
+                seq       INTEGER NOT NULL,
+                kind      TEXT    NOT NULL,
+                prev_hash BLOB    NOT NULL,
+                hash      BLOB    NOT NULL,
+                body      TEXT    NOT NULL,
+                PRIMARY KEY (run_id, seq)
              );
-             CREATE INDEX IF NOT EXISTS calls_started ON calls (started_ms);
-             CREATE INDEX IF NOT EXISTS calls_scope ON calls (scope);
+             CREATE TABLE IF NOT EXISTS heads (
+                run_id    TEXT    PRIMARY KEY,
+                seq       INTEGER NOT NULL,
+                hash      BLOB    NOT NULL,
+                mac       BLOB
+             );
+             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS gateway_entries_kind_call
+                ON entries (kind, CAST(json_extract(body, '$.effect_id') AS INTEGER));
+             CREATE INDEX IF NOT EXISTS gateway_entries_started_ms
+                ON entries (CAST(json_extract(body, '$.args.started_ms') AS INTEGER));
              CREATE TABLE IF NOT EXISTS payloads (
                 call_id     INTEGER NOT NULL,
                 kind        TEXT    NOT NULL,
@@ -402,12 +388,6 @@ impl Journal {
                 prev_hash   TEXT    NOT NULL,
                 hash        TEXT    NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS run_heads (
-                run_id      TEXT    PRIMARY KEY,
-                fseq        INTEGER NOT NULL,
-                hash        TEXT    NOT NULL,
-                mac         BLOB
-             );
              CREATE TABLE IF NOT EXISTS endorsements (
                 run_id      TEXT    NOT NULL,
                 call_id     TEXT    NOT NULL,
@@ -420,7 +400,6 @@ impl Journal {
                 label       TEXT    NOT NULL,
                 PRIMARY KEY (run_id, source, label)
              );
-             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS suspensions (
                 key_id      TEXT    PRIMARY KEY,
                 at_ms       INTEGER NOT NULL,
@@ -461,23 +440,12 @@ impl Journal {
              CREATE INDEX IF NOT EXISTS approvals_status ON approvals (status, row_id);",
         )?;
         conn.execute(
-            "INSERT OR IGNORE INTO meta (key, value) VALUES ('format', ?1)",
-            params![FORMAT],
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('format_version', ?1)",
+            params![JOURNAL_FORMAT_VERSION],
         )?;
-        let format: String =
-            conn.query_row("SELECT value FROM meta WHERE key = 'format'", [], |r| {
-                r.get(0)
-            })?;
-        if format != FORMAT {
-            anyhow::bail!("journal format is {format}, this gateway writes {FORMAT}");
-        }
-        // Added with ALTER TABLE, in new journals too, so the columns are in
-        // the same order everywhere.
-        for column in missing_columns(&conn)? {
-            conn.execute(&format!("ALTER TABLE calls ADD COLUMN {column} TEXT"), [])?;
-        }
+        check_format_version(&conn, path)?;
+        conn.execute_batch(CALLS_VIEW)?;
         Ok(Journal {
-            later_columns: LATER_COLUMNS.to_vec(),
             conn: Mutex::new(conn),
             key,
         })
@@ -485,106 +453,80 @@ impl Journal {
 
     /// Record a call before it is forwarded. Returns the row id.
     pub fn start(&self, s: &Start) -> Result<i64> {
-        let conn = self.conn.lock().expect("journal lock");
-        let seq: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(seq), -1) + 1 FROM calls WHERE run_id = ?1",
+        let mut conn = self.conn.lock().expect("journal lock");
+        let tx = conn.transaction()?;
+        let id: i64 = match tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'gateway_next_call_id'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(v) => v.parse()?,
+            None => 1,
+        };
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('gateway_next_call_id', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![(id + 1).to_string()],
+        )?;
+        let call_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(CAST(json_extract(body, '$.identity.seq') AS INTEGER)), -1) + 1
+             FROM entries WHERE run_id = ?1 AND kind = 'intent'
+               AND json_extract(body, '$.effect_kind') = 'gateway_call'",
             params![s.run_id],
             |r| r.get(0),
         )?;
-        conn.execute(
-            "INSERT INTO calls (run_id, seq, started_ms, scope, endpoint, model, price_key, stream,
-                mode, verdict, detail, reserved_micros, input_bound, output_cap, request_hash, overhead_us,
-                payload_mode, key_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-            params![
-                s.run_id,
-                seq,
-                s.started_ms as i64,
-                s.scope,
-                s.endpoint,
-                s.model,
-                s.price_key,
-                s.stream,
-                s.mode,
-                s.verdict,
-                s.detail,
-                s.reserved_micros as i64,
-                s.input_bound as i64,
-                s.output_cap as i64,
-                s.request_hash,
-                s.overhead_us as i64,
-                s.payload_mode,
-                s.key_id,
-            ],
+        let next_entry_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), -1) + 1 FROM entries WHERE run_id = ?1",
+            params![s.run_id],
+            |r| r.get(0),
         )?;
-        Ok(conn.last_insert_rowid())
+        if next_entry_seq == 0 {
+            append_entry(
+                &tx,
+                &s.run_id,
+                run_started_entry(s.started_ms, &s.scope, &s.endpoint),
+                self.key.as_ref(),
+            )?;
+        }
+        append_entry(
+            &tx,
+            &s.run_id,
+            intent_entry(&s.run_id, id, call_seq, s),
+            self.key.as_ref(),
+        )?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Complete a call and add it to its run's hash chain.
     pub fn finish(&self, id: i64, f: &Finish) -> Result<()> {
         let mut conn = self.conn.lock().expect("journal lock");
         let tx = conn.transaction()?;
-        let run_id: String =
-            tx.query_row("SELECT run_id FROM calls WHERE id = ?1", params![id], |r| {
-                r.get(0)
-            })?;
-        let last: Option<(i64, String)> = tx
+        let run_id: String = tx.query_row(
+            "SELECT run_id FROM entries WHERE kind = 'intent'
+               AND CAST(json_extract(body, '$.effect_id') AS INTEGER) = ?1
+               AND json_extract(body, '$.effect_kind') = 'gateway_call'
+             ORDER BY run_id LIMIT 1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        let already: Option<i64> = tx
             .query_row(
-                "SELECT fseq, hash FROM calls WHERE run_id = ?1 AND fseq IS NOT NULL
-                 ORDER BY fseq DESC LIMIT 1",
-                params![run_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT seq FROM entries WHERE kind = 'result'
+                   AND CAST(json_extract(body, '$.effect_id') AS INTEGER) = ?1
+                   AND json_extract(body, '$.outcome.value.gateway_call') = 1
+                 LIMIT 1",
+                params![id],
+                |r| r.get(0),
             )
             .optional()?;
-        let (fseq, prev_hash) = match last {
-            Some((n, h)) => (n + 1, h),
-            None => (0, String::new()),
-        };
-        tx.execute(
-            "UPDATE calls SET finished_ms = ?2, status = ?3, cost_micros = ?4, estimated = ?5,
-                input_tokens = ?6, cached_tokens = ?7, output_tokens = ?8, ttfb_ms = ?9,
-                response_hash = ?10, note = ?11, fseq = ?12, prev_hash = ?13,
-                tool_verdict = ?14, tool_detail = ?15, upstream_host = ?16, tls_version = ?17,
-                tls_group = ?18, egress = ?19, response_id = ?20, response_meta = ?21
-             WHERE id = ?1",
-            params![
-                id,
-                f.finished_ms as i64,
-                f.status,
-                f.cost_micros.map(|v| v as i64),
-                f.estimated,
-                f.input_tokens.map(|v| v as i64),
-                f.cached_tokens.map(|v| v as i64),
-                f.output_tokens.map(|v| v as i64),
-                f.ttfb_ms.map(|v| v as i64),
-                f.response_hash,
-                f.note,
-                fseq,
-                prev_hash,
-                f.tool_verdict,
-                f.tool_detail,
-                f.upstream_host,
-                f.tls_version,
-                f.tls_group,
-                f.egress,
-                f.response_id,
-                f.response_meta,
-            ],
-        )?;
-        let hash = row_hash(&tx, id)?;
-        tx.execute(
-            "UPDATE calls SET hash = ?2 WHERE id = ?1",
-            params![id, hash],
-        )?;
-        // The run's head moves to this call, signed when a key is set.
-        let mac = self
-            .key
-            .map(|k| jackline_core::seal::head_mac(&k, &run_id, fseq as u64, hash.as_bytes()));
-        tx.execute(
-            "INSERT INTO run_heads (run_id, fseq, hash, mac) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (run_id) DO UPDATE SET fseq = excluded.fseq, hash = excluded.hash, mac = excluded.mac",
-            params![run_id, fseq, hash, mac.as_ref().map(|m| &m[..])],
-        )?;
+        if already.is_some() {
+            bail!("call {id} was already finished");
+        }
+        append_entry(&tx, &run_id, result_entry(id, f), self.key.as_ref())?;
         tx.commit()?;
         Ok(())
     }
@@ -629,25 +571,15 @@ impl Journal {
     pub fn rows_between(&self, from_ms: u64, to_ms: u64) -> Result<Vec<Row>> {
         let to_ms = to_ms.min(i64::MAX as u64);
         let conn = self.conn.lock().expect("journal lock");
-        let later = LATER_COLUMNS
-            .iter()
-            .map(|c| {
-                if self.later_columns.contains(c) {
-                    *c
-                } else {
-                    "NULL"
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut stmt = conn.prepare(&format!(
+        let mut stmt = conn.prepare(
             "SELECT id, run_id, seq, started_ms, finished_ms, scope, endpoint, model, mode, verdict,
                 reserved_micros, cost_micros, estimated, input_tokens, cached_tokens, output_tokens,
                 status, overhead_us, ttfb_ms, tool_verdict, detail, tool_detail,
                 (SELECT COALESCE(SUM(redactions), 0) FROM payloads p WHERE p.call_id = calls.id),
-                {later}, hash, stream, note
-             FROM calls WHERE started_ms >= ?1 AND started_ms < ?2 ORDER BY id"
-        ))?;
+                upstream_host, tls_version, tls_group, egress, key_id, response_id, response_meta,
+                hash, stream, note
+             FROM calls WHERE started_ms >= ?1 AND started_ms < ?2 ORDER BY id",
+        )?;
         let rows = stmt.query_map(params![from_ms as i64, to_ms as i64], |r| {
             Ok(Row {
                 id: r.get(0)?,
@@ -869,30 +801,32 @@ impl Journal {
             Erase::Scope(s) => ("scope = ?1 OR scope LIKE ?1 || '/%'", s.clone()),
             Erase::Run(r) => ("run_id = ?1", r.clone()),
         };
-        let payloads = tx.execute(
+        let mut payloads = tx.execute(
             &format!("DELETE FROM payloads WHERE call_id IN (SELECT id FROM calls WHERE {clause})"),
             params![arg],
         )? as u64;
         let mut calls = 0;
         if entries {
-            tx.execute(
-                &format!(
-                    "DELETE FROM payloads WHERE call_id IN (SELECT id FROM calls WHERE run_id IN
-                       (SELECT run_id FROM calls WHERE {clause}))"
-                ),
-                params![arg],
-            )?;
-            calls = tx.execute(
-                &format!(
-                    "DELETE FROM calls WHERE run_id IN (SELECT run_id FROM calls WHERE {clause})"
-                ),
-                params![arg],
-            )? as u64;
+            let runs: Vec<String> = {
+                let mut stmt =
+                    tx.prepare(&format!("SELECT DISTINCT run_id FROM calls WHERE {clause}"))?;
+                let rows = stmt.query_map(params![arg], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for run in runs {
+                payloads += tx.execute(
+                    "DELETE FROM payloads WHERE call_id IN (SELECT id FROM calls WHERE run_id = ?1)",
+                    params![&run],
+                )? as u64;
+                calls += tx.query_row(
+                    "SELECT COUNT(*) FROM calls WHERE run_id = ?1",
+                    params![&run],
+                    |r| r.get::<_, i64>(0),
+                )? as u64;
+                tx.execute("DELETE FROM entries WHERE run_id = ?1", params![&run])?;
+                tx.execute("DELETE FROM heads WHERE run_id = ?1", params![&run])?;
+            }
         }
-        tx.execute(
-            "DELETE FROM run_heads WHERE run_id NOT IN (SELECT DISTINCT run_id FROM calls)",
-            [],
-        )?;
         let description = match filter {
             Erase::Scope(s) => format!("scope {s}"),
             Erase::Run(r) => format!("run {r}"),
@@ -931,31 +865,41 @@ impl Journal {
                 }
             }
         }
-        let runs: Vec<(String, i64, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT run_id, MAX(started_ms), (SELECT scope FROM calls c2 WHERE c2.run_id = c.run_id ORDER BY seq DESC LIMIT 1)
-                 FROM calls c GROUP BY run_id",
-            )?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows: Vec<(String, i64, i64, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT run_id, seq, started_ms, scope FROM calls ORDER BY run_id, seq")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
+        let mut runs: BTreeMap<String, (i64, i64, String)> = BTreeMap::new();
+        for (run, seq, started_ms, scope) in rows {
+            let e = runs.entry(run).or_insert((started_ms, seq, scope.clone()));
+            if started_ms > e.0 {
+                e.0 = started_ms;
+            }
+            if seq >= e.1 {
+                e.1 = seq;
+                e.2 = scope;
+            }
+        }
         let mut calls = 0u64;
-        for (run, last_ms, scope) in runs {
+        for (run, (last_ms, _, scope)) in runs {
             if let Some(ttl) = policy(&scope).entry_ttl_days {
                 if (last_ms as u64) + ttl * DAY < now_ms {
                     payloads += tx.execute(
                         "DELETE FROM payloads WHERE call_id IN (SELECT id FROM calls WHERE run_id = ?1)",
-                        params![run],
+                        params![&run],
                     )? as u64;
-                    calls +=
-                        tx.execute("DELETE FROM calls WHERE run_id = ?1", params![run])? as u64;
+                    calls += tx.query_row(
+                        "SELECT COUNT(*) FROM calls WHERE run_id = ?1",
+                        params![&run],
+                        |r| r.get::<_, i64>(0),
+                    )? as u64;
+                    tx.execute("DELETE FROM entries WHERE run_id = ?1", params![&run])?;
+                    tx.execute("DELETE FROM heads WHERE run_id = ?1", params![&run])?;
                 }
             }
         }
-        tx.execute(
-            "DELETE FROM run_heads WHERE run_id NOT IN (SELECT DISTINCT run_id FROM calls)",
-            [],
-        )?;
         if payloads + calls > 0 {
             record_erasure(
                 &tx,
@@ -1208,11 +1152,6 @@ impl Journal {
 
     /// A Responses API response this gateway returned, by provider id.
     pub fn response(&self, response_id: &str) -> Result<Option<StoredResponse>> {
-        if !self.later_columns.contains(&"response_id")
-            || !self.later_columns.contains(&"response_meta")
-        {
-            return Ok(None);
-        }
         let conn = self.conn.lock().expect("journal lock");
         let row = conn
             .query_row(
@@ -1375,15 +1314,14 @@ impl Journal {
     /// journal's key when there is one.
     pub fn run_heads(&self) -> Result<Vec<RunHead>> {
         let conn = self.conn.lock().expect("journal lock");
-        let mut stmt =
-            conn.prepare("SELECT run_id, fseq, hash, mac FROM run_heads ORDER BY run_id")?;
+        let mut stmt = conn.prepare("SELECT run_id, seq, hash, mac FROM heads ORDER BY run_id")?;
         let heads = stmt
             .query_map([], |r| {
-                let (run_id, seq, hash, mac): (String, i64, String, Option<Vec<u8>>) =
+                let (run_id, seq, hash, mac): (String, i64, Vec<u8>, Option<Vec<u8>>) =
                     (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
                 let signature_valid = self.key.map(|k| {
                     mac.as_deref().is_some_and(|m| {
-                        m == jackline_core::seal::head_mac(&k, &run_id, seq as u64, hash.as_bytes())
+                        m == jackline_core::seal::head_mac(&k, &run_id, seq as u64, &hash)
                     })
                 });
                 Ok(RunHead {
@@ -1391,7 +1329,7 @@ impl Journal {
                     signature_valid,
                     run_id,
                     seq: seq as u64,
-                    hash,
+                    hash: hex::encode(&hash),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -1408,80 +1346,157 @@ impl Journal {
         let conn = self.conn.lock().expect("journal lock");
         let mut problems = Vec::new();
         let mut stmt = conn.prepare(
-            "SELECT id, run_id, fseq, prev_hash, hash FROM calls
-             WHERE fseq IS NOT NULL ORDER BY run_id, fseq",
+            "SELECT run_id, seq, kind, prev_hash, hash, body FROM entries
+             ORDER BY run_id, seq",
         )?;
-        let rows: Vec<(i64, String, i64, String, Option<String>)> = stmt
+        let raw: Vec<RawEntryRow> = stmt
             .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        let mut last: std::collections::BTreeMap<String, (u64, String)> = Default::default();
-        for (_, run, fseq, _, hash) in &rows {
-            last.insert(
-                run.clone(),
-                (*fseq as u64, hash.clone().unwrap_or_default()),
-            );
+        let mut by_run: BTreeMap<String, Vec<RunEntryRow>> = BTreeMap::new();
+        for (run, seq, kind, prev_hash, hash, body) in raw {
+            by_run
+                .entry(run)
+                .or_default()
+                .push((seq, kind, prev_hash, hash, body));
         }
-        let mut prev: Option<(String, i64, String)> = None;
-        for (id, run, fseq, prev_hash, hash) in rows {
-            let expected_prev = match &prev {
-                Some((r, n, h)) if *r == run => {
-                    if fseq != n + 1 {
+        let mut last: BTreeMap<String, (u64, Vec<u8>)> = BTreeMap::new();
+        for (run, rows) in &by_run {
+            let mut expected_seq = 0i64;
+            let mut prev_stored = [0u8; 32];
+            for (seq, kind, prev_hash, hash, body) in rows {
+                let stored_value: Option<Value> = serde_json::from_str(body).ok();
+                let call_id = stored_value
+                    .as_ref()
+                    .and_then(|v| v.get("effect_id"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as i64);
+                let parsed: std::result::Result<Entry, _> = serde_json::from_str(body);
+                let entry = match parsed {
+                    Ok(e) => Some(e),
+                    Err(e) => {
                         problems.push(Problem::run(
-                            &run,
-                            Some(id),
-                            format!("run {run}: call {id} skips position {}", n + 1),
+                            run,
+                            call_id,
+                            format!("run {run}: entry {seq} couldn't be read: {e}"),
                         ));
+                        None
                     }
-                    h.clone()
-                }
-                _ => {
-                    if fseq != 0 {
+                };
+                if *seq != expected_seq {
+                    if expected_seq == 0 {
                         problems.push(Problem::run(
-                            &run,
-                            Some(id),
+                            run,
+                            call_id,
                             format!("run {run}: the chain doesn't start at 0"),
                         ));
+                    } else {
+                        problems.push(Problem::run(
+                            run,
+                            call_id,
+                            format!("run {run}: entry {seq} skips position {expected_seq}"),
+                        ));
                     }
-                    String::new()
                 }
-            };
-            if prev_hash != expected_prev {
-                problems.push(Problem::run(
-                    &run,
-                    Some(id),
-                    format!("run {run}: call {id} doesn't link to the call before it"),
-                ));
+                if *prev_hash != prev_stored {
+                    problems.push(Problem::run(
+                        run,
+                        call_id,
+                        format!("run {run}: entry {seq} doesn't link to the entry before it"),
+                    ));
+                }
+                if let Some(entry) = entry {
+                    if kind != entry_kind(&entry) {
+                        problems.push(Problem::run(
+                            run,
+                            call_id,
+                            format!(
+                                "run {run}: entry {seq} kind column says `{kind}` but the entry is `{}`",
+                                entry_kind(&entry)
+                            ),
+                        ));
+                    }
+                    if let Some(stored) = &stored_value {
+                        let known = serde_json::to_value(&entry)?;
+                        if let Some(field) = unknown_field(stored, &known, "") {
+                            problems.push(Problem::run(
+                                run,
+                                call_id,
+                                format!(
+                                    "run {run}: entry {seq} has field `{field}` that isn't part of the entry; the journal was edited, or written by a newer Jackline"
+                                ),
+                            ));
+                        }
+                    }
+                    let expected_hash =
+                        jackline_core::entry::chain_hash(&prev_stored, run, *seq as u64, &entry);
+                    if hash.as_slice() != expected_hash.as_slice() {
+                        let message = match call_id {
+                            Some(id) => {
+                                format!("run {run}: call {id} was changed after it was written")
+                            }
+                            None => {
+                                format!("run {run}: entry {seq} was changed after it was written")
+                            }
+                        };
+                        problems.push(Problem::run(run, call_id, message));
+                    }
+                }
+                if let Ok(bytes) = <Vec<u8> as TryInto<[u8; 32]>>::try_into(hash.clone()) {
+                    prev_stored = bytes;
+                    last.insert(run.clone(), (*seq as u64, hash.clone()));
+                } else {
+                    problems.push(Problem::run(
+                        run,
+                        call_id,
+                        format!("run {run}: entry {seq} has a malformed hash"),
+                    ));
+                }
+                expected_seq = seq + 1;
             }
-            let actual = row_hash(&conn, id)?;
-            if hash.as_deref() != Some(actual.as_str()) {
-                problems.push(Problem::run(
-                    &run,
-                    Some(id),
-                    format!("run {run}: call {id} was changed after it was written"),
-                ));
-            }
-            // Link on the stored hash: an edited row is reported once, and a
-            // row whose stored hash was rewritten breaks the next link.
-            prev = Some((run, fseq, hash.unwrap_or_default()));
         }
-        // Each run's last call must be its recorded head (truncation).
-        let mut stmt = conn.prepare("SELECT run_id, fseq, hash, mac FROM run_heads")?;
-        let heads: Vec<(String, i64, String, Option<Vec<u8>>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut runs: std::collections::BTreeSet<String> = last.keys().cloned().collect();
-        runs.extend(heads.iter().map(|h| h.0.clone()));
+        let mut heads: BTreeMap<String, HeadRow> = BTreeMap::new();
+        let mut head_stmt = conn.prepare("SELECT run_id, seq, hash, mac FROM heads")?;
+        let head_rows = head_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Option<Vec<u8>>>(3)?,
+            ))
+        })?;
+        for row in head_rows {
+            let (run, seq, hash, mac) = row?;
+            heads.insert(run, (seq as u64, hash, mac));
+        }
+        let mut runs: BTreeSet<String> = by_run.keys().cloned().collect();
+        runs.extend(heads.keys().cloned());
         for run in runs {
+            let last_entry = last.get(&run).map(|(s, h)| (*s, h.as_slice()));
             let head = heads
-                .iter()
-                .find(|h| h.0 == run)
-                .map(|(_, s, h, m)| (*s as u64, h.as_bytes(), m.as_deref()));
-            let l = last.get(&run).map(|(s, h)| (*s, h.as_bytes()));
-            if let Some(p) = jackline_core::seal::check_head(self.key.as_ref(), &run, head, l) {
+                .get(&run)
+                .map(|(s, h, m)| (*s, h.as_slice(), m.as_deref()));
+            if let Some(p) =
+                jackline_core::seal::check_head(self.key.as_ref(), &run, head, last_entry)
+            {
                 problems.push(Problem::run(&run, None, p));
             }
+        }
+        let has_erasures: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'erasures'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_erasures == 0 {
+            return Ok(problems);
         }
         let mut stmt = conn.prepare(
             "SELECT id, at_ms, reason, filter, payloads, calls, prev_hash, hash FROM erasures ORDER BY id",
@@ -1621,26 +1636,416 @@ fn record_erasure(
     Ok(())
 }
 
-/// The columns of the calls table.
-fn existing_columns(conn: &Connection) -> Result<Vec<String>> {
+type RawEntryRow = (String, i64, String, Vec<u8>, Vec<u8>, String);
+type RunEntryRow = (i64, String, Vec<u8>, Vec<u8>, String);
+type HeadRow = (u64, Vec<u8>, Option<Vec<u8>>);
+
+const CALLS_VIEW: &str = r#"
+CREATE VIEW IF NOT EXISTS calls AS
+SELECT
+  CAST(json_extract(i.body, '$.effect_id') AS INTEGER) AS id,
+  i.run_id AS run_id,
+  CAST(json_extract(i.body, '$.identity.seq') AS INTEGER) AS seq,
+  CAST(json_extract(i.body, '$.args.started_ms') AS INTEGER) AS started_ms,
+  CAST(json_extract(r.body, '$.outcome.value.finished_ms') AS INTEGER) AS finished_ms,
+  json_extract(i.body, '$.args.scope') AS scope,
+  json_extract(i.body, '$.args.endpoint') AS endpoint,
+  json_extract(i.body, '$.args.model') AS model,
+  json_extract(i.body, '$.args.price_key') AS price_key,
+  json_extract(i.body, '$.args.stream') AS stream,
+  json_extract(i.body, '$.args.mode') AS mode,
+  json_extract(i.body, '$.args.verdict') AS verdict,
+  json_extract(i.body, '$.args.detail') AS detail,
+  CAST(json_extract(i.body, '$.args.reserved_micros') AS INTEGER) AS reserved_micros,
+  CAST(json_extract(i.body, '$.args.input_bound') AS INTEGER) AS input_bound,
+  CAST(json_extract(i.body, '$.args.output_cap') AS INTEGER) AS output_cap,
+  json_extract(i.body, '$.args.request_hash') AS request_hash,
+  CAST(json_extract(i.body, '$.args.overhead_us') AS INTEGER) AS overhead_us,
+  json_extract(i.body, '$.args.payload_mode') AS payload_mode,
+  json_extract(i.body, '$.args.key_id') AS key_id,
+  CAST(json_extract(r.body, '$.outcome.value.status') AS INTEGER) AS status,
+  CAST(json_extract(r.body, '$.outcome.value.cost_micros') AS INTEGER) AS cost_micros,
+  CAST(json_extract(r.body, '$.outcome.value.estimated') AS INTEGER) AS estimated,
+  CAST(json_extract(r.body, '$.outcome.value.input_tokens') AS INTEGER) AS input_tokens,
+  CAST(json_extract(r.body, '$.outcome.value.cached_tokens') AS INTEGER) AS cached_tokens,
+  CAST(json_extract(r.body, '$.outcome.value.output_tokens') AS INTEGER) AS output_tokens,
+  CAST(json_extract(r.body, '$.outcome.value.ttfb_ms') AS INTEGER) AS ttfb_ms,
+  json_extract(r.body, '$.outcome.value.response_hash') AS response_hash,
+  json_extract(r.body, '$.outcome.value.note') AS note,
+  json_extract(r.body, '$.outcome.value.tool_verdict') AS tool_verdict,
+  json_extract(r.body, '$.outcome.value.tool_detail') AS tool_detail,
+  json_extract(r.body, '$.outcome.value.upstream_host') AS upstream_host,
+  json_extract(r.body, '$.outcome.value.tls_version') AS tls_version,
+  json_extract(r.body, '$.outcome.value.tls_group') AS tls_group,
+  json_extract(r.body, '$.outcome.value.egress') AS egress,
+  json_extract(r.body, '$.outcome.value.response_id') AS response_id,
+  json_extract(r.body, '$.outcome.value.response_meta') AS response_meta,
+  r.seq AS fseq,
+  CASE WHEN r.seq IS NULL THEN NULL ELSE lower(hex(r.prev_hash)) END AS prev_hash,
+  CASE WHEN r.seq IS NULL THEN NULL ELSE lower(hex(r.hash)) END AS hash
+FROM entries i
+LEFT JOIN entries r ON r.run_id = i.run_id
+  AND r.kind = 'result'
+  AND json_extract(r.body, '$.effect_id') = json_extract(i.body, '$.effect_id')
+  AND json_extract(r.body, '$.outcome.value.gateway_call') = 1
+WHERE i.kind = 'intent' AND json_extract(i.body, '$.effect_kind') = 'gateway_call'
+"#;
+
+fn check_format_version(conn: &Connection, path: &Path) -> Result<()> {
+    if !table_exists(conn, "meta")? {
+        return Ok(());
+    }
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'format_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(version) = version else {
+        return Ok(());
+    };
+    if version != JOURNAL_FORMAT_VERSION {
+        bail!(
+            "{} uses journal format version {version}; this gateway supports format version {JOURNAL_FORMAT_VERSION}. Upgrade Jackline or migrate the journal.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn refuse_old_format(conn: &Connection, path: &Path) -> Result<()> {
+    let old_calls: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'calls'",
+        [],
+        |r| r.get(0),
+    )?;
+    let has_meta: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+        [],
+        |r| r.get(0),
+    )?;
+    let old_meta = if has_meta > 0 {
+        conn.query_row("SELECT value FROM meta WHERE key = 'format'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    } else {
+        None
+    };
+    if old_calls > 0 || old_meta.is_some() {
+        bail!(
+            "{} uses the old gateway journal format; this gateway writes the shared Jackline run journal format. Move it with `jackline-gateway migrate --journal <old.db> --out <new.db>`, or start a new journal.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn entry_kind(entry: &Entry) -> &'static str {
+    match entry {
+        Entry::RunStarted { .. } => "run_started",
+        Entry::Intent { .. } => "intent",
+        Entry::Result { .. } => "result",
+        Entry::Refused { .. } => "refused",
+        Entry::SubRunStarted { .. } => "sub_run_started",
+        Entry::SubRunEnded { .. } => "sub_run_ended",
+        Entry::GrantIssued { .. } => "grant_issued",
+        Entry::Reveal { .. } => "reveal",
+        Entry::Relabel { .. } => "relabel",
+        Entry::ApprovalRequested { .. } => "approval_requested",
+        Entry::ApprovalDecided { .. } => "approval_decided",
+        Entry::InDoubtResolved { .. } => "in_doubt_resolved",
+        Entry::Resumed { .. } => "resumed",
+        Entry::RunEnded { .. } => "run_ended",
+    }
+}
+
+/// The path of the first field in `stored` that `known` (the same entry
+/// serialized again) doesn't have.
+fn unknown_field(stored: &Value, known: &Value, path: &str) -> Option<String> {
+    match (stored, known) {
+        (Value::Object(s), Value::Object(k)) => s.iter().find_map(|(key, v)| {
+            let p = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            match k.get(key) {
+                Some(kv) => unknown_field(v, kv, &p),
+                None => Some(p),
+            }
+        }),
+        (Value::Array(s), Value::Array(k)) => s
+            .iter()
+            .zip(k)
+            .enumerate()
+            .find_map(|(i, (a, b))| unknown_field(a, b, &format!("{path}[{i}]"))),
+        _ => None,
+    }
+}
+
+fn run_started_entry(started_ms: u64, scope: &str, endpoint: &str) -> Entry {
+    Entry::RunStarted {
+        input: json!({"gateway": true, "scope": scope, "endpoint": endpoint}),
+        code_version: None,
+        jackline_version: env!("CARGO_PKG_VERSION").into(),
+        started_at_ms: started_ms,
+        budget: BudgetConfig::default(),
+        price_table: "gateway".into(),
+        prices: PriceBook::default(),
+        policy: Default::default(),
+        allowed_tools: None,
+        approvals_enabled: false,
+    }
+}
+
+fn intent_entry(run_id: &str, id: i64, call_seq: i64, s: &Start) -> Entry {
+    let target = match &s.model {
+        Some(m) => format!("{}:{m}", s.endpoint),
+        None => s.endpoint.clone(),
+    };
+    let args = json!({
+        "gateway_call": true,
+        "scope": s.scope,
+        "endpoint": s.endpoint,
+        "model": s.model,
+        "price_key": s.price_key,
+        "stream": s.stream,
+        "mode": s.mode,
+        "key_id": s.key_id,
+        "verdict": s.verdict,
+        "detail": s.detail,
+        "reserved_micros": s.reserved_micros,
+        "input_bound": s.input_bound,
+        "output_cap": s.output_cap,
+        "request_hash": s.request_hash,
+        "overhead_us": s.overhead_us,
+        "payload_mode": s.payload_mode,
+        "started_ms": s.started_ms,
+    });
+    let digest = jackline_core::canonical::hex(&jackline_core::canonical::digest(&json!({
+        "kind": "gateway_call",
+        "target": target,
+        "args": args,
+    })));
+    let identity_key = blake3::hash(format!("{run_id}\0gateway#{call_seq}").as_bytes())
+        .to_hex()
+        .to_string();
+    Entry::Intent {
+        effect_id: id as u64,
+        identity: CallIdentity {
+            task_path: "gateway".into(),
+            seq: call_seq as u64,
+        },
+        effect_kind: "gateway_call".into(),
+        target,
+        args,
+        digest,
+        effect_class: EffectClass::ReadOnly,
+        idempotency_key: identity_key[..32].to_string(),
+        mocked: false,
+        account: 0,
+        cost_bound: CostVector {
+            usd_micros: s.reserved_micros,
+            input_tokens: s.input_bound,
+            output_tokens: s.output_cap,
+            steps: 0,
+        },
+        call_label: None,
+        capability: None,
+    }
+}
+
+fn result_entry(id: i64, f: &Finish) -> Entry {
+    let value = json!({
+        "gateway_call": true,
+        "finished_ms": f.finished_ms,
+        "status": f.status,
+        "cost_micros": f.cost_micros,
+        "estimated": f.estimated,
+        "input_tokens": f.input_tokens,
+        "cached_tokens": f.cached_tokens,
+        "output_tokens": f.output_tokens,
+        "ttfb_ms": f.ttfb_ms,
+        "response_hash": f.response_hash,
+        "note": f.note,
+        "tool_verdict": f.tool_verdict,
+        "tool_detail": f.tool_detail,
+        "upstream_host": f.upstream_host,
+        "tls_version": f.tls_version,
+        "tls_group": f.tls_group,
+        "egress": f.egress,
+        "response_id": f.response_id,
+        "response_meta": f.response_meta,
+    });
+    Entry::Result {
+        effect_id: id as u64,
+        outcome: Outcome::Ok { value },
+        cost: CostVector {
+            usd_micros: f.cost_micros.unwrap_or(0),
+            input_tokens: f.input_tokens.unwrap_or(0),
+            output_tokens: f.output_tokens.unwrap_or(0),
+            steps: 1,
+        },
+        overshoot: false,
+        oversized: false,
+        labels: None,
+    }
+}
+
+/// Append one gateway entry to its run's kernel-format chain and move the
+/// run's head (signed when a journal key is set), in the caller's transaction.
+fn append_entry(
+    conn: &Connection,
+    run_id: &str,
+    entry: Entry,
+    key: Option<&[u8; 32]>,
+) -> Result<jackline_core::StoredEntry> {
+    let last: Option<(i64, Vec<u8>)> = conn
+        .query_row(
+            "SELECT seq, hash FROM entries WHERE run_id = ?1 ORDER BY seq DESC LIMIT 1",
+            params![run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (seq, prev) = match last {
+        Some((n, h)) => {
+            let bytes: [u8; 32] = h
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("stored entry hash is not 32 bytes"))?;
+            ((n + 1) as u64, bytes)
+        }
+        None => (0u64, [0u8; 32]),
+    };
+    let stored = jackline_core::StoredEntry::new(run_id, seq, prev, entry);
+    let body = serde_json::to_string(&stored.entry)?;
+    conn.execute(
+        "INSERT INTO entries (run_id, seq, kind, prev_hash, hash, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            run_id,
+            stored.seq as i64,
+            entry_kind(&stored.entry),
+            &stored.prev_hash[..],
+            &stored.hash[..],
+            body,
+        ],
+    )?;
+    let mac = key.map(|k| jackline_core::seal::head_mac(k, run_id, stored.seq, &stored.hash));
+    conn.execute(
+        "INSERT INTO heads (run_id, seq, hash, mac) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (run_id) DO UPDATE SET seq = excluded.seq, hash = excluded.hash, mac = excluded.mac",
+        params![
+            run_id,
+            stored.seq as i64,
+            &stored.hash[..],
+            mac.as_ref().map(|m| &m[..]),
+        ],
+    )?;
+    Ok(stored)
+}
+
+/// What a legacy gateway journal migration wrote.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MigrateSummary {
+    pub calls: u64,
+    pub runs: u64,
+    pub payloads: u64,
+    pub erasures: u64,
+    pub approvals: u64,
+}
+
+const LEGACY_LATER_COLUMNS: [&str; 7] = [
+    "upstream_host",
+    "tls_version",
+    "tls_group",
+    "egress",
+    "key_id",
+    "response_id",
+    "response_meta",
+];
+
+const LEGACY_CALL_COLUMNS: [&str; 37] = [
+    "id",
+    "run_id",
+    "seq",
+    "started_ms",
+    "finished_ms",
+    "scope",
+    "endpoint",
+    "model",
+    "price_key",
+    "stream",
+    "mode",
+    "verdict",
+    "detail",
+    "reserved_micros",
+    "input_bound",
+    "output_cap",
+    "request_hash",
+    "overhead_us",
+    "payload_mode",
+    "status",
+    "cost_micros",
+    "estimated",
+    "input_tokens",
+    "cached_tokens",
+    "output_tokens",
+    "ttfb_ms",
+    "response_hash",
+    "note",
+    "tool_verdict",
+    "tool_detail",
+    "upstream_host",
+    "tls_version",
+    "tls_group",
+    "egress",
+    "key_id",
+    "response_id",
+    "response_meta",
+];
+
+struct OldCall {
+    id: i64,
+    run_id: String,
+    seq: i64,
+    started_ms: i64,
+    scope: String,
+    endpoint: String,
+    model: Option<String>,
+    price_key: Option<String>,
+    stream: bool,
+    mode: String,
+    verdict: String,
+    detail: Option<String>,
+    reserved_micros: i64,
+    input_bound: i64,
+    output_cap: i64,
+    request_hash: String,
+    overhead_us: i64,
+    payload_mode: String,
+    key_id: Option<String>,
+    finish: Option<Finish>,
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+fn legacy_columns(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('calls')")?;
-    let have = stmt
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(have)
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(cols)
 }
 
-/// Which of `LATER_COLUMNS` the calls table lacks.
-fn missing_columns(conn: &Connection) -> Result<Vec<&'static str>> {
-    let have = existing_columns(conn)?;
-    Ok(LATER_COLUMNS
-        .into_iter()
-        .filter(|c| !have.iter().any(|h| h == c))
-        .collect())
-}
-
-/// The hash of a completed row: every column except `hash`, in a fixed order.
-fn row_hash(conn: &Connection, id: i64) -> Result<String> {
+fn legacy_row_hash(conn: &Connection, id: i64) -> Result<String> {
     let mut stmt = conn.prepare("SELECT * FROM calls WHERE id = ?1")?;
     let names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
     let mut hasher = blake3::Hasher::new();
@@ -1650,16 +2055,16 @@ fn row_hash(conn: &Connection, id: i64) -> Result<String> {
             if name == "hash" {
                 continue;
             }
-            let v: rusqlite::types::Value = r.get(i)?;
-            if v == rusqlite::types::Value::Null && LATER_COLUMNS.contains(&name.as_str()) {
+            let v: SqlValue = r.get(i)?;
+            if matches!(v, SqlValue::Null) && LEGACY_LATER_COLUMNS.contains(&name.as_str()) {
                 continue;
             }
             let text = match v {
-                rusqlite::types::Value::Null => "\u{0}null".to_string(),
-                rusqlite::types::Value::Integer(n) => format!("i{n}"),
-                rusqlite::types::Value::Real(f) => format!("f{f}"),
-                rusqlite::types::Value::Text(t) => format!("t{t}"),
-                rusqlite::types::Value::Blob(b) => format!("b{}", hex::encode(b)),
+                SqlValue::Null => "\u{0}null".to_string(),
+                SqlValue::Integer(n) => format!("i{n}"),
+                SqlValue::Real(f) => format!("f{f}"),
+                SqlValue::Text(t) => format!("t{t}"),
+                SqlValue::Blob(b) => format!("b{}", hex::encode(b)),
             };
             hasher.update(name.as_bytes());
             hasher.update(&(text.len() as u64).to_le_bytes());
@@ -1668,6 +2073,453 @@ fn row_hash(conn: &Connection, id: i64) -> Result<String> {
         Ok(())
     })?;
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn verify_legacy_conn(conn: &Connection, key: Option<&[u8; 32]>) -> Result<Vec<String>> {
+    let mut problems = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, run_id, fseq, prev_hash, hash FROM calls
+         WHERE fseq IS NOT NULL ORDER BY run_id, fseq",
+    )?;
+    let rows: Vec<(i64, String, i64, String, Option<String>)> = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut last: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    for (_, run, fseq, _, hash) in &rows {
+        last.insert(
+            run.clone(),
+            (*fseq as u64, hash.clone().unwrap_or_default()),
+        );
+    }
+    let mut prev: Option<(String, i64, String)> = None;
+    for (id, run, fseq, prev_hash, hash) in rows {
+        let expected_prev = match &prev {
+            Some((r, n, h)) if *r == run => {
+                if fseq != n + 1 {
+                    problems.push(format!("run {run}: call {id} skips position {}", n + 1));
+                }
+                h.clone()
+            }
+            _ => {
+                if fseq != 0 {
+                    problems.push(format!("run {run}: the chain doesn't start at 0"));
+                }
+                String::new()
+            }
+        };
+        if prev_hash != expected_prev {
+            problems.push(format!(
+                "run {run}: call {id} doesn't link to the call before it"
+            ));
+        }
+        let actual = legacy_row_hash(conn, id)?;
+        if hash.as_deref() != Some(actual.as_str()) {
+            problems.push(format!(
+                "run {run}: call {id} was changed after it was written"
+            ));
+        }
+        prev = Some((run, fseq, hash.unwrap_or_default()));
+    }
+    let heads: Vec<(String, i64, String, Option<Vec<u8>>)> = if table_exists(conn, "run_heads")? {
+        let mut stmt = conn.prepare("SELECT run_id, fseq, hash, mac FROM run_heads")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    } else {
+        Vec::new()
+    };
+    let mut runs: BTreeSet<String> = last.keys().cloned().collect();
+    runs.extend(heads.iter().map(|h| h.0.clone()));
+    for run in runs {
+        let head = heads
+            .iter()
+            .find(|h| h.0 == run)
+            .map(|(_, s, h, m)| (*s as u64, h.as_bytes(), m.as_deref()));
+        let l = last.get(&run).map(|(s, h)| (*s, h.as_bytes()));
+        if let Some(p) = jackline_core::seal::check_head(key, &run, head, l) {
+            problems.push(p);
+        }
+    }
+    if table_exists(conn, "erasures")? {
+        let mut stmt = conn.prepare(
+            "SELECT id, at_ms, reason, filter, payloads, calls, prev_hash, hash
+             FROM erasures ORDER BY id",
+        )?;
+        let erasures: Vec<ErasureRow> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut prev = String::new();
+        for (id, at, reason, filter, payloads, calls, prev_hash, hash) in erasures {
+            if prev_hash != prev {
+                problems.push(format!(
+                    "erasure {id} doesn't link to the erasure before it"
+                ));
+            }
+            if erasure_hash(&prev_hash, at, &reason, &filter, payloads, calls) != hash {
+                problems.push(format!("erasure {id} was changed after it was written"));
+            }
+            prev = hash;
+        }
+    }
+    Ok(problems)
+}
+
+fn read_legacy_calls(conn: &Connection) -> Result<Vec<OldCall>> {
+    let have = legacy_columns(conn)?;
+    let exprs: Vec<String> = LEGACY_CALL_COLUMNS
+        .iter()
+        .map(|c| {
+            if have.iter().any(|h| h == c) {
+                (*c).to_string()
+            } else {
+                format!("NULL AS {c}")
+            }
+        })
+        .collect();
+    let sql = format!(
+        "SELECT {} FROM calls ORDER BY run_id, seq, id",
+        exprs.join(", ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| {
+        let finished_ms: Option<i64> = r.get(4)?;
+        let stream = r.get::<_, Option<bool>>(9)?.unwrap_or(false);
+        let finish = match finished_ms {
+            Some(finished_ms) => Some(Finish {
+                finished_ms: finished_ms as u64,
+                status: r.get::<_, Option<u16>>(19)?.unwrap_or(0),
+                cost_micros: r.get::<_, Option<i64>>(20)?.map(|v| v as u64),
+                estimated: r.get::<_, Option<bool>>(21)?.unwrap_or(false),
+                input_tokens: r.get::<_, Option<i64>>(22)?.map(|v| v as u64),
+                cached_tokens: r.get::<_, Option<i64>>(23)?.map(|v| v as u64),
+                output_tokens: r.get::<_, Option<i64>>(24)?.map(|v| v as u64),
+                ttfb_ms: r.get::<_, Option<i64>>(25)?.map(|v| v as u64),
+                response_hash: r.get(26)?,
+                note: r.get(27)?,
+                tool_verdict: r.get(28)?,
+                tool_detail: r.get(29)?,
+                upstream_host: r.get(30)?,
+                tls_version: r.get(31)?,
+                tls_group: r.get(32)?,
+                egress: r.get(33)?,
+                response_id: r.get(35)?,
+                response_meta: r.get(36)?,
+            }),
+            None => None,
+        };
+        Ok(OldCall {
+            id: r.get(0)?,
+            run_id: r.get(1)?,
+            seq: r.get(2)?,
+            started_ms: r.get(3)?,
+            scope: r.get(5)?,
+            endpoint: r.get(6)?,
+            model: r.get(7)?,
+            price_key: r.get(8)?,
+            stream,
+            mode: r.get(10)?,
+            verdict: r.get(11)?,
+            detail: r.get(12)?,
+            reserved_micros: r.get(13)?,
+            input_bound: r.get(14)?,
+            output_cap: r.get(15)?,
+            request_hash: r.get(16)?,
+            overhead_us: r.get(17)?,
+            payload_mode: r.get(18)?,
+            key_id: r.get(34)?,
+            finish,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn copy_legacy_extras(tx: &rusqlite::Transaction<'_>, old: &Connection) -> Result<(u64, u64, u64)> {
+    let mut payloads = 0u64;
+    if table_exists(old, "payloads")? {
+        let mut stmt =
+            old.prepare("SELECT call_id, kind, body, redactions, stored_ms FROM payloads")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (call_id, kind, body, redactions, stored_ms) = row?;
+            tx.execute(
+                "INSERT OR REPLACE INTO payloads (call_id, kind, body, redactions, stored_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![call_id, kind, body, redactions, stored_ms],
+            )?;
+            payloads += 1;
+        }
+    }
+    let mut erasures = 0u64;
+    if table_exists(old, "erasures")? {
+        let mut stmt = old.prepare(
+            "SELECT id, at_ms, reason, filter, payloads, calls, prev_hash, hash FROM erasures ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, at_ms, reason, filter, p, c, prev_hash, hash) = row?;
+            tx.execute(
+                "INSERT INTO erasures (id, at_ms, reason, filter, payloads, calls, prev_hash, hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, at_ms, reason, filter, p, c, prev_hash, hash],
+            )?;
+            erasures += 1;
+        }
+    }
+    for table in [
+        "endorsements",
+        "run_labels",
+        "suspensions",
+        "gateway_controls",
+        "upstream_brakes",
+    ] {
+        if !table_exists(old, table)? {
+            continue;
+        }
+        let (cols, select): (&str, &str) = match table {
+            "endorsements" => (
+                "run_id, call_id, at_ms",
+                "SELECT run_id, call_id, at_ms FROM endorsements",
+            ),
+            "run_labels" => (
+                "run_id, source, label",
+                "SELECT run_id, source, label FROM run_labels",
+            ),
+            "suspensions" => (
+                "key_id, at_ms, reason",
+                "SELECT key_id, at_ms, reason FROM suspensions",
+            ),
+            "gateway_controls" => (
+                "name, at_ms, reason",
+                "SELECT name, at_ms, reason FROM gateway_controls",
+            ),
+            _ => (
+                "provider, target, previous, sources, applied_ms",
+                "SELECT provider, target, previous, sources, applied_ms FROM upstream_brakes",
+            ),
+        };
+        let mut stmt = old.prepare(select)?;
+        let ncols = cols.split(',').count();
+        let placeholders = (1..=ncols)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let insert_sql = format!("INSERT OR REPLACE INTO {table} ({cols}) VALUES ({placeholders})");
+        let mut stmt = stmt.query([])?;
+        while let Some(row) = stmt.next()? {
+            let values: Vec<SqlValue> = (0..ncols)
+                .map(|i| row.get(i))
+                .collect::<rusqlite::Result<_>>()?;
+            let refs: Vec<&dyn rusqlite::ToSql> =
+                values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+            tx.execute(&insert_sql, refs.as_slice())?;
+        }
+    }
+    let mut approvals = 0u64;
+    if table_exists(old, "approvals")? {
+        let mut stmt = old.prepare(
+            "SELECT row_id, id, digest, run_id, scope, tool, arguments, reason, labels,
+                requested_at_ms, expires_at_ms, status, by, decision_reason, decided_at_ms, consumed_ms
+             FROM approvals",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, Option<i64>>(14)?,
+                r.get::<_, Option<i64>>(15)?,
+            ))
+        })?;
+        for row in rows {
+            let v = row?;
+            tx.execute(
+                "INSERT OR REPLACE INTO approvals
+                 (row_id, id, digest, run_id, scope, tool, arguments, reason, labels,
+                  requested_at_ms, expires_at_ms, status, by, decision_reason, decided_at_ms, consumed_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    v.0, v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8, v.9, v.10, v.11, v.12, v.13,
+                    v.14, v.15
+                ],
+            )?;
+            approvals += 1;
+        }
+    }
+    Ok((payloads, erasures, approvals))
+}
+
+/// Migrate a `jackline-gateway-2` journal to the shared Jackline run journal
+/// format in a new file. The old file is never modified; it must verify first.
+pub fn migrate_legacy(from: &Path, to: &Path) -> Result<MigrateSummary> {
+    migrate_legacy_with_key(from, to, jackline_core::seal::key_from_env())
+}
+
+pub fn migrate_legacy_with_key(
+    from: &Path,
+    to: &Path,
+    key: Option<[u8; 32]>,
+) -> Result<MigrateSummary> {
+    if !from.exists() {
+        bail!("no journal at {}", from.display());
+    }
+    if to.exists() {
+        bail!(
+            "output journal {} already exists; choose a new file",
+            to.display()
+        );
+    }
+    let old = Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("can't open {}", from.display()))?;
+    let old_meta = if table_exists(&old, "meta")? {
+        old.query_row("SELECT value FROM meta WHERE key = 'format'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    } else {
+        None
+    };
+    if old_meta.as_deref() != Some(FORMAT) {
+        if table_exists(&old, "entries")? {
+            bail!(
+                "{} is already in the shared Jackline run journal format",
+                from.display()
+            );
+        }
+        bail!(
+            "{} is not an old gateway journal (expected format {FORMAT})",
+            from.display()
+        );
+    }
+    if !table_exists(&old, "calls")? {
+        bail!("{} has no calls table", from.display());
+    }
+    let problems = verify_legacy_conn(&old, key.as_ref())?;
+    if !problems.is_empty() {
+        bail!(
+            "the old journal failed verification:\n - {}",
+            problems.join("\n - ")
+        );
+    }
+    let calls = read_legacy_calls(&old)?;
+    let out = Journal::open_with_key(to, key)?;
+    let result = (|| -> Result<MigrateSummary> {
+        let (runs, payloads, erasures, approvals) = {
+            let mut conn = out.conn.lock().expect("journal lock");
+            let tx = conn.transaction()?;
+            let mut runs = BTreeSet::new();
+            let mut max_id = 0i64;
+            for row in &calls {
+                if runs.insert(row.run_id.clone()) {
+                    append_entry(
+                        &tx,
+                        &row.run_id,
+                        run_started_entry(row.started_ms as u64, &row.scope, &row.endpoint),
+                        key.as_ref(),
+                    )?;
+                }
+                max_id = max_id.max(row.id);
+                let s = Start {
+                    run_id: row.run_id.clone(),
+                    started_ms: row.started_ms as u64,
+                    scope: row.scope.clone(),
+                    endpoint: row.endpoint.clone(),
+                    model: row.model.clone(),
+                    price_key: row.price_key.clone(),
+                    stream: row.stream,
+                    mode: row.mode.clone(),
+                    key_id: row.key_id.clone(),
+                    verdict: row.verdict.clone(),
+                    detail: row.detail.clone(),
+                    reserved_micros: row.reserved_micros as u64,
+                    input_bound: row.input_bound as u64,
+                    output_cap: row.output_cap as u64,
+                    request_hash: row.request_hash.clone(),
+                    overhead_us: row.overhead_us as u64,
+                    payload_mode: row.payload_mode.clone(),
+                };
+                append_entry(
+                    &tx,
+                    &row.run_id,
+                    intent_entry(&row.run_id, row.id, row.seq, &s),
+                    key.as_ref(),
+                )?;
+                if let Some(f) = &row.finish {
+                    append_entry(&tx, &row.run_id, result_entry(row.id, f), key.as_ref())?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('gateway_next_call_id', ?1)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![(max_id.saturating_add(1)).to_string()],
+            )?;
+            let (payloads, erasures, approvals) = copy_legacy_extras(&tx, &old)?;
+            tx.commit()?;
+            (runs.len() as u64, payloads, erasures, approvals)
+        };
+        let problems = out.verify()?;
+        if !problems.is_empty() {
+            bail!(
+                "the migrated journal failed verification:\n - {}",
+                problems.join("\n - ")
+            );
+        }
+        Ok(MigrateSummary {
+            calls: calls.len() as u64,
+            runs,
+            payloads,
+            erasures,
+            approvals,
+        })
+    })();
+    if result.is_err() {
+        drop(out);
+        let _ = std::fs::remove_file(to);
+        let _ = std::fs::remove_file(format!("{}-wal", to.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", to.display()));
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1697,65 +2549,89 @@ mod tests {
     }
 
     #[test]
-    fn journals_written_before_the_tls_columns_still_verify() {
-        let dir = std::env::temp_dir().join(format!("jlgw-test-tls-{}", std::process::id()));
+    fn sqlite_busy_timeout_is_set() {
+        let dir = std::env::temp_dir().join(format!("jlgw-test-busy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("j.db");
         let _ = std::fs::remove_file(&path);
-        let done = Finish {
-            finished_ms: 2,
-            status: 200,
-            ..Finish::default()
-        };
-        // A journal as an older gateway left it: no TLS columns.
-        {
-            let j = Journal::open(&path).unwrap();
-            for _ in 0..2 {
-                let id = j.start(&start("r1")).unwrap();
-                j.finish(id, &done).unwrap();
-            }
-            let conn = j.conn.lock().unwrap();
-            for c in LATER_COLUMNS {
-                conn.execute(&format!("ALTER TABLE calls DROP COLUMN {c}"), [])
-                    .unwrap();
-            }
-        }
-        let old = Journal::open_read_only(&path).unwrap();
-        assert!(old.verify().unwrap().is_empty());
-        assert_eq!(old.rows_since(0).unwrap()[0].egress, None);
-        drop(old);
-
-        // This gateway adds the columns; the old rows keep their hashes.
         let j = Journal::open(&path).unwrap();
-        assert!(j.verify().unwrap().is_empty());
-        let id = j.start(&start("r1")).unwrap();
-        j.finish(
-            id,
-            &Finish {
-                upstream_host: Some("api.openai.com".into()),
-                tls_version: Some("TLSv1.3".into()),
-                tls_group: Some("X25519MLKEM768".into()),
-                egress: Some("pq".into()),
-                ..done.clone()
-            },
-        )
-        .unwrap();
-        assert!(j.verify().unwrap().is_empty());
-        let rows = j.rows_since(0).unwrap();
-        assert_eq!(rows[2].tls_group.as_deref(), Some("X25519MLKEM768"));
-        assert_eq!(rows[2].egress.as_deref(), Some("pq"));
+        let timeout: i64 = j
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5_000);
+        drop(j);
+        let read = Journal::open_read_only(&path).unwrap();
+        let timeout: i64 = read
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5_000);
+    }
 
-        // Rewriting the group, or adding one to an old row, is found.
+    #[test]
+    fn future_journal_format_versions_are_refused() {
+        let dir = std::env::temp_dir().join(format!("jlgw-test-format-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.db");
+        let _ = std::fs::remove_file(&path);
+        let j = Journal::open(&path).unwrap();
         {
             let conn = j.conn.lock().unwrap();
-            conn.execute("UPDATE calls SET tls_group = 'X25519' WHERE id = ?1", [id])
-                .unwrap();
-            conn.execute("UPDATE calls SET egress = 'pq' WHERE seq = 0", [])
-                .unwrap();
+            conn.execute(
+                "UPDATE meta SET value = '2' WHERE key = 'format_version'",
+                [],
+            )
+            .unwrap();
         }
-        let problems = j.verify().unwrap();
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert!(problems.iter().all(|p| p.contains("changed")));
+        drop(j);
+        let err = match Journal::open(&path) {
+            Ok(_) => panic!("newer journal format must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("format version 2"), "{err}");
+        let err = match Journal::open_read_only(&path) {
+            Ok(_) => panic!("newer journal format must be refused read-only"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("format version 2"), "{err}");
+    }
+
+    #[test]
+    fn old_gateway_journals_are_refused_with_a_clear_message() {
+        let dir = std::env::temp_dir().join(format!("jlgw-test-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE calls (id INTEGER PRIMARY KEY);
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('format', 'jackline-gateway-2');",
+            )
+            .unwrap();
+        }
+        let err = match Journal::open(&path) {
+            Ok(_) => panic!("old gateway journal must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("old gateway journal format") && err.contains("jackline-gateway migrate"),
+            "{err}"
+        );
+        let err = match Journal::open_read_only(&path) {
+            Ok(_) => panic!("old gateway journal must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("old gateway journal format") && err.contains("jackline-gateway migrate"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1789,7 +2665,10 @@ mod tests {
         {
             let conn = j.conn.lock().unwrap();
             conn.execute(
-                "UPDATE calls SET cost_micros = 1 WHERE seq = 1 AND run_id = 'r1'",
+                "UPDATE entries
+                 SET body = json_set(body, '$.outcome.value.cost_micros', 1)
+                 WHERE run_id = 'r1' AND kind = 'result'
+                   AND CAST(json_extract(body, '$.effect_id') AS INTEGER) = 2",
                 [],
             )
             .unwrap();
@@ -1797,6 +2676,79 @@ mod tests {
         let problems = j.verify().unwrap();
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("changed"));
+    }
+
+    #[test]
+    fn verify_catches_changed_kinds_added_fields_and_middle_deletions() {
+        let dir = std::env::temp_dir().join(format!("jlgw-test-fields-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.db");
+        let _ = std::fs::remove_file(&path);
+        let j = Journal::open(&path).unwrap();
+        for _ in 0..2 {
+            let id = j.start(&start("r1")).unwrap();
+            j.finish(
+                id,
+                &Finish {
+                    finished_ms: 2,
+                    status: 200,
+                    ..Finish::default()
+                },
+            )
+            .unwrap();
+        }
+        assert!(j.verify().unwrap().is_empty());
+        {
+            let conn = j.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE entries SET kind = 'result' WHERE run_id = 'r1' AND seq = 1",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            j.verify()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("kind column says")),
+            "{:?}",
+            j.verify().unwrap()
+        );
+        {
+            let conn = j.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE entries SET kind = 'intent' WHERE run_id = 'r1' AND seq = 1",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE entries SET body = json_set(body, '$.extra', 1)
+                 WHERE run_id = 'r1' AND seq = 2",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            j.verify()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("isn't part of the entry")),
+            "{:?}",
+            j.verify().unwrap()
+        );
+        {
+            let conn = j.conn.lock().unwrap();
+            conn.execute("DELETE FROM entries WHERE run_id = 'r1' AND seq = 2", [])
+                .unwrap();
+        }
+        assert!(
+            j.verify()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("skips position")),
+            "{:?}",
+            j.verify().unwrap()
+        );
     }
 
     #[test]
@@ -1822,8 +2774,12 @@ mod tests {
         assert!(j.verify().unwrap().is_empty());
         {
             let conn = j.conn.lock().unwrap();
-            conn.execute("DELETE FROM calls WHERE fseq = 2", [])
-                .unwrap();
+            conn.execute(
+                "DELETE FROM entries
+                 WHERE run_id = 'r1' AND seq = (SELECT MAX(seq) FROM entries WHERE run_id = 'r1')",
+                [],
+            )
+            .unwrap();
         }
         let problems = j.verify().unwrap();
         assert!(
@@ -1834,7 +2790,9 @@ mod tests {
         {
             let conn = j.conn.lock().unwrap();
             conn.execute(
-                "UPDATE run_heads SET fseq = 1, hash = (SELECT hash FROM calls WHERE fseq = 1)",
+                "UPDATE heads SET seq = seq - 1,
+                    hash = (SELECT hash FROM entries WHERE run_id = 'r1' AND seq = heads.seq - 1)
+                 WHERE run_id = 'r1'",
                 [],
             )
             .unwrap();

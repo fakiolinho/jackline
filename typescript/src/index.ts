@@ -18,6 +18,7 @@ export * as journal from "./journal.js";
 export * as mcp from "./mcp.js";
 export * as mock from "./mock.js";
 export * as models from "./models.js";
+export * as telemetry from "./telemetry.js";
 
 export {
   approve,
@@ -55,6 +56,7 @@ export {
   RunFinished,
   RunNotFound,
   StepLimit,
+  UnmediatedCall,
   type Finding,
   type RefusalData,
 } from "./errors.js";
@@ -120,4 +122,5 @@ export {
   type ToolOptions,
   type Usage,
 } from "./run.js";
+export { strict, type StrictOptions } from "./strict.js";
 export { ValidationError, strictSchema, type JsonSchema } from "./schema.js";

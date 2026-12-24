@@ -31,7 +31,23 @@ __all__ = [
     "RunFinished",
     "RunNotFound",
     "StepLimit",
+    "UnmediatedCall",
+    "UnmediatedCallWarning",
 ]
+
+
+class UnmediatedCall(JacklineError):
+    """Strict mode refused a direct network call from host code.
+
+    Raised when ``jl.strict("refuse")`` is active and code outside a
+    Jackline-mediated effect (``run.llm``, ``run.call``, an approver, or a
+    reconciler) opens a network socket. Call the service through a tool or a
+    model adapter instead.
+    """
+
+
+class UnmediatedCallWarning(UserWarning):
+    """Strict warn mode saw a direct network call from host code."""
 
 
 class EffectFailed(JacklineError):

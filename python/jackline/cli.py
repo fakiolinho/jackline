@@ -3,9 +3,13 @@
     jackline runs                    list runs in a journal
     jackline show RUN                a run's timeline
     jackline explain RUN CALL        why a call was allowed or refused (CALL like root#3)
+    jackline diff RUN_A RUN_B        compare two runs effect by effect
     jackline replay module:agent RUN replay a run offline; exit 1 on divergence
     jackline verify module:agent     replay every finished run; for CI
     jackline policy simulate         re-evaluate a candidate policy over recorded calls
+    jackline snapshot RUN --until CALL -o OUT
+                                      cut a run into a test fixture journal
+    jackline ui [--port 8011]         local trace and journal devtools UI
     jackline check PATH...           best-effort lint for agent code
 
 Every command takes ``--journal`` (default ``jackline.db``) and ``--json``.
@@ -23,10 +27,26 @@ from pathlib import Path
 from typing import Any
 
 from . import journal as _journal
+from ._run import _open
 from ._run import replay as _replay
 from .errors import Divergence, JacklineError
 
 # ---------------------------------------------------------------- helpers
+
+
+def _safe_symbol(symbol: str, fallback: str) -> str:
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        symbol.encode(encoding)
+        return symbol
+    except (UnicodeEncodeError, LookupError):
+        return fallback
+
+
+_OK = _safe_symbol("✅", "[ok]")
+_FAIL = _safe_symbol("❌", "[FAIL]")
+_ARROW = _safe_symbol("→", "->")
+_DASH = _safe_symbol("—", "-")
 
 
 def _emit(data: Any, as_json: bool, render) -> None:
@@ -47,10 +67,30 @@ def _identity(e: dict[str, Any]) -> str:
 
 
 def _usd(micros: int | None) -> str:
-    return "—" if micros is None else f"${micros / 1e6:.4f}"
+    return _DASH if micros is None else f"${micros / 1e6:.4f}"
+
+
+def _is_gateway_call(e: dict[str, Any]) -> bool:
+    return e.get("kind") == "intent" and e.get("effect_kind") == "gateway_call"
 
 
 def _summary(run_id: str, entries: list[dict[str, Any]]) -> dict[str, Any]:
+    if any(_is_gateway_call(e) for e in entries):
+        spent = sum((e.get("cost") or {}).get("usd_micros") or 0 for e in entries if e.get("kind") == "result")
+        refusals = sum(
+            1
+            for e in entries
+            if _is_gateway_call(e) and str((e.get("args") or {}).get("verdict") or "").startswith("refused")
+        )
+        return {
+            "run_id": run_id,
+            "status": "gateway",
+            "effects": sum(1 for e in entries if _is_gateway_call(e)),
+            "refusals": refusals,
+            "approvals": 0,
+            "spent_usd_micros": spent,
+            "started_at_ms": entries[0].get("started_at_ms"),
+        }
     ended = [e for e in entries if e["kind"] == "run_ended"]
     resumed_after = entries and entries[-1]["kind"] == "resumed"
     status = ended[-1]["status"] if ended and not resumed_after else ("crashed or running" if not ended else "resumed")
@@ -112,30 +152,43 @@ def cmd_runs(args: argparse.Namespace) -> int:
 def _describe(e: dict[str, Any]) -> str:
     k = e["kind"]
     if k == "run_started":
+        inp = e.get("input") or {}
+        if isinstance(inp, dict) and inp.get("gateway"):
+            return f"gateway run started (scope {inp.get('scope')}, endpoint {inp.get('endpoint')})"
         lim = (e.get("budget") or {}).get("limits") or {}
         budget = ", ".join(f"{d}={v}" for d, v in lim.items() if v is not None) or "no budget"
-        return f"started ({budget}; code {e.get('code_version') or '—'})"
+        return f"started ({budget}; code {e.get('code_version') or _DASH})"
     if k == "intent":
+        if e.get("effect_kind") == "gateway_call":
+            a = e.get("args") or {}
+            return (
+                f"{_identity(e):<12} gateway {a.get('endpoint')} {a.get('model') or _DASH} "
+                f"scope {a.get('scope')} verdict {a.get('verdict')} "
+                f"reserved {_usd(a.get('reserved_micros'))}"
+            )
         return f"{_identity(e):<12} {e['effect_kind']:<5} {e['target']}({_short(e['args'], 50)})  reserved {_usd(e['cost_bound']['usd_micros'])}"
     if k == "result":
         out = e["outcome"]
+        val = out.get("value") if out["status"] == "ok" else None
+        if isinstance(val, dict) and val.get("gateway_call"):
+            return f"gateway call {e.get('effect_id')} {_ARROW} status {val.get('status')} cost {_usd(val.get('cost_micros'))}"
         what = (
             _short(out.get("value"), 50)
             if out["status"] == "ok"
             else f"error {out.get('error_type')}: {_short(out.get('message'), 40)}"
         )
         flag = "  ⚠ overshoot" if e.get("overshoot") else ""
-        return f"effect {e['effect_id']:<5} → {what}  cost {_usd(e['cost']['usd_micros'])}{flag}"
+        return f"effect {e['effect_id']:<5} {_ARROW} {what}  cost {_usd(e['cost']['usd_micros'])}{flag}"
     if k == "refused":
         return f"{_identity(e):<12} REFUSED {e['target']} [{e['refusal']['code']}] {e['refusal']['message'].splitlines()[0]}"
     if k == "approval_requested":
         return f"{_identity(e):<12} approval requested for {e['target']}"
     if k == "approval_decided":
-        return f"{_identity(e):<12} {'approved' if e['approved'] else 'denied'} by {e.get('by') or '—'}"
+        return f"{_identity(e):<12} {'approved' if e['approved'] else 'denied'} by {e.get('by') or _DASH}"
     if k == "in_doubt_resolved":
-        return f"{_identity(e):<12} in-doubt call settled: {'it happened' if e['committed'] else 'it did not happen'} ({e.get('by') or '—'})"
+        return f"{_identity(e):<12} in-doubt call settled: {'it happened' if e['committed'] else 'it did not happen'} ({e.get('by') or _DASH})"
     if k == "reveal":
-        return f"host read a value → context now includes [{e['label']['integrity']}, from {', '.join(e['label'].get('sources') or []) or '—'}]"
+        return f"host read a value {_ARROW} context now includes [{e['label']['integrity']}, from {', '.join(e['label'].get('sources') or []) or _DASH}]"
     if k == "relabel":
         return f"{e['action']}: {e.get('reason', '')}"
     if k == "grant_issued":
@@ -147,10 +200,10 @@ def _describe(e: dict[str, Any]) -> str:
     if k == "sub_run_ended":
         return f"sub-run {e['account']} ended, spent {_usd(e['spent']['usd_micros'])}"
     if k == "resumed":
-        return f"resumed (code {e.get('code_version') or '—'}{', CHANGED' if e.get('code_changed') else ''})"
+        return f"resumed (code {e.get('code_version') or _DASH}{', CHANGED' if e.get('code_changed') else ''})"
     if k == "run_ended":
         return f"ended: {e['status']}, spent {_usd((e.get('spent') or {}).get('usd_micros'))}" + (
-            f" — {e['error']}" if e.get("error") else ""
+            f" {_DASH} {e['error']}" if e.get("error") else ""
         )
     return k
 
@@ -182,8 +235,17 @@ def cmd_explain(args: argparse.Namespace) -> int:
         for e in related:
             print(f"#{e['seq']} {e['kind']}")
             if e["kind"] == "intent":
-                print(f"  {e['effect_kind']} {e['target']}  class={e['effect_class']}  key={e['idempotency_key']}")
-                print(f"  args: {_short(e['args'], 200)}")
+                if e.get("effect_kind") == "gateway_call":
+                    a = e.get("args") or {}
+                    print(
+                        f"  gateway {a.get('endpoint')} {a.get('model') or _DASH}  scope={a.get('scope')}  verdict={a.get('verdict')}"
+                    )
+                    print(
+                        f"  reserved: {_usd(a.get('reserved_micros'))}, input bound {a.get('input_bound')} tokens / output cap {a.get('output_cap')} tokens"
+                    )
+                else:
+                    print(f"  {e['effect_kind']} {e['target']}  class={e['effect_class']}  key={e['idempotency_key']}")
+                    print(f"  args: {_short(e['args'], 200)}")
                 if e.get("call_label"):
                     cl = e["call_label"]
                     print(
@@ -193,11 +255,20 @@ def cmd_explain(args: argparse.Namespace) -> int:
                     f"  reserved: {_usd(e['cost_bound']['usd_micros'])}, {e['cost_bound']['input_tokens']} in / {e['cost_bound']['output_tokens']} out tokens"
                 )
             elif e["kind"] == "result":
-                labels = e.get("labels") or {}
-                base = labels.get("base") or {}
-                print(f"  outcome: {_short(e['outcome'], 200)}")
-                print(f"  label: {base.get('integrity', '—')}, from {', '.join(base.get('sources') or []) or '—'}")
-                print(f"  cost: {_usd(e['cost']['usd_micros'])}{'  (OVERSHOOT)' if e.get('overshoot') else ''}")
+                out = e.get("outcome") or {}
+                val = out.get("value") if out.get("status") == "ok" else None
+                if isinstance(val, dict) and val.get("gateway_call"):
+                    print(f"  status: {val.get('status')}  cost: {_usd(val.get('cost_micros'))}")
+                    if val.get("note"):
+                        print(f"  note: {val['note']}")
+                else:
+                    labels = e.get("labels") or {}
+                    base = labels.get("base") or {}
+                    print(f"  outcome: {_short(e['outcome'], 200)}")
+                    print(
+                        f"  label: {base.get('integrity', _DASH)}, from {', '.join(base.get('sources') or []) or _DASH}"
+                    )
+                    print(f"  cost: {_usd(e['cost']['usd_micros'])}{'  (OVERSHOOT)' if e.get('overshoot') else ''}")
             elif e["kind"] == "refused":
                 print("  " + e["refusal"]["message"].replace("\n", "\n  "))
             elif e["kind"] == "approval_requested":
@@ -207,6 +278,280 @@ def cmd_explain(args: argparse.Namespace) -> int:
 
     _emit(related, args.json, render)
     return 0
+
+
+def _canon(v: Any) -> str:
+    return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _call_view(e: dict[str, Any], result: dict[str, Any] | None) -> dict[str, Any]:
+    kind = e["kind"]
+    view: dict[str, Any] = {
+        "identity": _identity(e),
+        "kind": "sub_run" if kind == "sub_run_started" else kind,
+        "effect_kind": e.get("effect_kind") or ("spawn" if kind == "sub_run_started" else None),
+        "target": "sub-run" if kind == "sub_run_started" else e.get("target"),
+        "args": ((e.get("budget") or {}).get("limits") if kind == "sub_run_started" else e.get("args")),
+        "digest": e.get("digest"),
+        "effect_class": e.get("effect_class"),
+        "call_label": e.get("call_label"),
+        "cost_bound": e.get("cost_bound"),
+        "outcome": None,
+        "result_labels": None,
+        "cost": None,
+        "refusal": e.get("refusal"),
+    }
+    if result is not None:
+        view["outcome"] = result.get("outcome")
+        view["result_labels"] = result.get("labels")
+        view["cost"] = result.get("cost")
+    return view
+
+
+def _calls(
+    entries: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    results = {e["effect_id"]: e for e in entries if e["kind"] == "result"}
+    calls: dict[str, dict[str, Any]] = {}
+    identities: dict[str, dict[str, Any]] = {}
+    for e in entries:
+        if e["kind"] not in ("intent", "refused", "sub_run_started"):
+            continue
+        identity = _identity(e)
+        if not identity:
+            continue
+        result = results.get(e.get("effect_id")) if e["kind"] == "intent" else None
+        calls[identity] = _call_view(e, result)
+        identities[identity] = e["identity"]
+    return calls, identities
+
+
+def _ordered_calls(order_a: dict[str, dict[str, Any]], order_b: dict[str, dict[str, Any]]) -> list[str]:
+    orders = {**order_a, **order_b}
+    return sorted(
+        orders,
+        key=lambda i: (str(orders[i].get("task_path", "")), int(orders[i].get("seq", 0))),
+    )
+
+
+def _run_meta(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    started = next((e for e in entries if e["kind"] == "run_started"), {})
+    ended = next((e for e in reversed(entries) if e["kind"] == "run_ended"), {})
+    return {
+        "status": _summary("", entries)["status"],
+        "code_version": started.get("code_version"),
+        "error": ended.get("error"),
+        "output": ended.get("output"),
+    }
+
+
+def _format_outcome(o: Any) -> str:
+    if not o:
+        return "no result"
+    if o.get("status") == "ok":
+        return "ok " + _short(o.get("value"), 60)
+    return f"{o.get('error_type') or 'error'}: {_short(o.get('message'), 50)}"
+
+
+def _format_label(label: Any) -> str:
+    if not label:
+        return _DASH
+    base = label.get("base") if isinstance(label.get("base"), dict) else label
+    sources = ", ".join(base.get("sources") or []) or _DASH
+    return f"[{base.get('integrity', _DASH)}, from {sources}]"
+
+
+def _format_call_field(field: str, value: Any) -> str:
+    if field == "outcome":
+        return _format_outcome(value)
+    if field in ("call_label", "result_labels"):
+        return _format_label(value)
+    if field == "refusal":
+        if not value:
+            return _DASH
+        msg = str(value.get("message") or value).splitlines()[0]
+        return f"[{value.get('code', 'refused')}] {_short(msg, 60)}"
+    if field == "args":
+        return _short(value, 70)
+    if field in ("cost_bound", "cost"):
+        if not value:
+            return _DASH
+        return _usd(value.get("usd_micros")) if isinstance(value, dict) else str(value)
+    return _short(value, 60)
+
+
+def _describe_call_view(view: dict[str, Any]) -> str:
+    kind = view["kind"]
+    target = view.get("target") or "?"
+    args = _short(view.get("args"), 50)
+    if kind == "refused":
+        refusal = view.get("refusal") or {}
+        return f"{view['identity']} REFUSED {target}({args}) [{refusal.get('code', 'refused')}]"
+    if kind == "sub_run":
+        return f"{view['identity']} SUB-RUN {target}({args})"
+    return f"{view['identity']} {view.get('effect_kind') or 'effect'} {target}({args})"
+
+
+def _diff_runs(run_a: str, run_b: str, journal_a: Any, journal_b: Any) -> dict[str, Any]:
+    entries_a = _journal.entries(run_a, journal=journal_a)
+    entries_b = _journal.entries(run_b, journal=journal_b)
+    meta_a = _run_meta(entries_a)
+    meta_b = _run_meta(entries_b)
+    run_changes = [
+        {"field": f, "a": meta_a.get(f), "b": meta_b.get(f)}
+        for f in ("status", "code_version", "error", "output")
+        if _canon(meta_a.get(f)) != _canon(meta_b.get(f))
+    ]
+    calls_a, order_a = _calls(entries_a)
+    calls_b, order_b = _calls(entries_b)
+    order = _ordered_calls(order_a, order_b)
+    only_a, only_b, changed = [], [], []
+    unchanged = 0
+    fields = (
+        "kind",
+        "effect_kind",
+        "target",
+        "args",
+        "digest",
+        "effect_class",
+        "call_label",
+        "cost_bound",
+        "outcome",
+        "result_labels",
+        "cost",
+        "refusal",
+    )
+    for identity in order:
+        in_a, in_b = identity in calls_a, identity in calls_b
+        if in_a and not in_b:
+            only_a.append(calls_a[identity])
+        elif in_b and not in_a:
+            only_b.append(calls_b[identity])
+        else:
+            a_view, b_view = calls_a[identity], calls_b[identity]
+            diffs = [
+                {"field": f, "a": a_view.get(f), "b": b_view.get(f)}
+                for f in fields
+                if _canon(a_view.get(f)) != _canon(b_view.get(f))
+            ]
+            if diffs:
+                changed.append({"identity": identity, "changes": diffs})
+            else:
+                unchanged += 1
+    identical = not run_changes and not only_a and not only_b and not changed
+    return {
+        "run_a": {"run_id": run_a, "journal": str(journal_a), **meta_a},
+        "run_b": {"run_id": run_b, "journal": str(journal_b), **meta_b},
+        "identical": identical,
+        "run_changes": run_changes,
+        "calls": {"only_in_a": only_a, "only_in_b": only_b, "changed": changed},
+        "summary": {
+            "only_in_a": len(only_a),
+            "only_in_b": len(only_b),
+            "changed": len(changed),
+            "unchanged": unchanged,
+        },
+    }
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    journal_a, journal_b = args.journal, args.journal_b or args.journal
+    out = _diff_runs(args.run_a, args.run_b, journal_a, journal_b)
+
+    def render(o: dict[str, Any]):
+        verdict = "identical" if o["identical"] else "different"
+        print(f"{o['run_a']['run_id']} vs {o['run_b']['run_id']}: {verdict}")
+        for c in o["run_changes"]:
+            print(f"  run {c['field']}: {_short(c['a'], 60)} {_ARROW} {_short(c['b'], 60)}")
+        for view in o["calls"]["only_in_a"]:
+            print(f"  - {_describe_call_view(view)}  (only in {o['run_a']['run_id']})")
+        for view in o["calls"]["only_in_b"]:
+            print(f"  + {_describe_call_view(view)}  (only in {o['run_b']['run_id']})")
+        for item in o["calls"]["changed"]:
+            print(f"  ~ {item['identity']}")
+            for c in item["changes"]:
+                print(
+                    f"      {c['field']}: {_format_call_field(c['field'], c['a'])} {_ARROW} "
+                    f"{_format_call_field(c['field'], c['b'])}"
+                )
+        s = o["summary"]
+        print(
+            f"{s['changed']} changed, {s['only_in_a']} only in {o['run_a']['run_id']}, "
+            f"{s['only_in_b']} only in {o['run_b']['run_id']}, {s['unchanged']} unchanged"
+        )
+
+    _emit(out, args.json, render)
+    return 0 if out["identical"] else 1
+
+
+def _snapshot_inputs(args: argparse.Namespace) -> tuple[str, str]:
+    if len(args.paths) == 2:
+        return args.paths[0], args.paths[1]
+    if len(args.paths) == 1:
+        return args.journal, args.paths[0]
+    raise _UsageError("snapshot takes [JOURNAL] RUN")
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    journal, run = _snapshot_inputs(args)
+    count = _open(journal).snapshot(run, args.out, args.until)
+    out = {
+        "run_id": run,
+        "source": str(journal),
+        "output": args.out,
+        "until": args.until,
+        "entries": count,
+    }
+
+    def render(o: dict[str, Any]):
+        cutoff = f"through {o['until']}" if o["until"] else "whole run"
+        print(f"snapshot {o['run_id']} -> {o['output']} ({o['entries']} entries, {cutoff})")
+
+    _emit(out, args.json, render)
+    return 0
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    from . import devtools
+
+    journal = args.journal if Path(args.journal).is_file() else None
+    if args.status:
+        servers = devtools.list_devtools_servers()
+        _emit(servers, args.json, lambda rows: _render_devtools_servers(rows))
+        return 0
+    if args.stop:
+        stopped = devtools.stop_devtools_server(
+            project=args.project, journal=journal, traces=args.traces, port=args.port
+        )
+        _emit(stopped, args.json, lambda rows: _render_devtools_stopped(rows))
+        return 0 if stopped else 1
+    try:
+        devtools.serve(
+            journal=journal,
+            traces=args.traces,
+            host=args.host,
+            port=args.port,
+            project=args.project,
+        )
+    except OSError as exc:
+        raise _UsageError(str(exc)) from None
+    return 0
+
+
+def _render_devtools_servers(rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        print("No active Jackline devtools servers.")
+        return
+    for row in rows:
+        print(f"{row.get('project', '?'):<20} {row.get('url', '?'):<28} pid={row.get('pid', '?')}")
+
+
+def _render_devtools_stopped(rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        print("No matching Jackline devtools server was running.")
+        return
+    for row in rows:
+        print(f"Stopped Jackline devtools for {row.get('project', '?')} at {row.get('url', '?')}")
 
 
 def cmd_policy_simulate(args: argparse.Namespace) -> int:
@@ -240,6 +585,14 @@ _SAVE_KINDS = {
     "capability": "outside the agent's permissions",
     "policy": "against a data-flow or tool policy rule",
     "approval_required": "that needed a person's approval none was there to give",
+}
+
+_GATEWAY_REFUSALS = {
+    "refused_budget": "budget",
+    "refused_rate": "budget",
+    "refused_unknown_price": "no_price",
+    "refused_unapproved_model": "policy",
+    "refused_burn_rate": "policy",
 }
 
 
@@ -277,6 +630,69 @@ def _saves(journal: str, since_ms: int | None) -> dict[str, Any]:
         runs += 1
         for e in entries:
             kind = e["kind"]
+            if _is_gateway_call(e):
+                args = e.get("args") or {}
+                verdict = str(args.get("verdict") or "")
+                code = _GATEWAY_REFUSALS.get(verdict)
+                if code is not None:
+                    refused[code] = refused.get(code, 0) + 1
+                    target = str(args.get("model") or args.get("endpoint") or "?")
+                    by_target[target] = by_target.get(target, 0) + 1
+                    if code == "budget":
+                        refused_up_to_micros += int(args.get("reserved_micros") or 0)
+                    recent.append(
+                        {
+                            "at_ms": args.get("started_ms") or started,
+                            "run_id": run_id,
+                            "call": _identity(e),
+                            "kind": code,
+                            "what": f"gateway {args.get('endpoint') or 'call'} {target}: {verdict}",
+                        }
+                    )
+                continue
+            if kind == "result":
+                out = e.get("outcome") or {}
+                val = out.get("value") if out.get("status") == "ok" else None
+                if isinstance(val, dict) and val.get("gateway_call"):
+                    detail = val.get("tool_detail")
+                    try:
+                        findings = json.loads(detail) if isinstance(detail, str) and detail else []
+                    except ValueError:
+                        findings = []
+                    for f in findings if isinstance(findings, list) else []:
+                        if not isinstance(f, dict):
+                            continue
+                        approval = f.get("approval")
+                        status = approval.get("status") if isinstance(approval, dict) else None
+                        if status == "denied":
+                            denied += 1
+                            recent.append(
+                                {
+                                    "at_ms": val.get("finished_ms") or started,
+                                    "run_id": run_id,
+                                    "call": f.get("call_id") or "?",
+                                    "kind": "denied",
+                                    "what": f"denied by {approval.get('by') or 'a person'}: "
+                                    + _short(approval.get("reason", ""), 120),
+                                }
+                            )
+                            continue
+                        if not f.get("blocked"):
+                            continue
+                        tool = str(f.get("tool") or "?")
+                        refused["policy"] = refused.get("policy", 0) + 1
+                        by_target[tool] = by_target.get(tool, 0) + 1
+                        recent.append(
+                            {
+                                "at_ms": val.get("finished_ms") or started,
+                                "run_id": run_id,
+                                "call": f.get("call_id") or "?",
+                                "kind": "policy",
+                                "what": f"{tool}: {f.get('rule') or 'policy'}: "
+                                + _short(" ".join(str(f.get("message") or "").split()), 160),
+                            }
+                        )
+                    continue
             if kind == "refused":
                 ref = e.get("refusal", {})
                 code = ref.get("code", "other")
@@ -382,9 +798,9 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
     def render(o):
         print(
-            f"✅ {o['run_id']} replayed offline ({o['status']}), no model or tool calls"
+            f"{_OK} {o['run_id']} replayed offline ({o['status']}), no model or tool calls"
             if o["ok"]
-            else f"❌ {o['run_id']}: {o.get('divergence') or o.get('error')}"
+            else f"{_FAIL} {o['run_id']}: {o.get('divergence') or o.get('error')}"
         )
 
     _emit(out, args.json, render)
@@ -402,7 +818,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     def render(results):
         for r in results:
             print(
-                ("✅ " if r["ok"] else "❌ ")
+                (f"{_OK} " if r["ok"] else f"{_FAIL} ")
                 + r["run_id"]
                 + ("" if r["ok"] else f": {r.get('divergence') or r.get('error')}")
             )
@@ -423,12 +839,74 @@ _NONDETERMINISTIC = {
     ("os", "urandom"): "use run.random() or run.uuid()",
     ("asyncio", "gather"): "use run.gather() so parallel calls replay correctly",
 }
-_UNMEDIATED_MODULES = {"requests", "httpx", "urllib", "aiohttp", "subprocess", "socket"}
+_UNMEDIATED_MODULES = {
+    "requests",
+    "httpx",
+    "urllib",
+    "urllib3",
+    "http",
+    "aiohttp",
+    "subprocess",
+    "socket",
+    "openai",
+    "anthropic",
+    "boto3",
+    "botocore",
+    "google",
+    "cohere",
+    "mistralai",
+    "litellm",
+    "ollama",
+    "groq",
+    "together",
+    "replicate",
+}
+_MODEL_CALL_SUFFIXES = (
+    "messages.create",
+    "chat.completions.create",
+    "responses.create",
+    "generate_content",
+    "generate_content_stream",
+    "interactions.create",
+    "invoke_model",
+)
+_SAFE_URLLIB = {"parse", "error"}
+
+
+def _is_unmediated_call(name: str) -> bool:
+    parts = name.split(".")
+    if parts[0] == "os" and len(parts) >= 2:
+        fn = parts[1]
+        if fn in ("system", "popen", "fork") or fn.startswith(("spawn", "exec")):
+            return True
+    if parts[0] in _UNMEDIATED_MODULES:
+        if parts[0] == "urllib" and len(parts) >= 2 and parts[1] in _SAFE_URLLIB:
+            return False
+        return True
+    return False
 
 
 def _check_file(path: Path) -> list[dict[str, Any]]:
     tree = ast.parse(path.read_text(), filename=str(path))
     findings = []
+    module_aliases: dict[str, str] = {}
+    name_aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    module_aliases[alias.asname] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                if alias.name != "*":
+                    name_aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+
+    def resolve(name: str) -> str:
+        if "." not in name:
+            return name_aliases.get(name, name)
+        parts = name.split(".")
+        parts[0] = module_aliases.get(parts[0], parts[0])
+        return ".".join(parts)
 
     def is_agent(fn: ast.AST) -> bool:
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not fn.args.args:
@@ -444,7 +922,8 @@ def _check_file(path: Path) -> list[dict[str, Any]]:
             if not isinstance(node, ast.Call):
                 continue
             name = ast.unparse(node.func)
-            parts = name.split(".")
+            resolved = resolve(name)
+            parts = resolved.split(".")
             if len(parts) >= 2 and (parts[-2], parts[-1]) in _NONDETERMINISTIC:
                 findings.append(
                     {
@@ -456,7 +935,7 @@ def _check_file(path: Path) -> list[dict[str, Any]]:
                 )
             elif parts[0] == "random" and len(parts) == 2:
                 findings.append({"file": str(path), "line": node.lineno, "call": name, "advice": "use run.random()"})
-            elif parts[0] in _UNMEDIATED_MODULES:
+            elif _is_unmediated_call(resolved):
                 findings.append(
                     {
                         "file": str(path),
@@ -465,7 +944,7 @@ def _check_file(path: Path) -> list[dict[str, Any]]:
                         "advice": "calls the outside world without Jackline (spec N1); wrap it in a @jl.tool",
                     }
                 )
-            elif name.endswith("messages.create"):
+            elif any(resolved.endswith(suffix) for suffix in _MODEL_CALL_SUFFIXES):
                 findings.append(
                     {
                         "file": str(path),
@@ -485,7 +964,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     def render(findings):
         for f in findings:
-            print(f"{f['file']}:{f['line']}: {f['call']} — {f['advice']}")
+            print(f"{f['file']}:{f['line']}: {f['call']} {_DASH} {f['advice']}")
         print(
             f"{len(findings)} finding{'s' if len(findings) != 1 else ''} in {len(files)} file{'s' if len(files) != 1 else ''} (best-effort: this can't see everything)"
         )
@@ -513,6 +992,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("run")
     p.add_argument("call", help="the call's identity, like root#3")
     p.set_defaults(fn=cmd_explain)
+    p = sub.add_parser("diff", help="compare two runs effect by effect")
+    p.add_argument("run_a")
+    p.add_argument("run_b")
+    p.add_argument("--journal-b", help="journal for RUN_B (default: --journal)")
+    p.set_defaults(fn=cmd_diff)
     p = sub.add_parser("replay", help="replay a run offline")
     p.add_argument("agent", help="module:function")
     p.add_argument("run")
@@ -523,6 +1007,19 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("saves", help="what the guardrails stopped: refused calls, denials, duplicates prevented")
     p.add_argument("--since", help="only runs started in the last 7d, 24h, 30m, ...")
     p.set_defaults(fn=cmd_saves)
+    p = sub.add_parser("snapshot", help="cut a run into a test fixture journal")
+    p.add_argument("paths", nargs="+", metavar="[JOURNAL] RUN")
+    p.add_argument("--until", metavar="CALL", help="call identity like root#3 to stop after")
+    p.add_argument("-o", "--out", required=True, help="new journal file to write")
+    p.set_defaults(fn=cmd_snapshot)
+    p = sub.add_parser("ui", help="local trace and journal devtools UI")
+    p.add_argument("--host", default="127.0.0.1", help="bind address (loopback only; default: 127.0.0.1)")
+    p.add_argument("--port", type=int, help="port (default: reuse the project port, or pick a free one in 8011-8100)")
+    p.add_argument("--traces", help="JSONL span file (default: JACKLINE_TRACE_FILE)")
+    p.add_argument("--project", help="project label used to reuse/track ports (default: current directory name)")
+    p.add_argument("--status", action="store_true", help="list active Jackline devtools servers and exit")
+    p.add_argument("--stop", action="store_true", help="stop the matching project's devtools server and exit")
+    p.set_defaults(fn=cmd_ui)
     p = sub.add_parser("policy", help="inspect and simulate policies")
     policy_sub = p.add_subparsers(dest="policy_command", required=True)
     ps = policy_sub.add_parser("simulate", help="re-evaluate a candidate policy over recorded calls")
@@ -535,8 +1032,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         # Opening a journal that doesn't exist would create an empty one.
-        if args.command != "check" and not Path(args.journal).is_file():
-            raise _UsageError(f"no journal at {args.journal} (pass --journal PATH before the command)")
+        if args.command == "snapshot":
+            source, _ = _snapshot_inputs(args)
+            if not Path(source).is_file():
+                raise _UsageError(f"no journal at {source} (pass --journal PATH before the command)")
+        elif args.command not in ("check", "ui"):
+            for journal in dict.fromkeys([args.journal, getattr(args, "journal_b", None)]):
+                if journal and not Path(journal).is_file():
+                    raise _UsageError(f"no journal at {journal} (pass --journal PATH before the command)")
         return args.fn(args)
     except (JacklineError, _UsageError) as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -138,3 +138,88 @@ async def test_saves_counts_a_duplicate_payment_prevented(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["duplicate_actions_prevented"] == 1
     assert main(["--journal", str(db), "saves"]) == 0
     assert "1 irreversible actions not repeated after a crash" in capsys.readouterr().out
+
+
+def test_saves_counts_gateway_refusals_and_blocked_tools(tmp_path, monkeypatch, capsys):
+    entries = [
+        {
+            "kind": "run_started",
+            "seq": 0,
+            "started_at_ms": 1000,
+            "input": {"gateway": True, "scope": "p", "endpoint": "responses"},
+        },
+        {
+            "kind": "intent",
+            "seq": 1,
+            "effect_id": 1,
+            "effect_kind": "gateway_call",
+            "identity": {"task_path": "gateway", "seq": 0},
+            "args": {
+                "scope": "p",
+                "endpoint": "responses",
+                "model": "gpt-test",
+                "verdict": "refused_budget",
+                "reserved_micros": 500,
+                "started_ms": 1000,
+            },
+        },
+        {
+            "kind": "result",
+            "seq": 2,
+            "effect_id": 1,
+            "outcome": {
+                "status": "ok",
+                "value": {"gateway_call": True, "status": 402, "cost_micros": 0, "tool_detail": None},
+            },
+        },
+        {
+            "kind": "intent",
+            "seq": 3,
+            "effect_id": 2,
+            "effect_kind": "gateway_call",
+            "identity": {"task_path": "gateway", "seq": 1},
+            "args": {
+                "scope": "p",
+                "endpoint": "responses",
+                "model": "gpt-test",
+                "verdict": "ok",
+                "started_ms": 1100,
+            },
+        },
+        {
+            "kind": "result",
+            "seq": 4,
+            "effect_id": 2,
+            "outcome": {
+                "status": "ok",
+                "value": {
+                    "gateway_call": True,
+                    "finished_ms": 1200,
+                    "status": 200,
+                    "cost_micros": 60,
+                    "tool_verdict": "blocked_tool",
+                    "tool_detail": json.dumps(
+                        [
+                            {
+                                "call_id": "call_1",
+                                "tool": "refund",
+                                "rule": "requires_trusted",
+                                "message": "needs a trusted context",
+                                "blocked": True,
+                            }
+                        ]
+                    ),
+                },
+            },
+        },
+    ]
+    db = tmp_path / "gw.db"
+    db.write_bytes(b"")
+    monkeypatch.setattr(jl.journal, "runs", lambda journal="jackline.db": ["gw-1"])
+    monkeypatch.setattr(jl.journal, "entries", lambda run_id, journal="jackline.db": entries)
+    assert main(["--journal", str(db), "--json", "saves"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["calls_refused"] == {"budget": 1, "policy": 1}
+    assert out["refused_spend_up_to_usd"] == 0.0005
+    assert out["refused_calls_by_tool"] == {"gpt-test": 1, "refund": 1}
+    assert len(out["recent"]) == 2

@@ -198,11 +198,54 @@ After a crash, `jl.resume` runs the agent again from the start: completed calls 
 
 `await jl.mcp.connect(client, name)` wraps a connected `Client` from `@modelcontextprotocol/sdk` (anything with `listTools()` and `callTool({ name, arguments })`). `server.tool(name, { effect, output })` returns a Jackline tool whose manifest is pinned when granted; if the server changes it, calls are refused with `ManifestChanged`.
 
+## Telemetry
+
+```ts
+jl.telemetry.configure("traces.jsonl"); // or JACKLINE_TRACE_FILE
+await jl.telemetry.span("retrieve", { kind: "RETRIEVER", input: { q: "x" } }, async (span) => {
+  span.output = { docs: [] };
+});
+jl.telemetry.disable();
+```
+
+Runs emit `AGENT` root spans with nested `LLM` and `TOOL` spans, plus custom
+spans. `configure(path, { capturePayloads: false })` or
+`JACKLINE_TRACE_PAYLOADS=0` omits payloads. `recent()` returns in-memory spans.
+
 ## Journals
 
 `jl.journal.memory()` and `jl.journal.open(path)` return a `Journal` you can pass as `journal`. `jl.journal.entries(runId, { journal })` returns a run's entries after checking the hash chain (throwing `JournalTampered` if it's broken), and `jl.journal.runs({ journal })` lists runs. Entries use the shared journal format's own keys (`effect_id`, `cost_bound`, ...).
 
 There is no TypeScript CLI. Journals written from TypeScript are the same format, so inspect them with the Python [`jackline` CLI](../reference/cli.md) or the container image: `jackline --journal runs.db runs`, `show`, `explain`.
+
+## Strict mode
+
+```ts
+await jl.strict(() => jl.start(agent, [], { journal }));
+jl.strict(syncFn, { mode: "warn" });
+```
+
+A best-effort runtime guard against unmediated TCP connections and subprocess
+launches from host code. While `strict(fn)` is active,
+`net.Socket.prototype.connect`, `dgram.Socket.prototype.send`, `dns.lookup`/
+`lookupService`/`resolve*`/`reverse` (and `dns.promises`), global `fetch`,
+`ChildProcess.prototype.spawn` (so `spawn`, `exec`, `execFile`, `fork`) and
+the synchronous `spawnSync`, `execSync` and `execFileSync` exports are patched,
+and `worker_threads.Worker` construction is guarded (so `net.connect`, `http.get`,
+`https`, `fetch`, direct DNS calls and direct worker threads are covered):
+calls outside a Jackline-mediated effect (a tool, model adapter, approver or
+reconciler) throw `jl.UnmediatedCall` in `"refuse"` mode (the default) or emit
+a Node process warning with code `JACKLINE_UNMEDIATED_CALL` in `"warn"` mode.
+Connections, UDP sends, subprocesses and worker threads inside a mediated tool
+or model adapter are allowed, and the original methods are restored when the
+outermost context exits. Async callbacks keep the guard active until their
+promise settles; nested calls share one patch and refuse wins over warn.
+
+A worker created inside a mediated effect doesn't inherit the async context, so
+its own calls aren't guarded unless strict mode is active inside that worker.
+Native code, Unix domain sockets and already-open sockets are not intercepted
+either. Use it as a warning rail alongside `jackline check` and a sandbox, not
+as the only control.
 
 ## Errors
 

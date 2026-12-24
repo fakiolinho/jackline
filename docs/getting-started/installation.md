@@ -3,9 +3,11 @@
 This page covers installing Jackline from a release, from source, or as a container, and checking that it works.
 
 Jackline needs **Python 3.11 or newer**. It has no required Python dependencies.
+The supported runtimes, platforms, deprecation policy and journal compatibility
+rules are on [Versioning and support](../reference/versioning.md).
 
 !!! tip "TypeScript"
-    For Node.js, see [Jackline for TypeScript](../typescript/index.md#install).
+    For Node.js (20 or newer), see [Jackline for TypeScript](../typescript/index.md#install).
 
 ## From a release
 

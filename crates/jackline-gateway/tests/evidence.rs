@@ -153,7 +153,12 @@ fn mixed(path: &Path) -> i64 {
 fn tamper(path: &Path, id: i64) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute(
-        "UPDATE calls SET tls_group = 'X25519MLKEM768', egress = 'pq' WHERE id = ?1",
+        "UPDATE entries
+         SET body = json_set(body,
+             '$.outcome.value.tls_group', 'X25519MLKEM768',
+             '$.outcome.value.egress', 'pq')
+         WHERE kind = 'result'
+           AND CAST(json_extract(body, '$.effect_id') AS INTEGER) = ?1",
         [id],
     )
     .unwrap();
@@ -240,7 +245,7 @@ fn the_export_summarises_and_verifies_a_mixed_window() {
     assert!(runs.iter().all(|r| r["head"]["signature"] == "valid"));
     // r1's head is its last call, whose hash is in the slice.
     let r1 = runs.iter().find(|r| r["run_id"] == "r1").unwrap();
-    assert_eq!(r1["head"]["seq"], 3);
+    assert_eq!(r1["head"]["seq"], 8);
     assert_eq!(r1["head"]["hash"], calls[3]["hash"]);
 
     let md = evidence::render_markdown(&e);

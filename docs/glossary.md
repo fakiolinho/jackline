@@ -16,7 +16,7 @@ A human's decision on one specific call, requested when a policy rule says `othe
 
 ## Approval digest
 
-A hash of the effect (kind, target, arguments), each argument's label, and the call label. A decision applies only to a call with the same digest, so changing an argument or where it came from invalidates the approval.
+A hash of the effect (kind, target, arguments), each argument's label, the call label, the run ID and the capability used. A decision applies only to a call with the same digest, so changing an argument, its provenance, the capability or the run invalidates the approval.
 
 ## Approver
 

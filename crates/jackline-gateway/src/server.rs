@@ -16,6 +16,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::budget::{BudgetStore, Budgets, Exceeded, Reservation};
+use crate::budget_postgres::PostgresBudgets;
 use crate::budget_redis::RedisBudgets;
 use crate::config::{Config, Mode, OnJournalError, PayloadMode, StoreKind};
 use crate::control::{ControlState, KeyInfo};
@@ -90,8 +91,179 @@ pub struct App {
     pub(crate) approvals: Option<Arc<crate::approvals::ApprovalService>>,
     /// Optional OpenTelemetry OTLP/HTTP export.
     pub(crate) otel: Option<Arc<crate::otel::OtelExporter>>,
+    /// Shared secret and limits for signed delegation capability tokens.
+    pub(crate) delegation: Option<DelegationRuntime>,
+    /// Per-token budget usage and parent hold for delegated capabilities.
+    pub(crate) delegation_ledger: Arc<DelegationLedger>,
     run_counter: AtomicU64,
     redactor: Redactor,
+}
+
+#[derive(Clone)]
+pub(crate) struct DelegationRuntime {
+    pub secret: Vec<u8>,
+    pub ttl_seconds: u64,
+    pub max_token_bytes: usize,
+    pub receipt_ttl_seconds: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct DelegationLedger {
+    states: Mutex<HashMap<String, TokenBudgetState>>,
+}
+
+struct TokenBudgetState {
+    budget: crate::federation::DelegationBudget,
+    spent_usd: u64,
+    reserved_usd: u64,
+    spent_tokens: u64,
+    reserved_tokens: u64,
+    steps: u64,
+    completed: bool,
+    parent_hold: Option<Reservation>,
+}
+
+pub(crate) enum DelegationError {
+    Completed,
+    Budget(Exceeded),
+}
+
+pub(crate) struct DelegationReservation {
+    ledger: Arc<DelegationLedger>,
+    token_id: String,
+    usd: u64,
+    tokens: u64,
+    settled: bool,
+}
+
+impl DelegationReservation {
+    pub fn reserved_tokens(&self) -> u64 {
+        self.tokens
+    }
+
+    pub fn settle(mut self, actual_usd: u64, actual_tokens: Option<u64>) {
+        self.settled = true;
+        self.ledger.settle(
+            &self.token_id,
+            self.usd,
+            self.tokens,
+            actual_usd,
+            actual_tokens.unwrap_or(self.tokens),
+        );
+    }
+}
+
+impl Drop for DelegationReservation {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.ledger
+                .settle(&self.token_id, self.usd, self.tokens, 0, 0);
+        }
+    }
+}
+
+impl DelegationLedger {
+    fn reserve(
+        self: &Arc<Self>,
+        token: &crate::federation::DelegationToken,
+        usd: u64,
+        tokens: u64,
+        now_ms: u64,
+    ) -> Result<Option<DelegationReservation>, DelegationError> {
+        let Some(budget) = &token.budget else {
+            return Ok(None);
+        };
+        if let Some(seconds) = budget.seconds {
+            let deadline = token
+                .issued_at_ms
+                .saturating_add(seconds.saturating_mul(1000));
+            if now_ms > deadline {
+                return Err(DelegationError::Budget(Exceeded {
+                    scope: format!("capability:{}", token.id),
+                    rule: "delegation".into(),
+                    limit: "seconds",
+                    limit_value: seconds,
+                    would_be: now_ms.saturating_sub(token.issued_at_ms) / 1000,
+                }));
+            }
+        }
+        let mut states = self.states.lock().expect("delegation ledger lock");
+        let state = states
+            .entry(token.id.clone())
+            .or_insert_with(|| TokenBudgetState {
+                budget: budget.clone(),
+                spent_usd: 0,
+                reserved_usd: 0,
+                spent_tokens: 0,
+                reserved_tokens: 0,
+                steps: 0,
+                completed: false,
+                parent_hold: None,
+            });
+        if state.completed {
+            return Err(DelegationError::Completed);
+        }
+        let over = |limit: &'static str, value: u64, would_be: u64| {
+            DelegationError::Budget(Exceeded {
+                scope: format!("capability:{}", token.id),
+                rule: "delegation".into(),
+                limit,
+                limit_value: value,
+                would_be,
+            })
+        };
+        if let Some(limit) = state.budget.usd_micros {
+            let would_be = state
+                .spent_usd
+                .saturating_add(state.reserved_usd)
+                .saturating_add(usd);
+            if would_be > limit {
+                return Err(over("usd", limit, would_be));
+            }
+        }
+        if let Some(limit) = state.budget.tokens {
+            let would_be = state
+                .spent_tokens
+                .saturating_add(state.reserved_tokens)
+                .saturating_add(tokens);
+            if would_be > limit {
+                return Err(over("tokens", limit, would_be));
+            }
+        }
+        if let Some(limit) = state.budget.steps {
+            let would_be = state.steps.saturating_add(1);
+            if would_be > limit {
+                return Err(over("steps", limit, would_be));
+            }
+        }
+        state.reserved_usd = state.reserved_usd.saturating_add(usd);
+        state.reserved_tokens = state.reserved_tokens.saturating_add(tokens);
+        state.steps = state.steps.saturating_add(1);
+        Ok(Some(DelegationReservation {
+            ledger: self.clone(),
+            token_id: token.id.clone(),
+            usd,
+            tokens,
+            settled: false,
+        }))
+    }
+
+    fn settle(
+        &self,
+        token_id: &str,
+        reserved_usd: u64,
+        reserved_tokens: u64,
+        actual_usd: u64,
+        actual_tokens: u64,
+    ) {
+        let mut states = self.states.lock().expect("delegation ledger lock");
+        if let Some(state) = states.get_mut(token_id) {
+            state.reserved_usd = state.reserved_usd.saturating_sub(reserved_usd);
+            state.reserved_tokens = state.reserved_tokens.saturating_sub(reserved_tokens);
+            state.spent_usd = state.spent_usd.saturating_add(actual_usd);
+            state.spent_tokens = state.spent_tokens.saturating_add(actual_tokens);
+        }
+    }
 }
 
 fn key_id_for(hash: &blake3::Hash) -> String {
@@ -199,7 +371,15 @@ impl App {
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
             .map(|k| blake3::hash(k.as_bytes()));
-        Self::build(config, upstream_key, anthropic_key, gateway_keys, admin_key).await
+        Self::build(
+            config,
+            upstream_key,
+            anthropic_key,
+            gateway_keys,
+            admin_key,
+            None,
+        )
+        .await
     }
 
     /// Like `new`, with the provider key and the gateway keys passed in.
@@ -227,6 +407,7 @@ impl App {
             upstream_key.to_string(),
             anthropic_key.map(str::to_string),
             keys,
+            None,
             None,
         )
         .await
@@ -259,16 +440,19 @@ impl App {
             anthropic_key.map(str::to_string),
             keys,
             Some(blake3::hash(admin_key.as_bytes())),
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn build(
         config: Config,
         upstream_key: String,
         anthropic_key: Option<String>,
         gateway_keys: HashMap<blake3::Hash, KeyScope>,
         admin_key: Option<blake3::Hash>,
+        delegation_secret: Option<String>,
     ) -> anyhow::Result<Arc<Self>> {
         // Load the tokenizers in the background, so the first call that
         // needs one doesn't wait half a second for it.
@@ -329,18 +513,31 @@ impl App {
                     &config.budget_store.key_prefix,
                 )
                 .await?;
-                // Redis keeps the counters; only what this gateway left
-                // reserved when it stopped needs settling, at its reservation.
-                for call in &closed {
-                    if let Ok(scope) = Scope::parse(&call.scope) {
-                        let r =
-                            redis.reservation_for(&scope, call.started_ms, call.reserved_micros);
-                        redis.settle(&r, call.reserved_micros).await?;
-                    }
-                }
                 BudgetStore::Redis(redis)
             }
+            StoreKind::Postgres => {
+                let env = &config.budget_store.url_env;
+                let url = std::env::var(env).map_err(|_| {
+                    anyhow::anyhow!("budget_store is postgres, but {env} isn't set")
+                })?;
+                let postgres = PostgresBudgets::connect(
+                    config.budgets.clone(),
+                    &url,
+                    &config.budget_store.key_prefix,
+                )
+                .await?;
+                BudgetStore::Postgres(postgres)
+            }
         };
+        // A shared store keeps the counters; only what this gateway left
+        // reserved when it stopped needs settling, at its reservation.
+        for call in &closed {
+            if let Ok(scope) = Scope::parse(&call.scope) {
+                budgets
+                    .settle_crashed(&scope, call.started_ms, call.reserved_micros)
+                    .await?;
+            }
+        }
         let controls = ControlState::load(&journal, now, config.tripwires.window_ms())?;
         let known_keys: Vec<KeyInfo> = if config.auth.disabled {
             vec![KeyInfo {
@@ -396,6 +593,26 @@ impl App {
             admin_key.is_some(),
         )?;
         let otel = crate::otel::exporter_from_config(&config.otel)?;
+        let delegation = match &config.delegation {
+            Some(d) => {
+                let secret = match delegation_secret {
+                    Some(s) => s,
+                    None => std::env::var(&d.secret_env).map_err(|_| {
+                        anyhow::anyhow!("delegation is configured, but {} isn't set", d.secret_env)
+                    })?,
+                };
+                if secret.is_empty() {
+                    anyhow::bail!("delegation secret is empty");
+                }
+                Some(DelegationRuntime {
+                    secret: secret.into_bytes(),
+                    ttl_seconds: d.token_ttl_seconds,
+                    max_token_bytes: d.max_token_bytes,
+                    receipt_ttl_seconds: d.receipt_ttl_seconds,
+                })
+            }
+            None => None,
+        };
         Ok(Arc::new(App {
             metrics: Metrics::default(),
             egress,
@@ -417,6 +634,8 @@ impl App {
             brake_results: Mutex::new(Vec::new()),
             approvals,
             otel,
+            delegation,
+            delegation_ledger: Arc::new(DelegationLedger::default()),
             run_counter: AtomicU64::new(0),
             redactor: Redactor::new(&config.redaction)?,
             config,
@@ -518,7 +737,70 @@ impl App {
             .map(str::trim)
             .filter(|k| !k.is_empty())
             .map(|k| blake3::hash(k.as_bytes()));
-        Self::build(config, upstream_key.to_string(), None, map, admin).await
+        Self::build(config, upstream_key.to_string(), None, map, admin, None).await
+    }
+
+    /// Like `with_scoped_keys`, with a delegation signing secret for tests and
+    /// embedders that don't load it from the environment.
+    pub async fn with_scoped_keys_and_delegation(
+        config: Config,
+        upstream_key: &str,
+        keys: &[(&str, Option<&str>, Option<&str>)],
+        delegation_secret: &str,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mut map = HashMap::new();
+        for (k, scope, run) in keys {
+            let hash = blake3::hash(k.as_bytes());
+            map.insert(
+                hash,
+                KeyScope {
+                    key_id: key_id_for(&hash),
+                    scope: scope.map(Scope::parse).transpose()?,
+                    run: run.map(str::to_string),
+                },
+            );
+        }
+        Self::build(
+            config,
+            upstream_key.to_string(),
+            None,
+            map,
+            None,
+            Some(delegation_secret.to_string()),
+        )
+        .await
+    }
+
+    /// Like `with_scoped_keys_and_delegation`, with an admin key too.
+    pub async fn with_scoped_keys_admin_and_delegation(
+        config: Config,
+        upstream_key: &str,
+        keys: &[(&str, Option<&str>, Option<&str>)],
+        admin_key: &str,
+        delegation_secret: &str,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mut map = HashMap::new();
+        for (k, scope, run) in keys {
+            let hash = blake3::hash(k.as_bytes());
+            map.insert(
+                hash,
+                KeyScope {
+                    key_id: key_id_for(&hash),
+                    scope: scope.map(Scope::parse).transpose()?,
+                    run: run.map(str::to_string),
+                },
+            );
+        }
+        let admin = Some(blake3::hash(admin_key.as_bytes()));
+        Self::build(
+            config,
+            upstream_key.to_string(),
+            None,
+            map,
+            admin,
+            Some(delegation_secret.to_string()),
+        )
+        .await
     }
 
     /// Freeze the gateway and persist it in the journal.
@@ -763,6 +1045,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .route("/jackline/v1/endorse", axum::routing::post(endorse))
+        .route("/jackline/v1/delegate", axum::routing::post(delegate))
+        .route(
+            "/jackline/v1/delegation/{id}/complete",
+            axum::routing::post(complete_delegation),
+        )
+        .route(
+            "/jackline/v1/admin/receipts",
+            axum::routing::post(admin_issue_receipt),
+        )
         .route("/jackline/v1/budget", get(budget_left))
         .route("/jackline/v1/admin/status", get(admin_status))
         .route(
@@ -1171,19 +1462,17 @@ async fn endorse(State(app): State<Arc<App>>, req: Request) -> Response {
             Value::Null,
         );
     };
-    if let BudgetStore::Redis(r) = &app.budgets {
-        if let Err(e) = r.add_to_run(run, "endorsed", &ids).await {
-            return api_error(
-                endpoint,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "jackline_budget_store_unavailable",
-                "budget_store_unavailable",
-                &format!(
-                    "Jackline gateway: the endorsement couldn't be shared with other gateways: {e}"
-                ),
-                Value::Null,
-            );
-        }
+    if let Err(e) = app.budgets.add_to_run(run, "endorsed", &ids).await {
+        return api_error(
+            endpoint,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_budget_store_unavailable",
+            "budget_store_unavailable",
+            &format!(
+                "Jackline gateway: the endorsement couldn't be shared with other gateways: {e}"
+            ),
+            Value::Null,
+        );
     }
     match app.journal.endorse(run, &ids, now_ms()) {
         Ok(n) => crate::json_response(json!({"run_id": run, "endorsed": n})).into_response(),
@@ -1196,6 +1485,759 @@ async fn endorse(State(app): State<Arc<App>>, req: Request) -> Response {
             Value::Null,
         ),
     }
+}
+
+/// `POST /jackline/v1/delegate`: mint a signed, attenuated capability token
+/// for another agent or service. A caller may present its own capability in
+/// `X-Jackline-Capability` to further narrow it; a gateway key can mint from
+/// its own scope.
+async fn delegate(State(app): State<Arc<App>>, req: Request) -> Response {
+    let endpoint = Endpoint::Other;
+    let headers = req.headers().clone();
+    let Some(key) = app.key_scope(&headers) else {
+        return api_error(
+            endpoint,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "invalid_api_key",
+            "Jackline gateway: missing or unknown gateway key.",
+            Value::Null,
+        );
+    };
+    let Some(runtime) = app.delegation.clone() else {
+        return api_error(
+            endpoint,
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "delegation_disabled",
+            "Jackline gateway: delegation is not configured.",
+            Value::Null,
+        );
+    };
+    let now = now_ms();
+    let parent = match parse_capability(&app, &headers, endpoint, now) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                "Jackline gateway: delegation request body is too large.",
+                Value::Null,
+            )
+        }
+    };
+    let v: Value =
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(v) if v.is_object() => v,
+            _ => return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                "Jackline gateway: send a JSON object describing the delegated scope and agent.",
+                Value::Null,
+            ),
+        };
+
+    let requested_scope = match v.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match Scope::parse(s.as_str()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_scope",
+                    &format!("Jackline gateway: bad delegated scope: {e}"),
+                    Value::Null,
+                )
+            }
+        },
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                "Jackline gateway: delegated scope must be a string.",
+                Value::Null,
+            )
+        }
+    };
+    let parent_scope = match &parent {
+        Some(p) => match p.scope() {
+            Ok(s) => Some(s),
+            Err(e) => return capability_error(endpoint, "invalid_capability", e.to_string()),
+        },
+        None => None,
+    };
+    let scope = match (requested_scope, parent_scope.as_ref(), key.scope.as_ref()) {
+        (Some(s), Some(parent_scope), _) if !crate::federation::scope_within(&s, parent_scope) => {
+            return capability_error(
+                endpoint,
+                "capability_scope",
+                "the delegated scope isn't inside the parent capability's scope.".into(),
+            )
+        }
+        (Some(s), _, Some(key_scope)) if !crate::federation::scope_within(&s, key_scope) => {
+            return capability_error(
+                endpoint,
+                "scope_outside_key",
+                "the delegated scope isn't inside this key's scope.".into(),
+            )
+        }
+        (Some(s), _, _) => s,
+        (None, Some(s), _) => s.clone(),
+        (None, None, Some(s)) => s.clone(),
+        (None, None, None) => Scope::default_scope(),
+    };
+    let subject = match v.get("agent").or_else(|| v.get("subject")) {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                "Jackline gateway: delegation needs an agent name in `agent`.",
+                Value::Null,
+            )
+        }
+    };
+    let header_agent = match header(&headers, "x-jackline-agent") {
+        Some(s)
+            if s.len() <= crate::federation::MAX_IDENTITY_LEN
+                && !s.chars().any(char::is_control) =>
+        {
+            Some(s.to_string())
+        }
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_agent",
+                "Jackline gateway: X-Jackline-Agent must be at most 256 characters.",
+                Value::Null,
+            )
+        }
+        None => None,
+    };
+    let issuer = match &parent {
+        Some(p) => p.subject.clone(),
+        None => match json_optional_str(&v, "caller", crate::federation::MAX_IDENTITY_LEN) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                match json_optional_str(&v, "issuer", crate::federation::MAX_IDENTITY_LEN) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => header_agent.unwrap_or_else(|| key.key_id.clone()),
+                    Err(e) => {
+                        return api_error(
+                            endpoint,
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            "invalid_delegation",
+                            &format!("Jackline gateway: {e}."),
+                            Value::Null,
+                        )
+                    }
+                }
+            }
+            Err(e) => {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_delegation",
+                    &format!("Jackline gateway: {e}."),
+                    Value::Null,
+                )
+            }
+        },
+    };
+    let run = match json_optional_str(&v, "run", crate::federation::MAX_IDENTITY_LEN) {
+        Ok(s) => s,
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_run",
+                &format!("Jackline gateway: {e}."),
+                Value::Null,
+            )
+        }
+    };
+    let header_run = match header(&headers, "x-jackline-run") {
+        Some(s) if s.len() <= 256 && !s.chars().any(char::is_control) => Some(s.to_string()),
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_run",
+                "Jackline gateway: X-Jackline-Run must be at most 256 characters.",
+                Value::Null,
+            )
+        }
+        None => None,
+    };
+    let parent_run = match json_optional_str(&v, "parent_run", crate::federation::MAX_IDENTITY_LEN)
+    {
+        Ok(Some(s)) => Some(s),
+        Ok(None) => header_run.or_else(|| key.run.clone()).or_else(|| {
+            parent
+                .as_ref()
+                .and_then(|p| p.run.clone().or_else(|| p.parent_run.clone()))
+        }),
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_parent_run",
+                &format!("Jackline gateway: {e}."),
+                Value::Null,
+            )
+        }
+    };
+    let labels = match v.get("labels") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                let Some(label) = item.as_str() else {
+                    return api_error(
+                        endpoint,
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_delegation",
+                        "Jackline gateway: capability labels must be strings.",
+                        Value::Null,
+                    );
+                };
+                if label.is_empty()
+                    || label.len() > crate::federation::MAX_LABEL_LEN
+                    || label.chars().any(char::is_control)
+                {
+                    return api_error(
+                        endpoint,
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_delegation",
+                        "Jackline gateway: capability labels must be non-empty and at most 128 characters.",
+                        Value::Null,
+                    );
+                }
+                out.push(label.to_string());
+            }
+            out.sort();
+            out.dedup();
+            out
+        }
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                "Jackline gateway: capability labels must be an array.",
+                Value::Null,
+            )
+        }
+    };
+    let budget = match v.get("budget") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(b)) => {
+            let usd_micros =
+                match b.get("usd") {
+                    None | Some(Value::Null) => None,
+                    Some(n) => match n.as_f64() {
+                        Some(usd) if usd.is_finite() && usd > 0.0 => {
+                            Some((usd * 1_000_000.0).round() as u64)
+                        }
+                        _ => return api_error(
+                            endpoint,
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            "invalid_delegation",
+                            "Jackline gateway: capability budget usd must be a positive number.",
+                            Value::Null,
+                        ),
+                    },
+                };
+            let int = |key: &str| -> Result<Option<u64>, Response> {
+                match b.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(n) => match n.as_u64() {
+                        Some(v) if v > 0 => Ok(Some(v)),
+                        _ => Err(api_error(
+                            endpoint,
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            "invalid_delegation",
+                            &format!("Jackline gateway: capability budget {key} must be a positive integer."),
+                            Value::Null,
+                        )),
+                    },
+                }
+            };
+            let tokens = match int("tokens") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let steps = match int("steps") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let seconds = match int("seconds") {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let budget = crate::federation::DelegationBudget {
+                usd_micros,
+                tokens,
+                steps,
+                seconds,
+            };
+            if let Err(e) = budget.validate() {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_delegation",
+                    &format!("Jackline gateway: {e}."),
+                    Value::Null,
+                );
+            }
+            Some(budget)
+        }
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                "Jackline gateway: capability budget must be an object.",
+                Value::Null,
+            )
+        }
+    };
+    let ttl_seconds = match v.get("ttl_seconds") {
+        None | Some(Value::Null) => runtime.ttl_seconds,
+        Some(n) => match n.as_u64() {
+            Some(n) if n > 0 && n <= runtime.ttl_seconds => n,
+            _ => {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_delegation",
+                    &format!(
+                        "Jackline gateway: ttl_seconds must be between 1 and {}.",
+                        runtime.ttl_seconds
+                    ),
+                    Value::Null,
+                )
+            }
+        },
+    };
+    let nonce = app.run_counter.fetch_add(1, Ordering::Relaxed);
+    let id = format!(
+        "cap-{}",
+        &blake3::hash(format!("{}:{}:{}", now, std::process::id(), nonce).as_bytes()).to_hex()
+            [..20]
+    );
+    let span_id = match json_optional_str(&v, "span_id", crate::federation::MAX_IDENTITY_LEN) {
+        Ok(Some(s)) => s,
+        Ok(None) => format!("span-{}", &id[3..]),
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_delegation",
+                &format!("Jackline gateway: {e}."),
+                Value::Null,
+            )
+        }
+    };
+    let mut token = crate::federation::DelegationToken {
+        version: 1,
+        id,
+        scope: scope.as_string(),
+        run,
+        issuer,
+        subject,
+        parent_run,
+        span_id,
+        labels,
+        budget,
+        issued_at_ms: now,
+        expires_at_ms: now.saturating_add(ttl_seconds.saturating_mul(1000)),
+    };
+    if let Some(parent) = &parent {
+        token.expires_at_ms = token.expires_at_ms.min(parent.expires_at_ms);
+        match crate::federation::attenuate(parent, token) {
+            Ok(t) => token = t,
+            Err(e) => {
+                return capability_error(
+                    endpoint,
+                    "capability_attenuation",
+                    format!("can't delegate this capability: {e}"),
+                )
+            }
+        }
+    } else if let Err(e) = token.validate() {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_delegation",
+            &format!("Jackline gateway: {e}."),
+            Value::Null,
+        );
+    }
+    let mut parent_hold = None;
+    if let Some(budget) = &token.budget {
+        if let Some(usd_micros) = budget.usd_micros {
+            let parent_scope = key.scope.clone().unwrap_or_else(|| scope.clone());
+            match app
+                .budgets
+                .reserve(&parent_scope, usd_micros, now, false)
+                .await
+            {
+                Ok((reservation, None)) => {
+                    if !reservation.money.is_empty() {
+                        parent_hold = Some(reservation);
+                    }
+                }
+                Ok((_, Some(e))) => {
+                    return api_error(
+                        endpoint,
+                        StatusCode::PAYMENT_REQUIRED,
+                        "jackline_budget_exceeded",
+                        "budget_exceeded",
+                        &format!("Jackline gateway: {}", e.describe()),
+                        json!({"exceeded": exceeded_json(&e)}),
+                    )
+                }
+                Err(e) => {
+                    return api_error(
+                        endpoint,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "jackline_budget_store_unavailable",
+                        "budget_store_unavailable",
+                        &format!("Jackline gateway: the budget store can't be reached: {e}"),
+                        Value::Null,
+                    )
+                }
+            }
+        }
+        app.delegation_ledger
+            .states
+            .lock()
+            .expect("delegation ledger lock")
+            .insert(
+                token.id.clone(),
+                TokenBudgetState {
+                    budget: budget.clone(),
+                    spent_usd: 0,
+                    reserved_usd: 0,
+                    spent_tokens: 0,
+                    reserved_tokens: 0,
+                    steps: 0,
+                    completed: false,
+                    parent_hold,
+                },
+            );
+    }
+    let wire = match crate::federation::sign_token(&runtime.secret, &token) {
+        Ok(w) => w,
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "signing_failed",
+                &format!("Jackline gateway: can't sign capability: {e}"),
+                Value::Null,
+            )
+        }
+    };
+    crate::json_response(json!({
+        "token": wire,
+        "id": token.id,
+        "scope": token.scope,
+        "run": token.run,
+        "issuer": token.issuer,
+        "subject": token.subject,
+        "parent_run": token.parent_run,
+        "span_id": token.span_id,
+        "labels": token.labels,
+        "budget": token.budget,
+        "issued_at_ms": token.issued_at_ms,
+        "expires_at_ms": token.expires_at_ms,
+    }))
+    .into_response()
+}
+
+/// `POST /jackline/v1/delegation/{id}/complete`: mark a delegated capability
+/// finished and settle its parent budget hold at the child's actual spend,
+/// releasing unused headroom.
+async fn complete_delegation(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let endpoint = Endpoint::Other;
+    if app.key_scope(req.headers()).is_none() {
+        return api_error(
+            endpoint,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "invalid_api_key",
+            "Jackline gateway: missing or unknown gateway key.",
+            Value::Null,
+        );
+    }
+    let hold_and_spend = {
+        let mut states = app
+            .delegation_ledger
+            .states
+            .lock()
+            .expect("delegation ledger lock");
+        let Some(state) = states.get_mut(&id) else {
+            return api_error(
+                endpoint,
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "capability_not_found",
+                "Jackline gateway: no delegated capability with that id is active here.",
+                Value::Null,
+            );
+        };
+        if state.completed {
+            return api_error(
+                endpoint,
+                StatusCode::CONFLICT,
+                "invalid_request_error",
+                "capability_completed",
+                "Jackline gateway: this capability was already completed.",
+                Value::Null,
+            );
+        }
+        state.completed = true;
+        let cap = state.budget.usd_micros.unwrap_or(0);
+        (
+            state.parent_hold.take(),
+            state.spent_usd,
+            state.spent_tokens,
+            state.steps,
+            cap.saturating_sub(state.spent_usd),
+        )
+    };
+    let (hold, spent_usd, spent_tokens, steps, released_usd) = hold_and_spend;
+    if let Some(hold) = hold {
+        app.budgets.settle(&hold, spent_usd);
+    }
+    crate::json_response(json!({
+        "id": id,
+        "completed": true,
+        "spent_usd_micros": spent_usd,
+        "spent_tokens": spent_tokens,
+        "steps": steps,
+        "released_usd_micros": released_usd,
+    }))
+    .into_response()
+}
+
+/// `POST /jackline/v1/admin/receipts`: a trusted tool service (or an operator
+/// with the admin key) signs a completion receipt that downstream gateways can
+/// require before a follow-up tool call.
+async fn admin_issue_receipt(State(app): State<Arc<App>>, req: Request) -> Response {
+    let endpoint = Endpoint::Other;
+    let headers = req.headers().clone();
+    if let Err(resp) = app.admin_authorized(&headers) {
+        return resp;
+    }
+    let Some(runtime) = app.delegation.clone() else {
+        return api_error(
+            endpoint,
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "delegation_disabled",
+            "Jackline gateway: delegation is not configured.",
+            Value::Null,
+        );
+    };
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_receipt",
+                "Jackline gateway: receipt request body is too large.",
+                Value::Null,
+            )
+        }
+    };
+    let v: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_receipt",
+                "Jackline gateway: send a JSON object with tool and run_id.",
+                Value::Null,
+            )
+        }
+    };
+    let tool = match v.get("tool").and_then(Value::as_str) {
+        Some(t)
+            if !t.is_empty()
+                && t.len() <= 128
+                && !t.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+        {
+            t.to_string()
+        }
+        _ => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_receipt",
+                "Jackline gateway: receipt needs a valid tool name.",
+                Value::Null,
+            )
+        }
+    };
+    let run_id = match json_optional_str(&v, "run_id", crate::federation::MAX_IDENTITY_LEN) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_receipt",
+                "Jackline gateway: receipt needs a run_id.",
+                Value::Null,
+            )
+        }
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_receipt",
+                &format!("Jackline gateway: {e}."),
+                Value::Null,
+            )
+        }
+    };
+    let correlation_id =
+        match json_optional_str(&v, "correlation_id", crate::federation::MAX_IDENTITY_LEN) {
+            Ok(Some(c)) => c,
+            Ok(None) => run_id.clone(),
+            Err(e) => {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_receipt",
+                    &format!("Jackline gateway: {e}."),
+                    Value::Null,
+                )
+            }
+        };
+    let issuer = match json_optional_str(&v, "issuer", crate::federation::MAX_IDENTITY_LEN) {
+        Ok(Some(i)) => i,
+        Ok(None) => header(&headers, "x-jackline-agent")
+            .filter(|s| s.len() <= crate::federation::MAX_IDENTITY_LEN)
+            .unwrap_or("admin")
+            .to_string(),
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_receipt",
+                &format!("Jackline gateway: {e}."),
+                Value::Null,
+            )
+        }
+    };
+    let ttl_seconds = match v.get("ttl_seconds") {
+        None | Some(Value::Null) => runtime.receipt_ttl_seconds,
+        Some(n) => match n.as_u64() {
+            Some(n) if n > 0 && n <= runtime.receipt_ttl_seconds => n,
+            _ => {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_receipt",
+                    &format!(
+                        "Jackline gateway: ttl_seconds must be between 1 and {}.",
+                        runtime.receipt_ttl_seconds
+                    ),
+                    Value::Null,
+                )
+            }
+        },
+    };
+    let now = now_ms();
+    let nonce = app.run_counter.fetch_add(1, Ordering::Relaxed);
+    let id = format!(
+        "rcpt-{}",
+        &blake3::hash(format!("{}:{}:{}", now, std::process::id(), nonce).as_bytes()).to_hex()
+            [..20]
+    );
+    let receipt = crate::federation::Receipt {
+        version: 1,
+        id,
+        tool,
+        run_id,
+        correlation_id,
+        issuer,
+        completed_at_ms: now,
+        expires_at_ms: now.saturating_add(ttl_seconds.saturating_mul(1000)),
+    };
+    let wire = match crate::federation::sign_receipt(&runtime.secret, &receipt) {
+        Ok(w) => w,
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "signing_failed",
+                &format!("Jackline gateway: can't sign receipt: {e}"),
+                Value::Null,
+            )
+        }
+    };
+    crate::json_response(json!({
+        "token": wire,
+        "id": receipt.id,
+        "tool": receipt.tool,
+        "run_id": receipt.run_id,
+        "correlation_id": receipt.correlation_id,
+        "issuer": receipt.issuer,
+        "completed_at_ms": receipt.completed_at_ms,
+        "expires_at_ms": receipt.expires_at_ms,
+    }))
+    .into_response()
 }
 
 /// `GET /jackline/v1/budget?scope=...&run=...`: what the scope path (and the
@@ -1345,6 +2387,78 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
+fn capability_error(endpoint: Endpoint, code: &str, message: String) -> Response {
+    api_error(
+        endpoint,
+        StatusCode::FORBIDDEN,
+        "permission_error",
+        code,
+        &format!("Jackline gateway: {message}"),
+        Value::Null,
+    )
+}
+
+/// Parse and verify a signed delegation capability header, if one was sent.
+fn parse_capability(
+    app: &App,
+    headers: &HeaderMap,
+    endpoint: Endpoint,
+    now_ms: u64,
+) -> Result<Option<crate::federation::DelegationToken>, Response> {
+    let Some(raw) = header(headers, crate::federation::CAPABILITY_HEADER) else {
+        return Ok(None);
+    };
+    let Some(runtime) = &app.delegation else {
+        return Err(capability_error(
+            endpoint,
+            "delegation_disabled",
+            "this gateway has no [delegation] secret configured, so capabilities are disabled."
+                .into(),
+        ));
+    };
+    if raw.len() > runtime.max_token_bytes {
+        return Err(capability_error(
+            endpoint,
+            "invalid_capability",
+            "the capability header is too large.".into(),
+        ));
+    }
+    let token = crate::federation::verify_token(&runtime.secret, raw).map_err(|e| {
+        capability_error(
+            endpoint,
+            "invalid_capability",
+            format!("invalid capability: {e}"),
+        )
+    })?;
+    crate::federation::verify_time(&token, now_ms).map_err(|e| {
+        capability_error(
+            endpoint,
+            "expired_capability",
+            format!("capability rejected: {e}"),
+        )
+    })?;
+    Ok(Some(token))
+}
+
+/// Read a bounded optional string from a JSON object.
+fn json_optional_str(v: &Value, field: &str, max: usize) -> Result<Option<String>, String> {
+    match v.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            if s.len() > max || s.chars().any(char::is_control) {
+                Err(format!(
+                    "capability {field} is too long or contains control characters"
+                ))
+            } else if s.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s.clone()))
+            }
+        }
+        Some(_) => Err(format!("capability {field} must be a string")),
+    }
+}
+
 const HOP_BY_HOP: &[&str] = &[
     "host",
     "authorization",
@@ -1451,6 +2565,10 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     };
     let t0 = Instant::now();
     let started_ms = now_ms();
+    let capability = match parse_capability(&app, &parts.headers, endpoint, started_ms) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
 
     let asked = match header(&parts.headers, "x-jackline-scope").map(Scope::parse) {
         None => None,
@@ -1480,8 +2598,25 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             )
         }
     };
-    let run_id = match header(&parts.headers, "x-jackline-run") {
-        Some(r) if r.len() <= 256 && !r.chars().any(char::is_control) => r.to_string(),
+    if let Some(cap) = &capability {
+        let cap_scope = match cap.scope() {
+            Ok(s) => s,
+            Err(e) => return capability_error(endpoint, "invalid_capability", e.to_string()),
+        };
+        if !crate::federation::scope_within(&scope, &cap_scope) {
+            return capability_error(
+                endpoint,
+                "scope_outside_capability",
+                format!(
+                    "this capability is limited to {}, and {} isn't inside it.",
+                    cap_scope.as_string(),
+                    scope.as_string()
+                ),
+            );
+        }
+    }
+    let header_run = match header(&parts.headers, "x-jackline-run") {
+        Some(r) if r.len() <= 256 && !r.chars().any(char::is_control) => Some(r.to_string()),
         Some(_) => {
             return api_error(
                 endpoint,
@@ -1492,11 +2627,87 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 Value::Null,
             )
         }
-        None => key.run.clone().unwrap_or_else(|| app.new_run_id()),
+        None => None,
     };
+    // A capability with a bound run forces that run; a header/key that
+    // contradicts it is refused rather than silently changing the target.
+    let run_id = match (&capability, &header_run, &key.run) {
+        (Some(cap), _, _) if cap.run.is_some() => {
+            let bound = cap.run.clone().unwrap_or_default();
+            if header_run.as_ref().is_some_and(|r| r != &bound)
+                || key.run.as_ref().is_some_and(|r| r != &bound)
+            {
+                return capability_error(
+                    endpoint,
+                    "capability_run_mismatch",
+                    "this capability is bound to a different run id.".into(),
+                );
+            }
+            bound
+        }
+        (_, Some(r), _) => r.clone(),
+        (_, None, Some(r)) => r.clone(),
+        _ => app.new_run_id(),
+    };
+    let correlation_header = match header(&parts.headers, "x-jackline-correlation-id") {
+        Some(c) if c.len() <= 256 && !c.chars().any(char::is_control) => Some(c.to_string()),
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_correlation",
+                "Jackline gateway: X-Jackline-Correlation-Id must be at most 256 characters.",
+                Value::Null,
+            )
+        }
+        None => None,
+    };
+    let correlation_id = correlation_header.clone().unwrap_or_else(|| run_id.clone());
+    let mut receipt_tools = std::collections::BTreeSet::new();
+    if let Some(raw) = header(&parts.headers, crate::federation::RECEIPTS_HEADER) {
+        let Some(runtime) = &app.delegation else {
+            return capability_error(
+                endpoint,
+                "delegation_disabled",
+                "this gateway has no [delegation] secret configured, so receipts are disabled."
+                    .into(),
+            );
+        };
+        if raw.len() > runtime.max_token_bytes.saturating_mul(8) {
+            return capability_error(
+                endpoint,
+                "invalid_receipt",
+                "the receipts header is too large.".into(),
+            );
+        }
+        for wire in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let receipt = match crate::federation::verify_receipt(&runtime.secret, wire) {
+                Ok(r) => r,
+                Err(e) => {
+                    return capability_error(
+                        endpoint,
+                        "invalid_receipt",
+                        format!("invalid completion receipt: {e}"),
+                    )
+                }
+            };
+            if let Err(e) = crate::federation::verify_receipt_time(&receipt, started_ms) {
+                return capability_error(
+                    endpoint,
+                    "expired_receipt",
+                    format!("receipt rejected: {e}"),
+                );
+            }
+            if receipt.run_id == run_id && receipt.correlation_id == correlation_id {
+                receipt_tools.insert(receipt.tool);
+            }
+        }
+    }
     // Optional multi-agent metadata; both are recorded in the call detail and
-    // verified by the hash chain with the rest of the journal entry.
-    let agent = match header(&parts.headers, "x-jackline-agent") {
+    // verified by the hash chain with the rest of the journal entry. A signed
+    // capability's claims take precedence over unsigned headers.
+    let mut agent = match header(&parts.headers, "x-jackline-agent") {
         Some(a) if a.len() <= 256 && !a.chars().any(char::is_control) => Some(a.to_string()),
         Some(_) => {
             return api_error(
@@ -1510,7 +2721,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         }
         None => None,
     };
-    let parent_run = match header(&parts.headers, "x-jackline-parent-run") {
+    let mut parent_run = match header(&parts.headers, "x-jackline-parent-run") {
         Some(p) if p.len() <= 256 && !p.chars().any(char::is_control) => Some(p.to_string()),
         Some(_) => {
             return api_error(
@@ -1524,6 +2735,22 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         }
         None => None,
     };
+    let capability_labels = capability
+        .as_ref()
+        .map(|c| c.labels.clone())
+        .unwrap_or_default();
+    let mut caller: Option<String> = None;
+    let mut span_id: Option<String> = None;
+    let mut delegation_id: Option<String> = None;
+    if let Some(cap) = &capability {
+        agent = Some(cap.subject.clone());
+        if cap.parent_run.is_some() {
+            parent_run = cap.parent_run.clone();
+        }
+        caller = Some(cap.issuer.clone());
+        span_id = Some(cap.span_id.clone());
+        delegation_id = Some(cap.id.clone());
+    }
     // A request may only narrow the mode: enforce to shadow, never the reverse.
     let mode = match (app.config.mode, header(&parts.headers, "x-jackline-mode")) {
         (Mode::Enforce, Some("shadow")) => Mode::Shadow,
@@ -1571,6 +2798,27 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     if let Some(parent) = &parent_run {
         detail.insert("parent_run".into(), json!(parent));
+    }
+    if let Some(caller) = &caller {
+        detail.insert("caller".into(), json!(caller));
+    }
+    if let Some(span) = &span_id {
+        detail.insert("span_id".into(), json!(span));
+    }
+    if let Some(id) = &delegation_id {
+        detail.insert("delegation_id".into(), json!(id));
+    }
+    if !capability_labels.is_empty() {
+        detail.insert("delegation_labels".into(), json!(capability_labels));
+    }
+    if let Some(cap) = &capability {
+        detail.insert("capability_expires_ms".into(), json!(cap.expires_at_ms));
+    }
+    if let Some(correlation) = &correlation_header {
+        detail.insert("correlation_id".into(), json!(correlation));
+    }
+    if !receipt_tools.is_empty() {
+        detail.insert("receipts".into(), json!(receipt_tools));
     }
     // Responses API stored continuations: the provider keeps the earlier
     // input and output items, so resolve the previous response from the
@@ -1970,6 +3218,38 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         }
     };
 
+    let mut delegation_reservation: Option<DelegationReservation> = None;
+    if hard_refusal.is_none() {
+        if let Some(cap) = &capability {
+            if cap.budget.is_some() {
+                let usd = bound.unwrap_or(0);
+                let tokens = input_bound.saturating_add(output_cap);
+                match app.delegation_ledger.reserve(cap, usd, tokens, started_ms) {
+                    Ok(r) => delegation_reservation = r,
+                    Err(DelegationError::Completed) => {
+                        return api_error(
+                            endpoint,
+                            StatusCode::FORBIDDEN,
+                            "permission_error",
+                            "capability_completed",
+                            "Jackline gateway: this delegated capability was already completed.",
+                            Value::Null,
+                        )
+                    }
+                    Err(DelegationError::Budget(e)) => {
+                        return api_error(
+                            endpoint,
+                            StatusCode::PAYMENT_REQUIRED,
+                            "jackline_capability_budget_exceeded",
+                            "capability_budget_exceeded",
+                            &format!("Jackline gateway: {}", e.describe()),
+                            json!({"exceeded": exceeded_json(&e), "capability_id": cap.id}),
+                        )
+                    }
+                }
+            }
+        }
+    }
     let (mut verdict, reservation, refusal): (String, Reservation, Option<Response>) = if let Some(
         (v, refusal),
     ) =
@@ -2157,28 +3437,25 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let mut context_sources: Vec<(String, String)> = Vec::new();
     let labels = match (&policy, &json_body) {
         (Some(p), Some(b)) => {
-            // With Redis, every gateway's view of the run; else this one's.
-            let shared = match &app.budgets {
-                BudgetStore::Redis(r) => match r.run_sets(&run_id).await {
-                    Ok(sets) => Some(sets),
-                    Err(e) => {
-                        app.metrics.count("budget_store_error");
-                        tracing::error!(error = %e, "budget store unavailable");
-                        if app.config.budget_store.on_error == OnJournalError::Closed {
-                            app.budgets.settle(&reservation, 0);
-                            return api_error(
-                                endpoint,
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "jackline_budget_store_unavailable",
-                                "budget_store_unavailable",
-                                "Jackline gateway: the budget store can't be reached, so the call wasn't forwarded.",
-                                Value::Null,
-                            );
-                        }
-                        None
+            // With a shared store, every gateway's view of the run; else this one's.
+            let shared = match app.budgets.run_sets(&run_id).await {
+                Ok(sets) => sets,
+                Err(e) => {
+                    app.metrics.count("budget_store_error");
+                    tracing::error!(error = %e, "budget store unavailable");
+                    if app.config.budget_store.on_error == OnJournalError::Closed {
+                        app.budgets.settle(&reservation, 0);
+                        return api_error(
+                            endpoint,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "jackline_budget_store_unavailable",
+                            "budget_store_unavailable",
+                            "Jackline gateway: the budget store can't be reached, so the call wasn't forwarded.",
+                            Value::Null,
+                        );
                     }
-                },
-                BudgetStore::Memory(_) => None,
+                    None
+                }
             };
             let mut endorsed = app.journal.endorsed(&run_id).unwrap_or_default();
             if let Some(sets) = &shared {
@@ -2219,6 +3496,19 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             // Responses continuation also carries the labels its chain had.
             let mut labels = found.labels;
             let mut new_sources = found.sources;
+            for label in &capability_labels {
+                labels.insert(label.clone());
+                let pair = (
+                    format!(
+                        "delegation:{}",
+                        delegation_id.as_deref().unwrap_or("unknown")
+                    ),
+                    label.clone(),
+                );
+                if !new_sources.contains(&pair) {
+                    new_sources.push(pair);
+                }
+            }
             if let Some(prev) = &previous_chain {
                 for (source, label) in &prev.labels {
                     if endorsed.contains(source) {
@@ -2255,14 +3545,12 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                     }
                 }
             }
-            if let BudgetStore::Redis(r) = &app.budgets {
-                let members: Vec<String> = new_sources
-                    .iter()
-                    .map(|(s, l)| format!("{s}\t{l}"))
-                    .collect();
-                if let Err(e) = r.add_to_run(&run_id, "labels", &members).await {
-                    tracing::error!(error = %e, "recording a run's labels in Redis failed");
-                }
+            let members: Vec<String> = new_sources
+                .iter()
+                .map(|(s, l)| format!("{s}\t{l}"))
+                .collect();
+            if let Err(e) = app.budgets.add_to_run(&run_id, "labels", &members).await {
+                tracing::error!(error = %e, "recording a run's labels in the budget store failed");
             }
             if let Err(e) = app.journal.record_labels(&run_id, &new_sources) {
                 app.metrics.count("journal_error");
@@ -2339,6 +3627,7 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         policy: policy.map(|p| (p, labels)),
         gate: None,
         reservation,
+        delegation_reservation,
         key_id: key_id.clone(),
         scope: scope.as_string(),
         model: model.clone(),
@@ -2561,7 +3850,8 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                     &run_id,
                     &scope.as_string(),
                     Some(&key_id),
-                ),
+                )
+                .with_receipts(receipt_tools.clone()),
             );
         }
     }
@@ -2753,6 +4043,7 @@ struct Call {
     run_id: String,
     row_id: Option<i64>,
     reservation: Reservation,
+    delegation_reservation: Option<DelegationReservation>,
     key_id: String,
     scope: String,
     model: Option<String>,
@@ -2909,6 +4200,15 @@ impl Call {
         self.app
             .budgets
             .settle(&self.reservation, cost.unwrap_or(0));
+        if let Some(r) = self.delegation_reservation.take() {
+            let actual_tokens = usage.map(|u| {
+                u.input_tokens
+                    .saturating_add(u.cache_read_tokens)
+                    .saturating_add(u.output_tokens)
+            });
+            let actual_tokens = actual_tokens.or(Some(r.reserved_tokens()));
+            r.settle(cost.unwrap_or(0), actual_tokens);
+        }
         self.app.metrics.add_cost(cost.unwrap_or(0), estimated);
         self.app
             .note_key_spend(&self.key_id, finished_ms, cost.unwrap_or(0), self.enforce);
@@ -2979,16 +4279,18 @@ impl Call {
         if let Some(v) = &f.tool_verdict {
             self.app.metrics.count(&format!("tool_{v}"));
         }
-        // Gateways sharing Redis learn which tool calls this one sent, for
-        // `strict_history`.
-        if let (BudgetStore::Redis(r), Some(g)) = (&self.app.budgets, &self.gate) {
+        // Gateways sharing a budget store learn which tool calls this one
+        // sent, for `strict_history`.
+        if let Some(g) = &self.gate {
             let ids: Vec<String> = g
                 .findings
                 .iter()
                 .filter(|f| !f.call_id.is_empty())
                 .map(|f| f.call_id.clone())
                 .collect();
-            r.add_to_run_in_background(&self.run_id, "seen", ids);
+            self.app
+                .budgets
+                .add_to_run_in_background(&self.run_id, "seen", ids);
         }
         if let Some(otel) = &self.app.otel {
             otel.emit(&crate::otel::CallTelemetry {

@@ -17,6 +17,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use jackline_core::entry::JOURNAL_FORMAT_VERSION;
 use jackline_core::seal;
 use jackline_core::{Entry, JournalStore, StoreError, StoredEntry};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -53,10 +54,50 @@ impl SqliteStore {
         )
     }
 
+    /// Write a new single-file journal containing `entries`. The output must
+    /// not exist. After writing, the WAL is checkpointed and the file is
+    /// switched out of WAL mode so the fixture can be copied on its own.
+    pub fn write_snapshot(
+        path: impl AsRef<Path>,
+        entries: &[StoredEntry],
+    ) -> Result<(), StoreError> {
+        let path = path.as_ref();
+        if path.exists() {
+            return Err(StoreError(format!(
+                "snapshot output `{}` already exists; choose another path",
+                path.display()
+            )));
+        }
+        if entries.is_empty() {
+            return Err(StoreError("cannot write an empty snapshot".into()));
+        }
+        let result = (|| {
+            let store = Self::open(path)?;
+            JournalStore::append(&store, entries)?;
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")
+                .map_err(err)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+            for suffix in ["-wal", "-shm"] {
+                let mut side = path.as_os_str().to_os_string();
+                side.push(suffix);
+                let _ = std::fs::remove_file(std::path::PathBuf::from(side));
+            }
+        }
+        result
+    }
+
     fn init(conn: Connection, key: Option<[u8; 32]>) -> Result<Self, StoreError> {
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(err)?;
         conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(err)?;
+        // Wait for another process holding the SQLite write lock (for example
+        // a concurrent `prune` or `erase`) instead of failing immediately.
+        conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(err)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS entries (
@@ -74,10 +115,26 @@ impl SqliteStore {
                 hash      BLOB    NOT NULL,
                 mac       BLOB
              );
-             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             INSERT OR IGNORE INTO meta (key, value) VALUES ('format_version', '1');",
+             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )
         .map_err(err)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('format_version', ?1)",
+            params![JOURNAL_FORMAT_VERSION],
+        )
+        .map_err(err)?;
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'format_version'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        if version != JOURNAL_FORMAT_VERSION {
+            return Err(err(format!(
+                "journal format version {version} isn't supported by this Jackline (supported: {JOURNAL_FORMAT_VERSION}); upgrade Jackline or migrate the journal"
+            )));
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             key,
@@ -407,6 +464,30 @@ mod tests {
     }
 
     #[test]
+    fn removed_middle_entries_and_relinked_hashes_are_detected() {
+        // A middle entry removed: the head still matches the last entry, but
+        // the chain's sequence has a gap.
+        let (_, store) = recorded("middle", None);
+        exec(&store, "DELETE FROM entries WHERE seq = 2");
+        let kernel = Kernel::new(Arc::new(store));
+        let err = kernel.entries("r").unwrap_err().to_string();
+        assert!(err.contains("damaged or was edited"), "{err}");
+        assert!(err.contains("entry 3"), "{err}");
+
+        // A rewritten previous-hash link: the stored hash column is intact,
+        // but the link to the entry before it is not.
+        let (_, store) = recorded("relink", None);
+        exec(
+            &store,
+            "UPDATE entries SET prev_hash = zeroblob(32) WHERE seq = 1",
+        );
+        let entries = store.read("r").unwrap();
+        assert_eq!(verify_chain(&entries), Err(1));
+        let kernel = Kernel::new(Arc::new(store));
+        assert!(kernel.entries("r").is_err());
+    }
+
+    #[test]
     fn journals_from_before_heads_still_load() {
         let (_, store) = recorded("old", None);
         exec(&store, "DELETE FROM heads");
@@ -436,5 +517,109 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("no recorded head"));
+    }
+
+    #[test]
+    fn a_concurrent_writer_waits_for_the_sqlite_lock() {
+        let dir = std::env::temp_dir().join(format!("jackline-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("busy.db");
+        let _ = std::fs::remove_file(&path);
+        let store = Arc::new(SqliteStore::open(&path).unwrap());
+        let blocker = Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let writer = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let entry = StoredEntry::new(
+                    "busy",
+                    0,
+                    [0; 32],
+                    Entry::RunEnded {
+                        status: "completed".into(),
+                        output: None,
+                        output_digest: None,
+                        error: None,
+                        spent: Default::default(),
+                    },
+                );
+                store.append(&[entry])
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        blocker.execute_batch("COMMIT").unwrap();
+        writer
+            .join()
+            .unwrap()
+            .expect("writer waited instead of failing immediately");
+        assert_eq!(store.list_runs().unwrap(), vec!["busy".to_string()]);
+        assert_eq!(
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            5_000
+        );
+    }
+
+    #[test]
+    fn format_1_schema_is_frozen() {
+        let dir = std::env::temp_dir().join(format!("jackline-schema-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("schema.db");
+        let _ = std::fs::remove_file(&path);
+        let store = SqliteStore::open(&path).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let columns = |table: &str| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+                ))
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(
+            columns("entries"),
+            ["run_id", "seq", "kind", "prev_hash", "hash", "body"]
+        );
+        assert_eq!(columns("heads"), ["run_id", "seq", "hash", "mac"]);
+        assert_eq!(columns("meta"), ["key", "value"]);
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'format_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "1");
+        assert_eq!(JOURNAL_FORMAT_VERSION, "1");
+    }
+
+    #[test]
+    fn future_journal_format_versions_are_refused() {
+        let dir = std::env::temp_dir().join(format!("jackline-format-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("future.db");
+        let _ = std::fs::remove_file(&path);
+        drop(SqliteStore::open(&path).unwrap());
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE meta SET value = '2' WHERE key = 'format_version'",
+                [],
+            )
+            .unwrap();
+        }
+        let err = match SqliteStore::open(&path) {
+            Ok(_) => panic!("newer journal format must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("journal format version 2"), "{err}");
+        assert!(err.contains("supported: 1"), "{err}");
     }
 }

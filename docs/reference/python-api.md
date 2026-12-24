@@ -375,6 +375,50 @@ Message builders for `run.llm`. `content` may be a string, a handle or a list of
 
 ---
 
+### `jl.strict`
+
+```python
+with jl.strict():          # mode="refuse" by default
+    ...
+with jl.strict("warn"):
+    ...
+```
+
+A best-effort runtime guard against unmediated network and subprocess calls
+from Python host code. While active, `socket.socket.connect`/`connect_ex`/
+`sendto`/`sendmsg` for IPv4/IPv6, DNS lookups (`getaddrinfo`, `gethostbyname*`,
+`gethostbyaddr`), `subprocess.Popen` (and so `subprocess.run` and friends),
+the `os` and `posix` process primitives (`system`, `popen`, `fork`, `forkpty`,
+`spawn*`, `exec*`, `posix_spawn*`, `startfile`) and the low-level launchers used by `multiprocessing`
+(`_posixsubprocess.fork_exec` on POSIX, `_winapi.CreateProcess` on Windows) are
+patched: outside a Jackline-mediated effect (a tool call, model adapter,
+approver or reconciler) they raise `jl.UnmediatedCall` in `"refuse"` mode or
+emit `jl.UnmediatedCallWarning` in `"warn"` mode. Connections, DNS lookups,
+UDP sends and subprocesses/multiprocessing process launches inside a mediated
+tool or model adapter are allowed (asyncio executor calls copy the context).
+Nested contexts work (refuse wins); the patched methods are restored when the
+outermost context exits.
+
+It cannot see native/extension code, already-open sockets or handles,
+background threads that don't inherit the context, or process functions bound
+with `from os import ...` before strict mode starts. Use it as a warning rail
+alongside `jackline check` and a sandbox, not as the only control.
+
+### `jl.telemetry`
+
+Local OpenInference-shaped tracing. Tracing is off unless configured:
+
+```python
+jl.telemetry.configure("traces.jsonl")      # or set JACKLINE_TRACE_FILE
+with jl.telemetry.span("retrieve", kind="RETRIEVER", input={"q": "x"}) as span:
+    span.output = {"docs": []}
+jl.telemetry.disable()
+```
+
+A run records an `AGENT` root span, nested `LLM`/`TOOL` spans for effects, and
+your custom spans. `JACKLINE_TRACE_PAYLOADS=0` or `capture_payloads=False` omits
+inputs/outputs. `recent()` returns the in-memory spans; `reset()` clears state.
+
 ## Values and labels
 
 ### `jl.Handle`

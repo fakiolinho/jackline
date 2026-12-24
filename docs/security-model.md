@@ -49,7 +49,7 @@ Each guarantee holds only for **mediated** effects: those made through `run.llm`
 | G2 | **Hard budgets.** Each call's worst-case cost (tokens, money, steps) is reserved before it runs and the call is refused if it doesn't fit. Sub-runs are carved from their parent. Deadlines refuse new calls and cancel running ones. Budgets continue, not reset, on resume. | The price table is right; the provider honours `max_tokens`; tools declare their real cost; the input-token bound is an overestimate (the default is) or comes from the provider's counter. |
 | G3 | **Least-privilege tools.** A tool can only be called through a capability. Capabilities only narrow (calls, argument constraints, expiry). Sub-runs get only the capabilities passed to them. MCP tool manifests are pinned when granted and calls are refused if they change. | Tools are declared and granted by your code. |
 | G4 | **Data-flow policy.** Untrusted data can't *cause* or *parameterise* a tool call that the policy reserves for trusted context, and labelled data can't be *explicitly* copied into a tool argument the policy forbids. | Your code learns outside content only through `run.reveal()`; tool label declarations are correct (N10); every effect is mediated (N1). |
-| G5 | **Approvals bound to the exact call.** The human sees a summary the kernel wrote from the real call and its labels, never the model's description. A decision applies to one call with the same arguments and labels, once, before it expires. Approving doesn't change any label. Approvals can be budgeted. | Approvers read the kernel's summary. |
+| G5 | **Approvals bound to the exact call.** The human sees a summary the kernel wrote from the real call and its labels, never the model's description. A decision applies to one call with the same arguments, labels, capability and run, once, before it expires. Approving doesn't change any label. Approvals can be budgeted. | Approvers read the kernel's summary. |
 | G6 | **Write-ahead, hash-chained journal.** The intent is durable before the effect runs. Entries are hash-chained, and edits or removed entries in the middle of a run are detected. | See [what the chain doesn't detect](#journal-integrity). |
 | G7 | **Faithful replay.** Replay executes no model, tool, clock or random call, and fails with `Divergence` at the first mismatch instead of going live. Mocked effects pass the same checks. Parallel calls replay correctly in any order. | Agent code is deterministic apart from mediated effects (see `jackline check`). |
 | G8 | **No duplicated side effects on resume.** Completed calls are never repeated. Read-only and idempotent calls cut off by a crash re-run with the same idempotency key. An irreversible call cut off by a crash is never re-run automatically: a `reconcile` function or a person must say whether it happened. | Effect classes are declared correctly; idempotent tools honour the key. |
@@ -77,7 +77,7 @@ From section 5 of the spec:
 
 | | Jackline does not... |
 |---|---|
-| N1 | ...stop code that bypasses it. As a library in your process, it can't prevent your code from calling an API, opening a socket or writing a file directly. `jackline check` flags common cases; it is best-effort. True isolation needs a sandboxed process. |
+| N1 | ...stop code that bypasses it. As a library in your process, it can't prevent your code from calling an API, opening a socket or writing a file directly. `jackline check` flags common cases and `jl.strict()` in Python and TypeScript refuses or warns on direct socket connections/UDP sends, DNS lookups and subprocess launches; best-effort. True isolation needs a sandboxed process. |
 | N2 | ...make the model's answers correct. It bounds what a wrong or manipulated model can *do*, not what it *says*. |
 | N3 | ...make the model immune to injection. Manipulation within what the policy allows is still possible. |
 | N4 | ...undo external effects. A payment made stays made; Jackline prevents duplicates and records what happened. |
@@ -92,7 +92,7 @@ From section 5 of the spec:
 
 ### It is a library
 
-Everything above applies to effects that go through `run`. Code that calls `requests`, a model SDK or `subprocess` directly is invisible to Jackline, and so is content your code obtains outside a handle. There is no strict mode that patches HTTP clients yet. Review agent code, run `jackline check` in CI, and keep credentials for consequential APIs inside tool functions rather than in agent code.
+Everything above applies to effects that go through `run`. Code that calls `requests`, a model SDK or `subprocess` directly is invisible to Jackline, and so is content your code obtains outside a handle. `jl.strict()` is a best-effort runtime guard in both hosts: Python's context manager and TypeScript's callback wrapper patch IPv4/IPv6/TCP/UDP sends, DNS lookups and subprocess launches while active (Python also covers `posix` process aliases and `multiprocessing`'s low-level launchers), and TypeScript also refuses direct `worker_threads.Worker` construction; calls outside a mediated tool, model adapter, approver or reconciler are refused (`"refuse"`, the default) or warned about (`"warn"`). Neither reliably intercepts worker/background threads that don't inherit the context (a worker allowed inside a mediated effect isn't guarded), native extensions, Unix domain sockets or already-open sockets/handles. Review agent code, run `jackline check` in CI, keep consequential credentials inside tool functions, and use a sandbox for hard isolation.
 
 ### Strict labels cost utility
 
@@ -171,10 +171,9 @@ The spec describes the target. These parts of it are not implemented yet (as of 
 |---|---|
 | G3 "widening needs a human": granting a tool not in `grants=` mid-run through an approval | Not implemented. Such grants are refused with `CapabilityError`. |
 | G5 "approve all similar calls" as a journaled permission change | Not implemented; every approval covers one call. |
-| G5 approval digest covering the capability and run | The digest covers the effect (kind, target, arguments), each argument's label and the call label. |
 | G7 cut-point replay (replay up to a point, then go live) | Not implemented. |
 | G9 detection of policy and Jackline version changes on resume | Only `code_version` is compared. |
-| N1 strict mode that patches HTTP and LLM clients | Not implemented; `jackline check` is the only tooling. |
+| N1 strict mode that patches HTTP and LLM clients | Python `jl.strict("refuse" | "warn")` and TypeScript `strict(fn, { mode })` guard socket connects/UDP sends, DNS lookups, `os`/`posix` subprocess launches, `multiprocessing` launchers and (TypeScript) direct worker threads outside mediated effects (best-effort; workers allowed inside a mediated effect, native code and Unix sockets not covered); `jackline check` lints code. |
 | D2 hide-and-quarantine planner | Not implemented. |
 | Pluggable durable backends (Temporal, Restate, DBOS) | Only the SQLite journal exists. |
 

@@ -20,8 +20,8 @@ Jackline is security software: a team trusts it to stop overspending and harmful
 | Gateway | Released since 0.1.0-alpha.3 (binaries and a container image). Tested against fake providers, one real client library, and the real OpenAI and Anthropic APIs: on 2026-12-20 the Real APIs framework suite passed 22/22 runs through the gateway, JSON and streaming, with the journal verified and $0.011 settled cost. Not yet against production traffic. Since 0.1.0-alpha.4 it records each call's TLS key exchange and can refuse calls that aren't post-quantum. |
 | Security | No action-based attack got through on AgentDojo with a scripted hijacked model. The parsers that read untrusted input are fuzzed in CI. No outside review yet. |
 | Utility | 35% of AgentDojo tasks complete under strict labels, against 90% undefended (Claude Haiku 5.5). |
-| Journal | Hash-chained; added fields, changed kinds and truncation are detected, and run heads can be signed with a journal key. A whole deleted run still can't be detected, the policy version isn't compared on resume, and the gateway's journal is separate from the library's. |
-| Stability | Pre-1.0: the API and the journal format may change. |
+| Journal | Hash-chained; added fields, changed kinds and truncation are detected, and run heads can be signed with a journal key. A whole deleted run still can't be detected, and the policy version isn't compared on resume. The gateway writes the same journal format as the library, and format version `1` is checked on open (newer versions are refused). |
+| Stability | The 1.0 public API surface and journal format version `1` are frozen with compatibility guards, under a published [versioning and deprecation policy](reference/versioning.md) and supported-version list. 1.0 itself still waits on the pilot, outside review and the two-minor no-Breaking window. |
 
 ## What's left
 
@@ -41,9 +41,9 @@ Each workstream ends with an exit criterion that can be checked.
 - ~~Detect fields added to an entry~~ (done, along with a changed `kind` column).
 - Anchor run heads outside the journal, so deleting a whole run is detected.
 - Compare the policy and the Jackline version on replay, not only `code_version` (guarantee G9).
-- Move the gateway onto the kernel's run journal, so one CLI and one format cover both.
+- ~~Move the gateway onto the kernel's run journal, so one CLI and one format cover both.~~ (done: gateway calls are `gateway_call` intents/results in the shared `entries`/`heads` format and `jackline` CLI/Python/TypeScript readers can read them; `crates/jackline-gateway/tests/kernel_interop.rs` opens and verifies a gateway journal with the kernel store, and gateway verify covers edited bodies/fields/kinds, truncation and signed heads. Old `jackline-gateway-2` journals are migrated with `jackline-gateway migrate --journal old.db --out new.db`, which verifies the old chain/heads/erasures first and copies calls, payloads, erasures, labels, approvals and controls.)
 
-**Exit:** a test for each kind of tampering that `verify` claims to catch, and one journal format for the library and the gateway.
+**Exit:** a test for each kind of tampering that `verify` claims to catch, and one journal format for the library and the gateway. `jackline-journal` and the gateway journal tests cover edited bodies, added fields, changed `kind` columns, removed middle/last entries, rewritten links/heads and signatures; the kernel and gateway share format version `1`.
 
 ### 3. Utility
 
@@ -63,7 +63,7 @@ Each workstream ends with an exit criterion that can be checked.
 ### 5. Correctness gaps
 
 - Cut synchronous Python tools off at the run's deadline.
-- Test the Windows builds in CI, Python and Node.js, and publish the Windows npm package.
+- ~~Test the Windows builds in CI, Python and Node.js~~ (done: `checks.yml` runs Python 3.12 and TypeScript Node 20/22 tests plus demos on `windows-latest`, with cross-platform venv paths and SQLite fallback; release builds Windows wheels and packages). Still to do: publish the Windows npm package (the build exists; publication is blocked by npm's automated false positive on the platform package and needs a follow-up with npm support).
 - Test the MCP adapter against real MCP servers.
 - A conservative input bound for Claude models (Anthropic's tokenizer isn't public).
 
@@ -71,18 +71,18 @@ Each workstream ends with an exit criterion that can be checked.
 
 ### 6. Stability: 1.0
 
-- Freeze the Python and TypeScript APIs and the journal format.
-- A migration command for journals written by 0.x versions.
-- A deprecation policy and the list of supported Python, Node.js and platform versions.
+- ~~Freeze the Python and TypeScript APIs and the journal format.~~ (done: Python/TS public export and method freeze tests (`tests/test_api_freeze.py`, `typescript/test/api-freeze.test.ts`), golden format-1 chain hashes in `crates/jackline-core/src/entry.rs`, and frozen SQLite schema/format-version tests in `crates/jackline-journal/src/lib.rs`; [Versioning and support](reference/versioning.md) states the 1.0 contract. The 1.0 release itself still waits on the exit criteria below.)
+- ~~A migration command for journals written by 0.x versions.~~ (done for old gateway journals: `jackline-gateway migrate --journal old.db --out new.db` moves `jackline-gateway-2` journals to the shared format with verification, id/timestamp preservation and extra-table copying, without changing the source; tests cover full and missing-column journals, tampering, bad head signatures, overwrite refusal and the CLI. Library journals in format 1 from 0.x already load with field defaults.)
+- ~~A deprecation policy and the list of supported Python, Node.js and platform versions.~~ (done: [Versioning, deprecation and supported versions](reference/versioning.md), plus `meta.format_version` checks in the kernel journal and gateway with tests that newer journal versions are refused.)
 
-**Exit:** 1.0 is released, and the changelog has had no "Breaking" entry for two minor versions before it.
+**Exit:** 1.0 is released, and the changelog has had no "Breaking" entry for two minor versions before it. `scripts/check_release.py`, run by the release workflow, checks version pins, the changelog section format and the 1.0 no-Breaking rule at tag time.
 
 ### 7. Operations
 
 - Runbooks for when Redis, the journal disk or the provider fails, matching the `on_error` and `on_journal_error` settings.
 - Example dashboards and alerts built on the gateway's Prometheus metrics.
 - A documented and tested deployment with several gateways behind a load balancer.
-- Postgres as a budget store, if a design partner needs it instead of Redis.
+- ~~Postgres as a budget store, if a design partner needs it instead of Redis.~~ (done: `[budget_store] kind = "postgres"` shares budgets, run clocks, labels/endorsements/sent calls and crash settlement across gateways; atomic reservations use a per-prefix transaction advisory lock; rustls TLS for remote connections; unit and gateway integration tests run against `JACKLINE_TEST_POSTGRES_URL`, started in Linux CI.)
 
 **Exit:** a new team can deploy the gateway, see it on a dashboard and recover from each failure using only the docs.
 

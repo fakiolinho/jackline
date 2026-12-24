@@ -27,6 +27,7 @@ pub fn json_response<T: Serialize>(value: T) -> Response {
 pub mod approvals;
 pub mod brake;
 pub mod budget;
+pub mod budget_postgres;
 pub mod budget_redis;
 pub mod config;
 pub mod control;
@@ -35,6 +36,7 @@ pub mod egress;
 pub mod estimate;
 pub mod eventstream;
 pub mod evidence;
+pub mod federation;
 pub mod journal;
 pub mod metrics;
 pub mod otel;

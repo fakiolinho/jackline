@@ -490,6 +490,22 @@ impl Kernel {
         })
     }
 
+    /// Write a new single-file journal holding a verified prefix of `run_id`
+    /// through `until` (default: the whole run). Returns the number of entries.
+    #[pyo3(signature = (run_id, target, until=None))]
+    fn snapshot(
+        &self,
+        py: Python<'_>,
+        run_id: &str,
+        target: &str,
+        until: Option<&str>,
+    ) -> PyResult<usize> {
+        let entries = py.detach(|| self.with(|k| k.snapshot_entries(run_id, until)))?;
+        SqliteStore::write_snapshot(target, &entries)
+            .map_err(|e| JacklineError::new_err(e.to_string()))?;
+        Ok(entries.len())
+    }
+
     /// Open a recorded run for replay under `replay_key`. Returns its recorded input.
     fn open_replay<'py>(
         &self,

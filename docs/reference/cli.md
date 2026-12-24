@@ -15,8 +15,11 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`runs`](#jackline-runs) | List the runs in a journal. |
 | [`show RUN`](#jackline-show) | A run's timeline, one line per journal entry. |
 | [`explain RUN CALL`](#jackline-explain) | Why one call was allowed, refused or sent to a human. |
+| [`diff RUN_A RUN_B`](#jackline-diff) | Compare two runs effect by effect. |
 | [`replay MODULE:FUNCTION RUN`](#jackline-replay) | Replay a run offline. |
 | [`verify MODULE:FUNCTION`](#jackline-verify) | Replay every finished run, for CI. |
+| [`snapshot [JOURNAL] RUN`](#jackline-snapshot) | Cut a run into a portable test fixture journal. |
+| [`ui [--port 8011]`](#jackline-ui) | Serve the local trace and journal devtools UI. |
 | [`saves [--since 7d]`](#jackline-saves) | What the guardrails stopped: refused calls, denials, duplicate actions prevented. |
 | [`policy simulate`](../guides/policy-simulation.md) | Re-evaluate a candidate policy over the calls a journal recorded (prototype). |
 | [`check PATH...`](#jackline-check) | Lint agent code for non-determinism and unmediated calls. |
@@ -47,8 +50,8 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 
 | Code | Meaning |
 |---|---|
-| `0` | Success. For `replay` and `verify`: every run replayed cleanly. For `check`: no findings. |
-| `1` | `replay` or `verify`: a run diverged or failed to replay. `check`: at least one finding. `explain`: no such call in the run. |
+| `0` | Success. For `replay` and `verify`: every run replayed cleanly. For `diff`: the runs are identical. For `check`: no findings. |
+| `1` | `replay` or `verify`: a run diverged or failed to replay. `diff`: the runs differ. `check`: at least one finding. `explain`: no such call in the run. |
 | `2` | A Jackline error, printed as `error: ...` on stderr: the run isn't in the journal, the journal's hash chain is broken, and so on. Also usage errors: no journal at `--journal`, an agent not given as `module:function`, or one that can't be imported. |
 
 ## The example journal
@@ -78,6 +81,11 @@ RUN                          STATUS               CALLS REFUSED      SPENT
 demo-1                       completed                5       1    $0.0000
 demo-2                       paused                   4       1    $0.0000
 ```
+
+Gateway journals use the same format. A gateway run is listed with status
+`gateway`, its calls are `gateway_call` intents, and its spent amount is the sum
+of the recorded results; `show` prints each gateway call's endpoint, model,
+scope, verdict, status and cost.
 
 | Column | Meaning |
 |---|---|
@@ -219,6 +227,27 @@ $ jackline --journal demo.db explain demo-1 root#99
 No call root#99 in run demo-1. Calls look like root#3 or root/0/1#0; see `jackline show demo-1`.
 ```
 
+## `jackline diff`
+
+```text
+jackline [--journal J] [--json] diff RUN_A RUN_B [--journal-b J_B]
+```
+
+Compares two runs effect by effect, matching calls by their stable call identity (`root#0`, `root/0/1#0`, ...) rather than completion order. It reports calls that appear in only one run and fields that changed on the same call: effect kind, target, arguments, digest, effect class, call label, reserved cost, outcome, result labels, actual cost and refusal. Run-level status, code version, error and final output differences are shown too. `--journal-b` reads `RUN_B` from a different journal, so a run can be compared across two deployments or after a code or policy change.
+
+```text
+$ jackline --journal runs.db diff demo-a demo-b
+demo-a vs demo-b: different
+  run output: {"id": "1042", "total": 42.5} → {"id": "999", "total": 42.5}
+  ~ root#0
+      args: {"order_id": "1042"} → {"order_id": "999"}
+      digest: e5ea1df4a88db4d5b84a9080f9c6ba151629df35cc5bf1d17fb7530403e… → 172dce8823e5f3a56ef2b63e54fd562349df9ce1518b9bf0f0acb6f105b…
+      outcome: ok {"id": "1042", "total": 42.5} → ok {"id": "999", "total": 42.5}
+1 changed, 0 only in demo-a, 0 only in demo-b, 0 unchanged
+```
+
+Calls only in one run are printed with `-` (only in `RUN_A`) or `+` (only in `RUN_B`), with `REFUSED` for refusals. With `--json`, the output has `identical`, `run_changes`, `calls` (`only_in_a`, `only_in_b`, `changed`) and `summary`; the changed call entries carry the old and new values for each changed field. The exit code is 0 when the runs are identical and 1 when they differ.
+
 ## `jackline replay`
 
 ```text
@@ -285,6 +314,38 @@ With `--json`, the output is a list of the per-run objects that `replay --json` 
 !!! note
     Every run in the journal is replayed with the same agent function. Keep one journal per agent, or the other agents' runs will diverge.
 
+## `jackline snapshot`
+
+```text
+jackline snapshot [JOURNAL] RUN [--until CALL] -o OUT
+jackline [--journal J] [--json] snapshot RUN [--until CALL] -o OUT
+```
+
+Writes a new single-file journal containing a verified copy of `RUN` from its first entry through the call named `--until` (`root#3`, `root/0/1#0`, ...). The prefix includes that call's result, refusal, approval pause, sub-run end or in-doubt resolution, and drops the rest of the run and any `run_ended` entry. Without `--until`, the whole run is copied. Entries keep their original IDs, timestamps and hash chain; the run head is signed when `JACKLINE_JOURNAL_KEY` is set. The output is checkpointed out of SQLite WAL mode so it can be committed or copied as a single fixture file. The source journal is never changed, and `OUT` must not already exist.
+
+The input journal can be given positionally (as in the spec example `jackline snapshot runs.db ticket-4812 --until root#7 -o fixture.journal`) or with the global `--journal` option.
+
+```text
+$ jackline snapshot runs.db r1 --until root#0 -o fixture.journal
+snapshot r1 -> fixture.journal (4 entries, through root#0)
+```
+
+The fixture can be replayed offline with [`jackline replay`](#jackline-replay) or `jl.replay` for its recorded prefix, and resumed with `jl.resume(agent, RUN, journal=OUT)` to replay the recorded calls and run the remaining calls live (cut-point replay). With `--json`, the result has `run_id`, `source`, `output`, `until` and `entries`. A missing journal, an unknown run or call, or an existing output is an error (exit code 2); it leaves no partial output file behind and never overwrites an existing one.
+
+## `jackline ui`
+
+```text
+jackline [--journal J] ui [--traces FILE] [--project NAME] [--port PORT] [--host 127.0.0.1] [--status|--stop]
+```
+
+Serves the local Jackline devtools UI on a loopback address: trace summaries and
+span trees from the OpenInference JSONL file (or `JACKLINE_TRACE_FILE`), plus
+journal runs and entries. The server reuses the project's running instance and
+remembered port, or picks the next free port in `8011-8100` for parallel
+projects; `--status` lists active servers and `--stop` stops the matching one. It also serves `/embed.js`, which defines a
+`<jackline-devtools>` custom element for embedding the UI in a side panel. See
+[Local devtools UI](../guides/devtools.md).
+
 ## `jackline saves`
 
 ```text
@@ -312,7 +373,7 @@ Most recent (see each with `jackline explain RUN CALL`):
 Money is an upper bound: each refused call's worst case, not a proven saving. A refusal means a call broke a rule, not that it was an attack.
 ```
 
-A run that fails verification is listed as possible tampering, and the command exits with 1. With `--json`, the counts come as one object, for dashboards. For the gateway, use [`jackline-gateway report --saves`](../guides/gateway.md#what-the-guardrails-stopped).
+A run that fails verification is listed as possible tampering, and the command exits with 1. With `--json`, the counts come as one object, for dashboards. Gateway journals work too: refused gateway calls are counted by reason (`refused_budget`/`refused_rate` as `budget`, `refused_unknown_price` as `no_price`, tripwires as `policy`) with their reserved worst-case spend, blocked tool findings as policy refusals, and denied approvals as denials. For gateway-specific reporting use [`jackline-gateway report --saves`](../guides/gateway.md#what-the-guardrails-stopped).
 
 ## `jackline check`
 
@@ -329,8 +390,9 @@ A best-effort lint for agent code. Each `PATH` is a file or a directory (searche
 | `os.urandom` | use `run.random()` or `run.uuid()` |
 | `random.<anything>` | use `run.random()` |
 | `asyncio.gather` | use `run.gather()` |
-| anything on `requests`, `httpx`, `urllib`, `aiohttp`, `subprocess`, `socket` | calls the outside world without Jackline; wrap it in a `@jl.tool` |
-| anything ending in `messages.create` | calls a model directly; use `run.llm()` |
+| anything on `requests`, `httpx`, `urllib` (except `parse`/`error`), `urllib3`, `http`, `aiohttp`, `subprocess`, `socket`, `openai`, `anthropic`, `boto3`, `botocore`, `google`, `cohere`, `mistralai`, `litellm`, `ollama`, `groq`, `together`, `replicate` | calls the outside world without Jackline; wrap it in a `@jl.tool` |
+| `os.system`, `os.popen`, `os.fork`, `os.spawn*`, `os.exec*` | calls the outside world without Jackline; wrap it in a `@jl.tool` |
+| calls ending in `messages.create`, `chat.completions.create`, `responses.create`, `generate_content*`, `interactions.create`, `invoke_model` | calls a model directly; use `run.llm()` |
 
 ```text
 $ jackline check lintme.py
@@ -343,4 +405,4 @@ lintme.py:7: asyncio.gather — use run.gather() so parallel calls replay correc
 
 It exits with 1 if there are findings. With `--json`, each finding is `{"file", "line", "call", "advice"}`. Findings are not sorted by line.
 
-It matches call expressions by name only, so it misses calls made through an alias (`from time import time; time()`), inside helper functions that don't take `run`, or in other modules. A clean `check` is not proof that an agent is fully mediated.
+It resolves import aliases and `from` imports for nondeterministic, unmediated and model SDK calls (`import httpx as h`, `from subprocess import run as sh`, `from time import time as now_fn`), but still misses calls inside helper functions that don't take `run`, calls in other modules, and dynamic dispatch such as `getattr`. A clean `check` is not proof that an agent is fully mediated.

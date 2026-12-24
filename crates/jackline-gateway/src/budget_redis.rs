@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use redis::aio::ConnectionManager;
 use redis::Script;
 
-use crate::budget::{Budgets, Exceeded, Reservation, Window};
+use crate::budget::{Budgets, Exceeded, Reservation, RunSets, Window};
 use crate::config::BudgetRule;
 use crate::scope::Scope;
 
@@ -69,13 +69,6 @@ const DAY_TTL_SECONDS: u64 = 3 * 86_400;
 /// How long a run's labels, endorsements and sent calls are kept in Redis.
 const RUN_SET_TTL_SECONDS: u64 = 7 * 86_400;
 
-/// What gateways sharing Redis know about a run's context.
-#[derive(Debug, Default)]
-pub struct RunSets {
-    pub labels: Vec<(String, String)>,
-    pub endorsed: std::collections::HashSet<String>,
-    pub seen: std::collections::HashSet<String>,
-}
 const MINUTE_TTL_SECONDS: u64 = 120;
 
 pub struct RedisBudgets {

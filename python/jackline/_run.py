@@ -23,9 +23,11 @@ from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
 from . import _jackline
+from . import telemetry as _telemetry
 from .approvals import ApprovalRequest, Approver, Receipt, _ask
 from .errors import DeadlineExceeded, Divergence, EffectFailed, HandleMisuse, Refused, StepLimit, refused_error
 from .policy import LabelSpec, Policy, readers
+from .strict import mediated_effect
 
 EffectClass = Literal["read_only", "idempotent", "irreversible"]
 T = TypeVar("T")
@@ -491,6 +493,24 @@ class Run:
         args: Any,
         execute: Callable[[EffectContext], Awaitable[Any]],
         effect_class: EffectClass,
+        **kwargs: Any,
+    ) -> Handle:
+        with _telemetry.effect_span(self, kind, target, args, kwargs) as span:
+            try:
+                handle = await self._effect_inner(kind, target, args, execute, effect_class, **kwargs)
+                span.output = _telemetry.value_of(handle)
+                return handle
+            except BaseException as exc:
+                span.set_status("ERROR", f"{type(exc).__name__}: {exc}")
+                raise
+
+    async def _effect_inner(
+        self,
+        kind: str,
+        target: str,
+        args: Any,
+        execute: Callable[[EffectContext], Awaitable[Any]],
+        effect_class: EffectClass,
         *,
         mocked: bool = False,
         cost: Callable[[], Awaitable[dict[str, Any]]] | None = None,
@@ -506,7 +526,11 @@ class Run:
     ) -> Handle:
         inputs = list(inputs or [])
         args = _to_data(args, self, inputs)
-        cost_req = await cost() if (cost is not None and self.mode != "replay") else None
+        if cost is not None and self.mode != "replay":
+            with mediated_effect():
+                cost_req = await cost()
+        else:
+            cost_req = None
         proposal = self._kernel.propose(
             self._key,
             self._path(),
@@ -533,11 +557,12 @@ class Run:
         deadline = proposal.get("deadline_ms")
         timer: asyncio.Timeout | None = None
         try:
-            if deadline is None:
-                result = await execute(ctx)
-            else:
-                async with asyncio.timeout(max(0.0, (deadline - _now_ms()) / 1000)) as timer:
+            with mediated_effect():
+                if deadline is None:
                     result = await execute(ctx)
+                else:
+                    async with asyncio.timeout(max(0.0, (deadline - _now_ms()) / 1000)) as timer:
+                        result = await execute(ctx)
         except TimeoutError as exc:
             if timer is None or not timer.expired():
                 # The tool's own TimeoutError, not the run's deadline.
@@ -561,7 +586,8 @@ class Run:
                 req = ApprovalRequest._from_kernel(proposal["request"])
                 if self.mode == "replay" or self._approver is None:
                     raise _Paused(req)
-                decision = await _ask(self._approver, req)
+                with mediated_effect():
+                    decision = await _ask(self._approver, req)
                 if decision.kind == "pause":
                     raise _Paused(req)
                 proposal = self._kernel.decide(
@@ -570,8 +596,9 @@ class Run:
             elif status == "in_doubt":
                 receipt: Receipt | None = None
                 if reconcile is not None:
-                    r = reconcile(dict(proposal["args"]), proposal["idempotency_key"])
-                    receipt = await r if inspect.isawaitable(r) else r
+                    with mediated_effect():
+                        r = reconcile(dict(proposal["args"]), proposal["idempotency_key"])
+                        receipt = await r if inspect.isawaitable(r) else r
                 if receipt is None or receipt.kind == "unknown":
                     raise _InDoubt(dict(proposal))
                 value = _to_data(receipt.value, self) if receipt.kind == "committed" else None
@@ -946,13 +973,29 @@ def _resolve_code_version(code_version: str | None) -> str | None:
     if code_version != "git":
         return code_version
     try:
-        sha = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        with mediated_effect():
+            sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
         return f"git:{sha}"
     except (OSError, subprocess.CalledProcessError):
         return None
 
 
 async def _drive(
+    kernel: _jackline.Kernel, run: Run, agent: Callable[..., Awaitable[Any]], args: list[Any]
+) -> RunResult:
+    with _telemetry.run_span(run, agent, args) as span:
+        result = await _drive_inner(kernel, run, agent, args)
+        if result.status == "completed":
+            span.output = result.value
+        else:
+            detail = f"{result.status}: {result.error}" if result.error is not None else result.status
+            span.set_status("ERROR", detail)
+        return result
+
+
+async def _drive_inner(
     kernel: _jackline.Kernel, run: Run, agent: Callable[..., Awaitable[Any]], args: list[Any]
 ) -> RunResult:
     token = _task_path.set("root")
