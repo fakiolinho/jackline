@@ -34,6 +34,21 @@ from .errors import Divergence, JacklineError
 # ---------------------------------------------------------------- helpers
 
 
+def _safe_symbol(symbol: str, fallback: str) -> str:
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        symbol.encode(encoding)
+        return symbol
+    except (UnicodeEncodeError, LookupError):
+        return fallback
+
+
+_OK = _safe_symbol("✅", "[ok]")
+_FAIL = _safe_symbol("❌", "[FAIL]")
+_ARROW = _safe_symbol("→", "->")
+_DASH = _safe_symbol("—", "-")
+
+
 def _emit(data: Any, as_json: bool, render) -> None:
     if as_json:
         print(json.dumps(data, indent=2, ensure_ascii=False, default=str))
@@ -52,7 +67,7 @@ def _identity(e: dict[str, Any]) -> str:
 
 
 def _usd(micros: int | None) -> str:
-    return "—" if micros is None else f"${micros / 1e6:.4f}"
+    return _DASH if micros is None else f"${micros / 1e6:.4f}"
 
 
 def _is_gateway_call(e: dict[str, Any]) -> bool:
@@ -142,12 +157,12 @@ def _describe(e: dict[str, Any]) -> str:
             return f"gateway run started (scope {inp.get('scope')}, endpoint {inp.get('endpoint')})"
         lim = (e.get("budget") or {}).get("limits") or {}
         budget = ", ".join(f"{d}={v}" for d, v in lim.items() if v is not None) or "no budget"
-        return f"started ({budget}; code {e.get('code_version') or '—'})"
+        return f"started ({budget}; code {e.get('code_version') or _DASH})"
     if k == "intent":
         if e.get("effect_kind") == "gateway_call":
             a = e.get("args") or {}
             return (
-                f"{_identity(e):<12} gateway {a.get('endpoint')} {a.get('model') or '—'} "
+                f"{_identity(e):<12} gateway {a.get('endpoint')} {a.get('model') or _DASH} "
                 f"scope {a.get('scope')} verdict {a.get('verdict')} "
                 f"reserved {_usd(a.get('reserved_micros'))}"
             )
@@ -156,24 +171,24 @@ def _describe(e: dict[str, Any]) -> str:
         out = e["outcome"]
         val = out.get("value") if out["status"] == "ok" else None
         if isinstance(val, dict) and val.get("gateway_call"):
-            return f"gateway call {e.get('effect_id')} → status {val.get('status')} cost {_usd(val.get('cost_micros'))}"
+            return f"gateway call {e.get('effect_id')} {_ARROW} status {val.get('status')} cost {_usd(val.get('cost_micros'))}"
         what = (
             _short(out.get("value"), 50)
             if out["status"] == "ok"
             else f"error {out.get('error_type')}: {_short(out.get('message'), 40)}"
         )
         flag = "  ⚠ overshoot" if e.get("overshoot") else ""
-        return f"effect {e['effect_id']:<5} → {what}  cost {_usd(e['cost']['usd_micros'])}{flag}"
+        return f"effect {e['effect_id']:<5} {_ARROW} {what}  cost {_usd(e['cost']['usd_micros'])}{flag}"
     if k == "refused":
         return f"{_identity(e):<12} REFUSED {e['target']} [{e['refusal']['code']}] {e['refusal']['message'].splitlines()[0]}"
     if k == "approval_requested":
         return f"{_identity(e):<12} approval requested for {e['target']}"
     if k == "approval_decided":
-        return f"{_identity(e):<12} {'approved' if e['approved'] else 'denied'} by {e.get('by') or '—'}"
+        return f"{_identity(e):<12} {'approved' if e['approved'] else 'denied'} by {e.get('by') or _DASH}"
     if k == "in_doubt_resolved":
-        return f"{_identity(e):<12} in-doubt call settled: {'it happened' if e['committed'] else 'it did not happen'} ({e.get('by') or '—'})"
+        return f"{_identity(e):<12} in-doubt call settled: {'it happened' if e['committed'] else 'it did not happen'} ({e.get('by') or _DASH})"
     if k == "reveal":
-        return f"host read a value → context now includes [{e['label']['integrity']}, from {', '.join(e['label'].get('sources') or []) or '—'}]"
+        return f"host read a value {_ARROW} context now includes [{e['label']['integrity']}, from {', '.join(e['label'].get('sources') or []) or _DASH}]"
     if k == "relabel":
         return f"{e['action']}: {e.get('reason', '')}"
     if k == "grant_issued":
@@ -185,10 +200,10 @@ def _describe(e: dict[str, Any]) -> str:
     if k == "sub_run_ended":
         return f"sub-run {e['account']} ended, spent {_usd(e['spent']['usd_micros'])}"
     if k == "resumed":
-        return f"resumed (code {e.get('code_version') or '—'}{', CHANGED' if e.get('code_changed') else ''})"
+        return f"resumed (code {e.get('code_version') or _DASH}{', CHANGED' if e.get('code_changed') else ''})"
     if k == "run_ended":
         return f"ended: {e['status']}, spent {_usd((e.get('spent') or {}).get('usd_micros'))}" + (
-            f" — {e['error']}" if e.get("error") else ""
+            f" {_DASH} {e['error']}" if e.get("error") else ""
         )
     return k
 
@@ -223,7 +238,7 @@ def cmd_explain(args: argparse.Namespace) -> int:
                 if e.get("effect_kind") == "gateway_call":
                     a = e.get("args") or {}
                     print(
-                        f"  gateway {a.get('endpoint')} {a.get('model') or '—'}  scope={a.get('scope')}  verdict={a.get('verdict')}"
+                        f"  gateway {a.get('endpoint')} {a.get('model') or _DASH}  scope={a.get('scope')}  verdict={a.get('verdict')}"
                     )
                     print(
                         f"  reserved: {_usd(a.get('reserved_micros'))}, input bound {a.get('input_bound')} tokens / output cap {a.get('output_cap')} tokens"
@@ -250,7 +265,9 @@ def cmd_explain(args: argparse.Namespace) -> int:
                     labels = e.get("labels") or {}
                     base = labels.get("base") or {}
                     print(f"  outcome: {_short(e['outcome'], 200)}")
-                    print(f"  label: {base.get('integrity', '—')}, from {', '.join(base.get('sources') or []) or '—'}")
+                    print(
+                        f"  label: {base.get('integrity', _DASH)}, from {', '.join(base.get('sources') or []) or _DASH}"
+                    )
                     print(f"  cost: {_usd(e['cost']['usd_micros'])}{'  (OVERSHOOT)' if e.get('overshoot') else ''}")
             elif e["kind"] == "refused":
                 print("  " + e["refusal"]["message"].replace("\n", "\n  "))
@@ -338,10 +355,10 @@ def _format_outcome(o: Any) -> str:
 
 def _format_label(label: Any) -> str:
     if not label:
-        return "—"
+        return _DASH
     base = label.get("base") if isinstance(label.get("base"), dict) else label
-    sources = ", ".join(base.get("sources") or []) or "—"
-    return f"[{base.get('integrity', '—')}, from {sources}]"
+    sources = ", ".join(base.get("sources") or []) or _DASH
+    return f"[{base.get('integrity', _DASH)}, from {sources}]"
 
 
 def _format_call_field(field: str, value: Any) -> str:
@@ -351,14 +368,14 @@ def _format_call_field(field: str, value: Any) -> str:
         return _format_label(value)
     if field == "refusal":
         if not value:
-            return "—"
+            return _DASH
         msg = str(value.get("message") or value).splitlines()[0]
         return f"[{value.get('code', 'refused')}] {_short(msg, 60)}"
     if field == "args":
         return _short(value, 70)
     if field in ("cost_bound", "cost"):
         if not value:
-            return "—"
+            return _DASH
         return _usd(value.get("usd_micros")) if isinstance(value, dict) else str(value)
     return _short(value, 60)
 
@@ -445,7 +462,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
         verdict = "identical" if o["identical"] else "different"
         print(f"{o['run_a']['run_id']} vs {o['run_b']['run_id']}: {verdict}")
         for c in o["run_changes"]:
-            print(f"  run {c['field']}: {_short(c['a'], 60)} → {_short(c['b'], 60)}")
+            print(f"  run {c['field']}: {_short(c['a'], 60)} {_ARROW} {_short(c['b'], 60)}")
         for view in o["calls"]["only_in_a"]:
             print(f"  - {_describe_call_view(view)}  (only in {o['run_a']['run_id']})")
         for view in o["calls"]["only_in_b"]:
@@ -454,7 +471,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
             print(f"  ~ {item['identity']}")
             for c in item["changes"]:
                 print(
-                    f"      {c['field']}: {_format_call_field(c['field'], c['a'])} → "
+                    f"      {c['field']}: {_format_call_field(c['field'], c['a'])} {_ARROW} "
                     f"{_format_call_field(c['field'], c['b'])}"
                 )
         s = o["summary"]
@@ -781,9 +798,9 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
     def render(o):
         print(
-            f"✅ {o['run_id']} replayed offline ({o['status']}), no model or tool calls"
+            f"{_OK} {o['run_id']} replayed offline ({o['status']}), no model or tool calls"
             if o["ok"]
-            else f"❌ {o['run_id']}: {o.get('divergence') or o.get('error')}"
+            else f"{_FAIL} {o['run_id']}: {o.get('divergence') or o.get('error')}"
         )
 
     _emit(out, args.json, render)
@@ -801,7 +818,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     def render(results):
         for r in results:
             print(
-                ("✅ " if r["ok"] else "❌ ")
+                (f"{_OK} " if r["ok"] else f"{_FAIL} ")
                 + r["run_id"]
                 + ("" if r["ok"] else f": {r.get('divergence') or r.get('error')}")
             )
@@ -947,7 +964,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     def render(findings):
         for f in findings:
-            print(f"{f['file']}:{f['line']}: {f['call']} — {f['advice']}")
+            print(f"{f['file']}:{f['line']}: {f['call']} {_DASH} {f['advice']}")
         print(
             f"{len(findings)} finding{'s' if len(findings) != 1 else ''} in {len(files)} file{'s' if len(files) != 1 else ''} (best-effort: this can't see everything)"
         )

@@ -693,29 +693,6 @@ pub fn render_text(v: &Value) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn since_parses() {
-        assert_eq!(parse_since("7d").unwrap(), 7 * 86_400_000);
-        assert_eq!(parse_since("30m").unwrap(), 30 * 60_000);
-        assert!(parse_since("7w").is_err());
-    }
-
-    #[test]
-    fn scopes_filter_and_group() {
-        assert!(in_scope("p/org:1/store:2", Some("p/org:1")));
-        assert!(!in_scope("p/org:10", Some("p/org:1")));
-        assert_eq!(
-            group_of("p/org:1/store:2/conv:x", Some("p/org:1")),
-            "p/org:1/store:2"
-        );
-        assert_eq!(group_of("p/org:1", None), "p");
-    }
-}
-
 // ---------------------------------------------------------------- run timeline / log reader
 
 /// One tool's aggregated results in a run report.
@@ -1465,4 +1442,27 @@ pub fn render_run(v: &Value) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn since_parses() {
+        assert_eq!(parse_since("7d").unwrap(), 7 * 86_400_000);
+        assert_eq!(parse_since("30m").unwrap(), 30 * 60_000);
+        assert!(parse_since("7w").is_err());
+    }
+
+    #[test]
+    fn scopes_filter_and_group() {
+        assert!(in_scope("p/org:1/store:2", Some("p/org:1")));
+        assert!(!in_scope("p/org:10", Some("p/org:1")));
+        assert_eq!(
+            group_of("p/org:1/store:2/conv:x", Some("p/org:1")),
+            "p/org:1/store:2"
+        );
+        assert_eq!(group_of("p/org:1", None), "p");
+    }
 }

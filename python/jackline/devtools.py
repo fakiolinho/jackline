@@ -259,6 +259,15 @@ def _write_registry(data: dict[str, Any]) -> None:
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        kernel32.CloseHandle(handle)
+        return True
     try:
         os.kill(pid, 0)
         return True
@@ -313,9 +322,17 @@ def _key_string(key: tuple[str, str, str]) -> str:
 
 def _port_free(host: str, port: int) -> bool:
     bind_host = "127.0.0.1" if host == "localhost" else host
+    # A live listener answers; this also detects reusable sockets on Windows
+    # where SO_REUSEADDR can let a second bind succeed.
+    try:
+        with socket.create_connection((bind_host, port), timeout=0.15):
+            return False
+    except OSError:
+        pass
     family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
     with socket.socket(family, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name != "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((bind_host, port))
         except OSError:

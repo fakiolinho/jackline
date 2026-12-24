@@ -86,8 +86,8 @@ def _install() -> None:
         return
     _orig_connect = socket.socket.connect
     _orig_connect_ex = socket.socket.connect_ex
-    _orig_sendto = socket.socket.sendto
-    _orig_sendmsg = socket.socket.sendmsg
+    _orig_sendto = getattr(socket.socket, "sendto", None)
+    _orig_sendmsg = getattr(socket.socket, "sendmsg", None)
     _orig_getaddrinfo = socket.getaddrinfo
     _orig_gethostbyname = socket.gethostbyname
     _orig_gethostbyname_ex = socket.gethostbyname_ex
@@ -166,8 +166,10 @@ def _install() -> None:
 
     socket.socket.connect = connect  # type: ignore[method-assign]
     socket.socket.connect_ex = connect_ex  # type: ignore[method-assign]
-    socket.socket.sendto = sendto  # type: ignore[method-assign]
-    socket.socket.sendmsg = sendmsg  # type: ignore[method-assign]
+    if _orig_sendto is not None:
+        socket.socket.sendto = sendto  # type: ignore[method-assign]
+    if _orig_sendmsg is not None:
+        socket.socket.sendmsg = sendmsg  # type: ignore[method-assign]
     socket.getaddrinfo = getaddrinfo  # type: ignore[assignment]
     socket.gethostbyname = gethostbyname
     socket.gethostbyname_ex = gethostbyname_ex

@@ -70,7 +70,6 @@ def test_devtools_port_registry_reuses_and_allocates_ports(tmp_path, monkeypatch
 
     # Hold the preferred port: a new project should move to the next free port.
     blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     blocker.bind(("127.0.0.1", devtools.DEFAULT_PORT))
     blocker.listen(1)
     try:
