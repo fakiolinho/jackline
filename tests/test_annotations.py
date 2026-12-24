@@ -115,6 +115,17 @@ def test_devtools_annotations_api_and_ui(tmp_path):
             raise AssertionError("empty label should be rejected")
         except Exception as exc:  # urllib raises HTTPError with code 400
             assert getattr(exc, "code", None) == 400
+        cross = Request(
+            f"{base}/api/annotations",
+            data=json.dumps({"target": "span", "target_id": "sp-1", "label": "good"}).encode(),
+            headers={"content-type": "application/json", "origin": "http://evil.example"},
+            method="POST",
+        )
+        try:
+            urlopen(cross)
+            raise AssertionError("cross-origin POST should be rejected")
+        except Exception as exc:
+            assert getattr(exc, "code", None) == 403
     finally:
         server.shutdown()
         server.server_close()

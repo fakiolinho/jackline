@@ -266,10 +266,21 @@ def _handler(
         def _json(self, value: Any, status: int = 200) -> None:
             self._send(status, json.dumps(value, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
+        def _same_origin(self) -> bool:
+            origin = self.headers.get("origin")
+            if not origin:
+                return True
+            parsed = urlparse(origin)
+            host = self.headers.get("host") or ""
+            return parsed.scheme in ("http", "https") and bool(host) and parsed.netloc == host
+
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path != "/api/annotations":
                 self._json({"error": "not found"}, 404)
+                return
+            if not self._same_origin():
+                self._json({"error": "cross-origin annotation writes are not allowed"}, 403)
                 return
             try:
                 length = int(self.headers.get("content-length") or 0)
