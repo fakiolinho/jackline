@@ -20,6 +20,7 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`verify MODULE:FUNCTION`](#jackline-verify) | Replay every finished run, for CI. |
 | [`snapshot [JOURNAL] RUN`](#jackline-snapshot) | Cut a run into a portable test fixture journal. |
 | [`ui [--port 8011]`](#jackline-ui) | Serve the local trace and journal devtools UI. |
+| [`eval CASES`](#jackline-eval) | Run labelled eval cases over recorded runs and compare regressions. |
 | [`saves [--since 7d]`](#jackline-saves) | What the guardrails stopped: refused calls, denials, duplicate actions prevented. |
 | [`policy simulate`](../guides/policy-simulation.md) | Re-evaluate a candidate policy over the calls a journal recorded (prototype). |
 | [`check PATH...`](#jackline-check) | Lint agent code for non-determinism and unmediated calls. |
@@ -51,7 +52,7 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | Code | Meaning |
 |---|---|
 | `0` | Success. For `replay` and `verify`: every run replayed cleanly. For `diff`: the runs are identical. For `check`: no findings. |
-| `1` | `replay` or `verify`: a run diverged or failed to replay. `diff`: the runs differ. `check`: at least one finding. `explain`: no such call in the run. |
+| `1` | `replay` or `verify`: a run diverged or failed to replay. `diff`: the runs differ. `eval`: a case failed or regressed. `check`: at least one finding. `explain`: no such call in the run. |
 | `2` | A Jackline error, printed as `error: ...` on stderr: the run isn't in the journal, the journal's hash chain is broken, and so on. Also usage errors: no journal at `--journal`, an agent not given as `module:function`, or one that can't be imported. |
 
 ## The example journal
@@ -345,6 +346,18 @@ remembered port, or picks the next free port in `8011-8100` for parallel
 projects; `--status` lists active servers and `--stop` stops the matching one. It also serves `/embed.js`, which defines a
 `<jackline-devtools>` custom element for embedding the UI in a side panel. See
 [Local devtools UI](../guides/devtools.md).
+
+## `jackline eval`
+
+```text
+jackline [--journal J] [--json] eval CASES [--agent MODULE:FUNCTION] [--judge MODULE:FUNCTION] [--out REPORT.json] [--baseline REPORT.json]
+```
+
+Runs labelled eval cases over a journal. Cases are JSON, JSONL, or an object
+with `cases`; see [Evals and regression runs](../guides/evals.md) for the case
+format and judges. `--out` writes the JSON report, and `--baseline` compares it
+with a previous experiment, reporting regressions and exiting 1 on a failure or
+regression.
 
 ## `jackline saves`
 

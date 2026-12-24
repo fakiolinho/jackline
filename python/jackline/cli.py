@@ -554,6 +554,45 @@ def _render_devtools_stopped(rows: list[dict[str, Any]]) -> None:
         print(f"Stopped Jackline devtools for {row.get('project', '?')} at {row.get('url', '?')}")
 
 
+def cmd_eval(args: argparse.Namespace) -> int:
+    from . import evals
+
+    try:
+        name, cases = evals.load_cases(args.cases)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise _UsageError(f"can't read eval cases `{args.cases}`: {exc}") from None
+    agent = _load_agent(args.agent) if args.agent else None
+    judge = _load_agent(args.judge) if args.judge else None
+    report = evals.run_eval(cases, journal=args.journal, agent=agent, judge=judge, name=name)
+    if args.baseline:
+        try:
+            baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise _UsageError(f"can't read baseline `{args.baseline}`: {exc}") from None
+        report["comparison"] = evals.compare_reports(baseline, report)
+    if args.out:
+        Path(args.out).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def render(o: dict[str, Any]):
+        for case in o["cases"]:
+            mark = _OK if case["passed"] else _FAIL
+            print(f"{mark} {case['id']} ({case['run_id']})")
+            for check in case["checks"]:
+                if not check["passed"]:
+                    print(f"    {check['name']}: {check.get('detail') or 'failed'}")
+        print(f"{o['passed']}/{o['total']} cases passed")
+        comp = o.get("comparison")
+        if comp:
+            if comp["regressions"]:
+                print(f"Regressions: {', '.join(r['id'] for r in comp['regressions'])}")
+            if comp["fixed"]:
+                print(f"Fixed: {', '.join(r['id'] for r in comp['fixed'])}")
+
+    _emit(report, args.json, render)
+    regressions = bool(report.get("comparison", {}).get("regressions"))
+    return 1 if report["failed"] or regressions else 0
+
+
 def cmd_policy_simulate(args: argparse.Namespace) -> int:
     from .policy import Policy
     from .simulate import format_report, simulate
@@ -1020,6 +1059,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--status", action="store_true", help="list active Jackline devtools servers and exit")
     p.add_argument("--stop", action="store_true", help="stop the matching project's devtools server and exit")
     p.set_defaults(fn=cmd_ui)
+    p = sub.add_parser("eval", help="run labelled eval cases over recorded runs")
+    p.add_argument("cases", help="JSON or JSONL file of cases")
+    p.add_argument("--agent", help="module:function to replay each run before checking (optional)")
+    p.add_argument("--judge", help="module:function judge(context) -> bool or (bool, reason)")
+    p.add_argument("--out", help="write the JSON eval report to this file")
+    p.add_argument("--baseline", help="previous JSON report; fail on regressions")
+    p.set_defaults(fn=cmd_eval)
     p = sub.add_parser("policy", help="inspect and simulate policies")
     policy_sub = p.add_subparsers(dest="policy_command", required=True)
     ps = policy_sub.add_parser("simulate", help="re-evaluate a candidate policy over recorded calls")
