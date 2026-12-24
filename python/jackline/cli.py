@@ -9,6 +9,7 @@
     jackline policy simulate         re-evaluate a candidate policy over recorded calls
     jackline snapshot RUN --until CALL -o OUT
                                       cut a run into a test fixture journal
+    jackline ui [--port 8011]         local trace and journal devtools UI
     jackline check PATH...           best-effort lint for agent code
 
 Every command takes ``--journal`` (default ``jackline.db``) and ``--json``.
@@ -493,6 +494,14 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ui(args: argparse.Namespace) -> int:
+    from .devtools import serve
+
+    journal = args.journal if Path(args.journal).is_file() else None
+    serve(journal=journal, traces=args.traces, host=args.host, port=args.port)
+    return 0
+
+
 def cmd_policy_simulate(args: argparse.Namespace) -> int:
     from .policy import Policy
     from .simulate import format_report, simulate
@@ -951,6 +960,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--until", metavar="CALL", help="call identity like root#3 to stop after")
     p.add_argument("-o", "--out", required=True, help="new journal file to write")
     p.set_defaults(fn=cmd_snapshot)
+    p = sub.add_parser("ui", help="local trace and journal devtools UI")
+    p.add_argument("--host", default="127.0.0.1", help="bind address (loopback only; default: 127.0.0.1)")
+    p.add_argument("--port", type=int, default=8011, help="port (default: 8011)")
+    p.add_argument("--traces", help="JSONL span file (default: JACKLINE_TRACE_FILE)")
+    p.set_defaults(fn=cmd_ui)
     p = sub.add_parser("policy", help="inspect and simulate policies")
     policy_sub = p.add_subparsers(dest="policy_command", required=True)
     ps = policy_sub.add_parser("simulate", help="re-evaluate a candidate policy over recorded calls")
@@ -967,7 +981,7 @@ def main(argv: list[str] | None = None) -> int:
             source, _ = _snapshot_inputs(args)
             if not Path(source).is_file():
                 raise _UsageError(f"no journal at {source} (pass --journal PATH before the command)")
-        elif args.command != "check":
+        elif args.command not in ("check", "ui"):
             for journal in dict.fromkeys([args.journal, getattr(args, "journal_b", None)]):
                 if journal and not Path(journal).is_file():
                     raise _UsageError(f"no journal at {journal} (pass --journal PATH before the command)")

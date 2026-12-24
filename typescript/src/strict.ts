@@ -195,6 +195,7 @@ function install(): void {
   savedSync = {};
   for (const name of ["spawnSync", "execSync", "execFileSync"]) {
     const originalFn = cp[name];
+    if (originalFn === undefined) continue;
     savedSync[name] = originalFn;
     cp[name] = function (this: unknown, ...args: unknown[]): unknown {
       check("subprocess");

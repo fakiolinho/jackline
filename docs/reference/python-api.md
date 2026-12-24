@@ -404,6 +404,21 @@ background threads that don't inherit the context, or process functions bound
 with `from os import ...` before strict mode starts. Use it as a warning rail
 alongside `jackline check` and a sandbox, not as the only control.
 
+### `jl.telemetry`
+
+Local OpenInference-shaped tracing. Tracing is off unless configured:
+
+```python
+jl.telemetry.configure("traces.jsonl")      # or set JACKLINE_TRACE_FILE
+with jl.telemetry.span("retrieve", kind="RETRIEVER", input={"q": "x"}) as span:
+    span.output = {"docs": []}
+jl.telemetry.disable()
+```
+
+A run records an `AGENT` root span, nested `LLM`/`TOOL` spans for effects, and
+your custom spans. `JACKLINE_TRACE_PAYLOADS=0` or `capture_payloads=False` omits
+inputs/outputs. `recent()` returns the in-memory spans; `reset()` clears state.
+
 ## Values and labels
 
 ### `jl.Handle`

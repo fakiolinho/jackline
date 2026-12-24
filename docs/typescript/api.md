@@ -198,6 +198,20 @@ After a crash, `jl.resume` runs the agent again from the start: completed calls 
 
 `await jl.mcp.connect(client, name)` wraps a connected `Client` from `@modelcontextprotocol/sdk` (anything with `listTools()` and `callTool({ name, arguments })`). `server.tool(name, { effect, output })` returns a Jackline tool whose manifest is pinned when granted; if the server changes it, calls are refused with `ManifestChanged`.
 
+## Telemetry
+
+```ts
+jl.telemetry.configure("traces.jsonl"); // or JACKLINE_TRACE_FILE
+await jl.telemetry.span("retrieve", { kind: "RETRIEVER", input: { q: "x" } }, async (span) => {
+  span.output = { docs: [] };
+});
+jl.telemetry.disable();
+```
+
+Runs emit `AGENT` root spans with nested `LLM` and `TOOL` spans, plus custom
+spans. `configure(path, { capturePayloads: false })` or
+`JACKLINE_TRACE_PAYLOADS=0` omits payloads. `recent()` returns in-memory spans.
+
 ## Journals
 
 `jl.journal.memory()` and `jl.journal.open(path)` return a `Journal` you can pass as `journal`. `jl.journal.entries(runId, { journal })` returns a run's entries after checking the hash chain (throwing `JournalTampered` if it's broken), and `jl.journal.runs({ journal })` lists runs. Entries use the shared journal format's own keys (`effect_id`, `cost_bound`, ...).

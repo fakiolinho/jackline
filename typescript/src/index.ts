@@ -18,6 +18,7 @@ export * as journal from "./journal.js";
 export * as mcp from "./mcp.js";
 export * as mock from "./mock.js";
 export * as models from "./models.js";
+export * as telemetry from "./telemetry.js";
 
 export {
   approve,

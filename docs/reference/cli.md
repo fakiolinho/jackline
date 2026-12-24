@@ -19,6 +19,7 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`replay MODULE:FUNCTION RUN`](#jackline-replay) | Replay a run offline. |
 | [`verify MODULE:FUNCTION`](#jackline-verify) | Replay every finished run, for CI. |
 | [`snapshot [JOURNAL] RUN`](#jackline-snapshot) | Cut a run into a portable test fixture journal. |
+| [`ui [--port 8011]`](#jackline-ui) | Serve the local trace and journal devtools UI. |
 | [`saves [--since 7d]`](#jackline-saves) | What the guardrails stopped: refused calls, denials, duplicate actions prevented. |
 | [`policy simulate`](../guides/policy-simulation.md) | Re-evaluate a candidate policy over the calls a journal recorded (prototype). |
 | [`check PATH...`](#jackline-check) | Lint agent code for non-determinism and unmediated calls. |
@@ -330,6 +331,18 @@ snapshot r1 -> fixture.journal (4 entries, through root#0)
 ```
 
 The fixture can be replayed offline with [`jackline replay`](#jackline-replay) or `jl.replay` for its recorded prefix, and resumed with `jl.resume(agent, RUN, journal=OUT)` to replay the recorded calls and run the remaining calls live (cut-point replay). With `--json`, the result has `run_id`, `source`, `output`, `until` and `entries`. A missing journal, an unknown run or call, or an existing output is an error (exit code 2); it leaves no partial output file behind and never overwrites an existing one.
+
+## `jackline ui`
+
+```text
+jackline [--journal J] ui [--traces FILE] [--port 8011] [--host 127.0.0.1]
+```
+
+Serves the local Jackline devtools UI on a loopback address: trace summaries and
+span trees from the OpenInference JSONL file (or `JACKLINE_TRACE_FILE`), plus
+journal runs and entries. It also serves `/embed.js`, which defines a
+`<jackline-devtools>` custom element for embedding the UI in a side panel. See
+[Local devtools UI](../guides/devtools.md).
 
 ## `jackline saves`
 

@@ -35,6 +35,7 @@ import {
   type RefusalData,
 } from "./errors.js";
 import { openJournal, type JournalLike } from "./journal.js";
+import * as telemetry from "./telemetry.js";
 import { manifestDigest, modelMessage, type NativeKernel } from "./native.js";
 import { readers, type Constraint, type Label, type LabelSpec, type Policy, type Readers } from "./policy.js";
 import { strictSchema, validate, type JsonSchema } from "./schema.js";
@@ -861,8 +862,9 @@ export class Run {
       const inputs = [...(o.inputs ?? [])];
       const data = toData(args, this, inputs);
       let cost: Json | null = null;
-      if (o.cost && s.mode !== "replay") {
-        const c = withMediatedEffect(() => o.cost());
+      const costFn = o.cost;
+      if (costFn && s.mode !== "replay") {
+        const c = withMediatedEffect(() => costFn());
         cost = c instanceof Promise ? await c : c;
       }
       if (ticket.wait) await ticket.wait;
@@ -891,6 +893,30 @@ export class Run {
   }
 
   private async effect(
+    kind: string,
+    target: string,
+    args: unknown,
+    execute: (ctx: EffectContext) => unknown,
+    effectClass: EffectClass,
+    o: EffectOptions = {},
+  ): Promise<Handle> {
+    return telemetry.effectSpan(this._state.runId, this._state.mode, kind, target, args, async (span) => {
+      try {
+        const handle = await this.effectInner(kind, target, args, execute, effectClass, o);
+        const impl = handleImpl(handle);
+        if (impl !== undefined) span.output = impl.resolve();
+        return handle;
+      } catch (err) {
+        span.setStatus(
+          "ERROR",
+          `${err instanceof Error ? err.name : typeof err}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        throw err;
+      }
+    });
+  }
+
+  private async effectInner(
     kind: string,
     target: string,
     args: unknown,
@@ -951,8 +977,9 @@ export class Run {
     for (;;) {
       if (proposal.status === "needs_approval") {
         const req = approvalRequestFromKernel(proposal.request as Json);
-        if (s.mode === "replay" || s.approver === null) throw (s.interrupt = new Paused(req));
-        const decision: Decision = await withMediatedEffect(() => ask(s.approver, req));
+        const approver = s.approver;
+        if (s.mode === "replay" || approver === null) throw (s.interrupt = new Paused(req));
+        const decision: Decision = await withMediatedEffect(() => ask(approver, req));
         if (decision.kind === "pause") throw (s.interrupt = new Paused(req));
         s.check();
         proposal = s.guard(
@@ -1421,6 +1448,19 @@ function result<R>(status: RunStatus, runId: string, spent: Json, extra: Partial
 }
 
 async function drive<R>(run: Run, agent: Agent<unknown[], R>, args: unknown[]): Promise<RunResult<R>> {
+  return telemetry.runSpan(run._state.runId, run._state.mode, agent.name || "agent", args, async (span) => {
+    const result = await driveInner(run, agent, args);
+    if (result.status === "completed") {
+      span.output = result.value;
+    } else {
+      const error = result.error;
+      span.setStatus("ERROR", `${result.status}${error != null ? `: ${errorMessage(error)}` : ""}`);
+    }
+    return result;
+  });
+}
+
+async function driveInner<R>(run: Run, agent: Agent<unknown[], R>, args: unknown[]): Promise<RunResult<R>> {
   const s = run._state;
   const { kernel, key, runId } = s;
   let value: R | undefined;

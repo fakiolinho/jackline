@@ -109,7 +109,7 @@ describe("strict mode", () => {
         { journal: jl.journal.memory() },
       ),
     );
-    expect(result.status, result.error).toBe("completed");
+    expect(result.status, String(result.error)).toBe("completed");
     expect(result.value).toBe("ok");
   });
 
@@ -163,7 +163,7 @@ describe("strict mode", () => {
           { journal: jl.journal.memory() },
         ),
       );
-      expect(result.status, result.error).toBe("completed");
+      expect(result.status, String(result.error)).toBe("completed");
       expect(result.value).toBe("ok");
     } finally {
       server.close();
@@ -216,7 +216,7 @@ describe("strict mode", () => {
           { journal: jl.journal.memory() },
         ),
       );
-      expect(result.status, result.error).toBe("completed");
+      expect(result.status, String(result.error)).toBe("completed");
       expect(result.value).toBe("ping");
     } finally {
       receiver.close();
@@ -252,7 +252,7 @@ describe("strict mode", () => {
         { journal: jl.journal.memory() },
       ),
     );
-    expect(result.status, result.error).toBe("completed");
+    expect(result.status, String(result.error)).toBe("completed");
     expect(result.value).toBe("ok");
     expect(Worker).toBe(originalWorker);
   });
@@ -278,7 +278,7 @@ describe("strict mode", () => {
         { journal: jl.journal.memory() },
       ),
     );
-    expect(result.status, result.error).toBe("completed");
+    expect(result.status, String(result.error)).toBe("completed");
     expect(typeof result.value).toBe("string");
   });
 
@@ -299,7 +299,7 @@ describe("strict mode", () => {
           { journal: jl.journal.memory() },
         ),
       );
-      expect(result.status, result.error).toBe("completed");
+      expect(result.status, String(result.error)).toBe("completed");
       expect(result.value).toBe("connected");
     } finally {
       server.close();
@@ -326,7 +326,7 @@ describe("strict mode", () => {
           { journal: jl.journal.memory() },
         ),
       );
-      expect(result.status, result.error).toBe("completed");
+      expect(result.status, String(result.error)).toBe("completed");
       expect(result.value).toBe("ok");
     } finally {
       server.close();

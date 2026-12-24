@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
 from . import _jackline
+from . import telemetry as _telemetry
 from .approvals import ApprovalRequest, Approver, Receipt, _ask
 from .errors import DeadlineExceeded, Divergence, EffectFailed, HandleMisuse, Refused, StepLimit, refused_error
 from .policy import LabelSpec, Policy, readers
@@ -486,6 +487,24 @@ class Run:
         return status == "replayed"
 
     async def _effect(
+        self,
+        kind: str,
+        target: str,
+        args: Any,
+        execute: Callable[[EffectContext], Awaitable[Any]],
+        effect_class: EffectClass,
+        **kwargs: Any,
+    ) -> Handle:
+        with _telemetry.effect_span(self, kind, target, args, kwargs) as span:
+            try:
+                handle = await self._effect_inner(kind, target, args, execute, effect_class, **kwargs)
+                span.output = _telemetry.value_of(handle)
+                return handle
+            except BaseException as exc:
+                span.set_status("ERROR", f"{type(exc).__name__}: {exc}")
+                raise
+
+    async def _effect_inner(
         self,
         kind: str,
         target: str,
@@ -964,6 +983,19 @@ def _resolve_code_version(code_version: str | None) -> str | None:
 
 
 async def _drive(
+    kernel: _jackline.Kernel, run: Run, agent: Callable[..., Awaitable[Any]], args: list[Any]
+) -> RunResult:
+    with _telemetry.run_span(run, agent, args) as span:
+        result = await _drive_inner(kernel, run, agent, args)
+        if result.status == "completed":
+            span.output = result.value
+        else:
+            detail = f"{result.status}: {result.error}" if result.error is not None else result.status
+            span.set_status("ERROR", detail)
+        return result
+
+
+async def _drive_inner(
     kernel: _jackline.Kernel, run: Run, agent: Callable[..., Awaitable[Any]], args: list[Any]
 ) -> RunResult:
     token = _task_path.set("root")

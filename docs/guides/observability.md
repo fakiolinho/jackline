@@ -1,6 +1,6 @@
 # Observability platforms and tracing
 
-Jackline exports one OpenTelemetry (OTLP/HTTP) stream that speaks **OpenInference** and **OTel GenAI** conventions, so the same gateway events can feed Phoenix, Langfuse, LangSmith, Opik, Braintrust, Weave, LangWatch or any OTLP collector. You do not need a PHP, Python or JavaScript OpenTelemetry SDK in the agent; point the gateway at the platform and your agent stays unchanged.
+Library runs can also record local OpenInference-shaped spans for the embedded devtools UI; see [Local devtools UI](devtools.md). The gateway exports one OpenTelemetry (OTLP/HTTP) stream that speaks **OpenInference** and **OTel GenAI** conventions, so the same gateway events can feed Phoenix, Langfuse, LangSmith, Opik, Braintrust, Weave, LangWatch or any OTLP collector. You do not need a PHP, Python or JavaScript OpenTelemetry SDK in the agent; point the gateway at the platform and your agent stays unchanged.
 
 What every gateway call exports:
 
