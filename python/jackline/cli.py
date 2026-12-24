@@ -10,6 +10,7 @@
     jackline playground RUN --agent module:function
                                       re-run with edited prompt/model under budget
     jackline sandbox init DIR         generate a hardened gateway + agent compose sandbox
+    jackline postmortem RUN           analyse a recorded run: timeline, traces, annotations
     jackline snapshot RUN --until CALL -o OUT
                                       cut a run into a test fixture journal
     jackline ui [--port 8011]         local trace and journal devtools UI
@@ -540,6 +541,25 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
 
     _emit(out, args.json, render)
     return 0
+
+
+def cmd_postmortem(args: argparse.Namespace) -> int:
+    from . import postmortem
+
+    try:
+        data = postmortem.report(
+            args.run,
+            journal=args.journal,
+            traces=args.traces,
+            annotations=args.annotations,
+            baseline=args.baseline,
+        )
+    except (ValueError, JacklineError) as exc:
+        raise _UsageError(str(exc)) from None
+    if args.out:
+        Path(args.out).write_text(json.dumps(data, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
+    _emit(data, args.json, lambda o: print(postmortem.render_text(o)))
+    return 1 if data.get("tampered") else 0
 
 
 def cmd_sandbox(args: argparse.Namespace) -> int:
@@ -1257,6 +1277,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--until", metavar="CALL", help="call identity like root#3 to stop after")
     p.add_argument("-o", "--out", required=True, help="new journal file to write")
     p.set_defaults(fn=cmd_snapshot)
+    p = sub.add_parser("postmortem", help="analyse a recorded run: timeline, traces, annotations and next steps")
+    p.add_argument("run", help="recorded run id")
+    p.add_argument("--traces", help="span JSONL file (default: JACKLINE_TRACE_FILE)")
+    p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
+    p.add_argument("--baseline", help="optional earlier run id to compare against")
+    p.add_argument("--out", help="write the JSON postmortem report to this file")
+    p.set_defaults(fn=cmd_postmortem)
     p = sub.add_parser("sandbox", help="generate/run a hardened coding-agent Docker sandbox")
     sandbox_sub = p.add_subparsers(dest="sandbox_command", required=True)
     sb = sandbox_sub.add_parser("init", help="write compose.yaml, jackline.toml and a workspace directory")

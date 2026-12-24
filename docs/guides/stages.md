@@ -1,0 +1,122 @@
+# One line across local dev, production and postmortem
+
+Jackline uses the same native TOML policy/budget model, journal format and
+OpenInference span stream in every stage. You do not maintain a separate weak
+local policy and a stronger production policy, and the trace that helps you
+develop is the same trace you inspect after an incident.
+
+## 1. Local development: iterate with guardrails on
+
+Run the agent under real policy and budget checks with local tracing enabled:
+
+```python
+import jackline as jl
+
+policy = jl.Policy.load("jackline.toml")   # same rules as production
+result = await jl.start(
+    agent,
+    journal="dev.db",
+    policy=policy,
+    budget=jl.Budget(usd=0.50, minutes=5),
+)
+```
+
+```bash
+export JACKLINE_TRACE_FILE=traces.jsonl
+jackline ui --journal dev.db --traces traces.jsonl
+```
+
+Use the local side drawer (`/embed.js`, `<jackline-devtools-drawer>`) or the
+DevTools UI to inspect the waterfall, Dialogue tab, annotations and span
+details while you develop. Then iterate quickly:
+
+- `jackline playground RUN --agent ...` — edit prompt/system/model from a recorded run.
+- `jackline eval cases.json --judge-model ...` — replay cases, regression reports and LLM judging.
+- `jackline policy simulate --policy jackline.toml` — test a policy change against history.
+- `jackline annotate RUN --label good` / `jackline annotations --promote cases.json` — turn feedback into eval cases.
+- `jl.postmortem.report(...)` / `jackline postmortem RUN` — check what would be in an incident report.
+
+Local runs use the same refusal codes, approval checks, labels and budget logic
+as the gateway. The same gateway config can be exercised with
+`jackline-gateway verify` and `jackline-gateway describe`.
+
+## 2. Production: enforce and observe in real time
+
+Run the gateway with that same `jackline.toml` in `enforce` mode. The gateway
+keeps provider keys server-side, enforces policy, budgets, tripwires, approvals
+and egress allow-lists, and writes the shared format-1 journal plus its gateway
+tables.
+
+For live inspection, choose one or both trace sinks:
+
+```toml
+# Send OpenInference spans to a collector / Phoenix (protobuf default, JSON supported)
+[otel]
+endpoint = "https://phoenix.example.com"
+project_name = "support-agent"
+
+# Or, for local debugging, send JSON spans straight to the local DevTools server
+# endpoint = "http://127.0.0.1:8011"
+# format = "json"
+```
+
+```bash
+jackline-gateway serve --config jackline.toml
+jackline-gateway report --config jackline.toml --since 7d --scope agents/task:*
+jackline ui --journal /var/lib/jackline/journal.db --traces gateway-traces.jsonl
+```
+
+The local DevTools server accepts `POST /v1/traces` OTLP JSON when started with
+`--traces`, so production gateway spans can appear in the same trace/dialogue
+UI while the gateway keeps exporting to Phoenix. Gateway journals are readable
+by DevTools for run timelines, search, annotations and postmortem cards; the
+live toggle refreshes while a task runs. Delegated capabilities propagate
+labels and lineage through signed headers and a journal-backed sub-budget
+ledger (shared through the journal file, with Redis/PostgreSQL used for shared
+parent budget counters).
+
+## 3. Postmortem: reconstruct what happened
+
+After an incident, use the recorded journal + trace + annotations without
+executing anything:
+
+```bash
+jackline --journal runs.db postmortem RUN-ID \
+  --traces traces.jsonl \
+  --annotations runs.db.annotations.jsonl \
+  --baseline good-run \
+  --out incident.json
+```
+
+The report includes:
+
+- outcome/error, spend and tokens, effect/LLM/tool counts;
+- policy rules and budget limits from the recorded run;
+- a timeline of calls, refusals, approvals and run end;
+- trace summaries with error counts and span details when spans are available;
+- human annotations, optional baseline diff and findings;
+- suggested next steps (`annotate`, `snapshot`, promote eval case, simulate policy).
+
+DevTools also exposes `GET /api/postmortem/RUN_ID` and shows the same summary
+card above a journal run's entries. `jackline postmortem --json` or `--out`
+produces machine-readable data for incident tickets or dashboards; the report
+reads stored fields only, so gateway payload redaction/hashing rules still
+apply to what can appear in it.
+
+## The shared loop
+
+```
+local dev (playground/evals/annotations)
+      │  same policy + budget model + journal + span schema
+      ▼
+production gateway (enforce + OTLP/journal + live DevTools)
+      │  same journal entries, labels, refusals and span attributes
+      ▼
+postmortem (timeline + traces + annotations + baseline)
+      │  annotate / snapshot / promote to eval / simulate policy
+      └──────────────────────────────────────────────────────▶ back to local dev
+```
+
+That is the intended “one line” model: guardrails and budgets are enforced by
+the same primitives everywhere, while traces and journals make performance and
+incidents observable across the whole lifecycle.

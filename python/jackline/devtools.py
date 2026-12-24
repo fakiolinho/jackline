@@ -19,7 +19,7 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import urlopen
 
 try:
@@ -29,6 +29,7 @@ except ImportError:  # pragma: no cover - Windows
 
 from . import annotations as _annotations
 from . import journal as _journal
+from . import postmortem as _postmortem
 
 __all__ = ["create_server", "serve"]
 
@@ -551,6 +552,23 @@ def _handler(
                 return
             if path == "/api/evals":
                 self._json({"reports": _eval_reports(evals)})
+                return
+            if path.startswith("/api/postmortem/"):
+                run_id = unquote(path.removeprefix("/api/postmortem/").strip("/"))
+                if journal_path is None:
+                    self._json({"error": "no journal configured"}, 404)
+                    return
+                try:
+                    report = _postmortem.report(
+                        run_id,
+                        journal=journal_path,
+                        traces=traces_path,
+                        annotations=annotations_path or _annotations.default_path(journal_path),
+                    )
+                except Exception as exc:
+                    self._json({"error": str(exc)}, 404)
+                    return
+                self._json(report)
                 return
             if path == "/api/journal/runs":
                 self._json({"runs": _journal_runs(journal_path)})
@@ -1540,10 +1558,27 @@ async function loadAnnotations(panelId, payload, query) {
 async function loadRun(runId) {
   const data = await getJSON(`/api/journal/runs/${encodeURIComponent(runId)}`);
   const entries = data.entries || [];
-  $("content").innerHTML = `<div class="card"><div class="card-head"><span>Journal run ${esc(runId)}</span><span class="pill">${entries.length} entries</span></div>
+  $("content").innerHTML = `<div id="postmortemPanel"></div><div class="card"><div class="card-head"><span>Journal run ${esc(runId)}</span><span class="pill">${entries.length} entries</span></div>
     <div class="spans">${entries.map(e => `<div class="span-row" style="grid-template-columns:1fr 120px 80px"><div class="span-name"><span class="kind">${esc(e.kind)}</span>${esc((e.identity && (e.identity.task_path+"#"+e.identity.seq)) || e.target || "")}</div><div>${esc(e.effect_kind || "")}</div><div>${esc(e.status || "")}</div></div>`).join("")}</div></div>
     <div id="runAnnotationPanel"></div>`;
+  loadPostmortem(runId);
   loadAnnotations("runAnnotationPanel", {target:"run", target_id:runId, run_id:runId}, `run_id=${encodeURIComponent(runId)}`);
+}
+
+async function loadPostmortem(runId) {
+  const box = $("postmortemPanel");
+  if (!box) return;
+  try {
+    const p = await getJSON(`/api/postmortem/${encodeURIComponent(runId)}`);
+    const c = p.counts || {};
+    box.innerHTML = `<div class="card"><div class="card-head"><span>Postmortem</span><span class="pill ${p.tampered ? "badge-bad" : "badge-ok"}">${esc(p.status)}</span></div>
+      <div class="spans">
+        <div class="kv">${c.effects || 0} effects · ${c.tool_calls || 0} tools · ${c.llm_calls || 0} LLM · ${c.refusals || 0} refusals · ${c.approvals_denied || 0} denied · ${fmtMs(p.duration_ms)} · $${Number(p.spent_usd || 0).toFixed(6)}</div>
+        ${(p.findings || []).map(f => `<div style="padding:2px 0">• ${esc(f)}</div>`).join("")}
+      </div></div>`;
+  } catch (_) {
+    box.innerHTML = "";
+  }
 }
 
 $("tabTraces").onclick = () => { tab = "traces"; selectedTrace = null; selectedSpan = null; refresh(); };
