@@ -29,6 +29,7 @@ from . import (
     models,
     playground,
     poppy,
+    sandbox,
     simulate,
     telemetry,
 )
@@ -165,6 +166,7 @@ __all__ = [
     "requires_trusted",
     "resolve",
     "resume",
+    "sandbox",
     "simulate",
     "start",
     "strict",

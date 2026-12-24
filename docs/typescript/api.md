@@ -216,6 +216,26 @@ also exports OTLP/HTTP protobuf; `flush()` waits for queued exports.
 `configure(path, { capturePayloads: false })` or `JACKLINE_TRACE_PAYLOADS=0`
 omits payloads. `recent()` returns in-memory spans.
 
+## Integrations
+
+`jl.integrations` records OpenInference spans for clients you pass in, without
+patching anything globally and without extra dependencies:
+
+| Function | What it wraps |
+|---|---|
+| `jl.integrations.instrumentOpenAI(client, { name, provider })` | `chat.completions.create` and `responses.create` as `LLM` spans. |
+| `jl.integrations.instrumentAnthropic(client, { name, provider })` | `messages.create` as an `LLM` span. |
+| `jl.integrations.instrumentMcp(session, { name })` | `callTool`/`call_tool` as a `TOOL` span. |
+| `jl.integrations.instrumentVectorStore(store, { name })` | `query`, `similaritySearch`, `similarity_search`, `search` or `getRelevantDocuments` as `RETRIEVER` spans. |
+| `jl.integrations.instrumentClient(client, { name })` | Auto-detects the shapes above. |
+| `jl.integrations.traced(name, kind, asyncFn)` | Wraps an async function as a named span. |
+
+Spans include messages/model input, normalized output text and token usage, and
+`llm.system`/`llm.model_name` OpenInference attributes through the same
+JSONL/OTLP pipeline as `jl.telemetry`. Wrapped methods are idempotent and record
+errors before rethrowing. Instrumentation only observes calls; use Jackline
+model adapters/tools for policy, budgets and journal enforcement.
+
 ## Journals
 
 `jl.journal.memory()` and `jl.journal.open(path)` return a `Journal` you can pass as `journal`. `jl.journal.entries(runId, { journal })` returns a run's entries after checking the hash chain (throwing `JournalTampered` if it's broken), and `jl.journal.runs({ journal })` lists runs. Entries use the shared journal format's own keys (`effect_id`, `cost_bound`, ...).

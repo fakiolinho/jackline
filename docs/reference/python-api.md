@@ -493,6 +493,20 @@ All helpers record OpenInference spans into the active trace/OTLP pipeline and
 delegate to the original client call unchanged. They observe calls only; use
 Jackline model adapters/tools for policy, budget and journal enforcement.
 
+### `jl.sandbox`
+
+```python
+info = jl.sandbox.init("agent-sandbox", repo="~/src/my-repo", allow_hosts=["pypi.org", "github.com"])
+jl.sandbox.up("agent-sandbox")          # docker compose up -d
+jl.sandbox.down("agent-sandbox")        # docker compose down
+```
+
+Generates and runs a hardened two-network Docker sandbox (read-only root,
+dropped capabilities, no-new-privileges, resource limits, only the repo
+mounted). `init` raises `ValueError` for dangerous mounts (`/`, home or an
+ancestor of home) and `FileExistsError` unless `force=True`. See
+[Hardened sandbox](../guides/sandbox.md).
+
 ### `jl.playground`
 
 Re-run a recorded run with edited prompt/model under budget:

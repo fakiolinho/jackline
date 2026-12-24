@@ -22,6 +22,7 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`ui [--port 8011]`](#jackline-ui) | Serve the local trace and journal devtools UI. |
 | [`eval CASES`](#jackline-eval) | Run labelled eval cases over recorded runs and compare regressions. |
 | [`playground RUN`](#jackline-playground) | Re-run a recorded input with edited prompt/model under budget. |
+| [`sandbox init DIR`](#jackline-sandbox) | Generate and run a hardened two-network coding-agent Docker sandbox. |
 | [`annotate RUN`](#jackline-annotate-and-jackline-annotations) | Add quality feedback to a run or trace span. |
 | [`annotations`](#jackline-annotate-and-jackline-annotations) | List local run/span annotations. |
 | [`saves [--since 7d]`](#jackline-saves) | What the guardrails stopped: refused calls, denials, duplicate actions prevented. |
@@ -388,6 +389,23 @@ eval dataset with `--save-case`. See [Prompt playground](../guides/playground.md
 `--judge-model MODULE:MODEL` uses the built-in `jl.evals.llm_judge` with an
 optional `--rubric` and per-case hard `--judge-budget-usd` cap (default $0.25).
 It is mutually exclusive with `--judge`. See [Evals](../guides/evals.md).
+
+## `jackline sandbox`
+
+```text
+jackline sandbox init DIR [--repo PATH] [--agent-image IMAGE] [--gateway-image IMAGE]
+  [--workspace /workspace] [--scope agents/task:1] [--allow-host HOST]...
+  [--cpus N] [--memory 2g] [--pids-limit N] [--force]
+jackline sandbox up DIR [--no-detach]
+jackline sandbox down DIR [--volumes]
+```
+
+Generates `compose.yaml` and `jackline.toml` for a disposable coding-agent
+sandbox with an internal agent network, gateway-only egress proxy, read-only
+root filesystem, dropped capabilities, no-new-privileges, resource limits and a
+single explicit repository mount. `up`/`down` wrap `docker compose` (override
+the command with `JACKLINE_DOCKER`). Refuses to mount `/`, the home directory
+or an ancestor of home. See [Hardened sandbox](../guides/sandbox.md).
 
 ## `jackline annotate` and `jackline annotations`
 

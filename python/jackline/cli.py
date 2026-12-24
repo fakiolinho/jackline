@@ -9,6 +9,7 @@
     jackline policy simulate         re-evaluate a candidate policy over recorded calls
     jackline playground RUN --agent module:function
                                       re-run with edited prompt/model under budget
+    jackline sandbox init DIR         generate a hardened gateway + agent compose sandbox
     jackline snapshot RUN --until CALL -o OUT
                                       cut a run into a test fixture journal
     jackline ui [--port 8011]         local trace and journal devtools UI
@@ -538,6 +539,50 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         print(f"snapshot {o['run_id']} -> {o['output']} ({o['entries']} entries, {cutoff})")
 
     _emit(out, args.json, render)
+    return 0
+
+
+def cmd_sandbox(args: argparse.Namespace) -> int:
+    from . import sandbox
+
+    if args.sandbox_command == "init":
+        try:
+            from .sandbox import DEFAULT_AGENT_IMAGE, DEFAULT_GATEWAY_IMAGE
+
+            info = sandbox.init(
+                args.directory,
+                agent_image=args.agent_image or DEFAULT_AGENT_IMAGE,
+                gateway_image=args.gateway_image or DEFAULT_GATEWAY_IMAGE,
+                repo=args.repo,
+                workspace=args.workspace,
+                scope=args.scope,
+                allow_hosts=args.allow_host,
+                cpus=args.cpus,
+                memory=args.memory,
+                pids_limit=args.pids_limit,
+                force=args.force,
+            )
+        except (OSError, ValueError) as exc:
+            raise _UsageError(str(exc)) from None
+
+        def render(o: dict[str, Any]):
+            print(f"sandbox files written to {o['directory']}")
+            print(f"  compose: {o['compose']}")
+            print(f"  gateway config: {o['gateway_config']}")
+            print(f"  workspace: {o['repo']} -> {o['workspace']}")
+            print(f"  next: {o['next']}")
+
+        _emit(info, args.json, render)
+        return 0
+    try:
+        if args.sandbox_command == "up":
+            sandbox.up(args.directory, detach=not args.no_detach)
+        else:
+            sandbox.down(args.directory, volumes=args.volumes)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise _UsageError(str(exc)) from None
+    result = {"directory": str(Path(args.directory).expanduser().resolve()), "action": args.sandbox_command}
+    _emit(result, args.json, lambda o: print(f"sandbox {o['action']}: {o['directory']}"))
     return 0
 
 
@@ -1212,6 +1257,29 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--until", metavar="CALL", help="call identity like root#3 to stop after")
     p.add_argument("-o", "--out", required=True, help="new journal file to write")
     p.set_defaults(fn=cmd_snapshot)
+    p = sub.add_parser("sandbox", help="generate/run a hardened coding-agent Docker sandbox")
+    sandbox_sub = p.add_subparsers(dest="sandbox_command", required=True)
+    sb = sandbox_sub.add_parser("init", help="write compose.yaml, jackline.toml and a workspace directory")
+    sb.add_argument("directory", help="sandbox project directory to generate")
+    sb.add_argument("--agent-image", default=None, help="agent container image")
+    sb.add_argument("--gateway-image", default=None, help="gateway container image")
+    sb.add_argument("--repo", help="only host directory mounted into the agent (default: DIR/workspace)")
+    sb.add_argument("--workspace", default="/workspace", help="mount point inside the agent (default: /workspace)")
+    sb.add_argument("--scope", default="agents/task:1", help="proxy/gateway scope for the agent")
+    sb.add_argument("--allow-host", action="append", help="egress host the proxy may reach (repeatable)")
+    sb.add_argument("--cpus", type=float, default=2.0)
+    sb.add_argument("--memory", default="2g")
+    sb.add_argument("--pids-limit", type=int, default=512)
+    sb.add_argument("--force", action="store_true", help="overwrite existing generated files")
+    sb.set_defaults(fn=cmd_sandbox)
+    sb = sandbox_sub.add_parser("up", help="docker compose up the generated sandbox")
+    sb.add_argument("directory")
+    sb.add_argument("--no-detach", action="store_true", help="run in the foreground")
+    sb.set_defaults(fn=cmd_sandbox)
+    sb = sandbox_sub.add_parser("down", help="docker compose down the generated sandbox")
+    sb.add_argument("directory")
+    sb.add_argument("--volumes", action="store_true", help="also remove the journal volume")
+    sb.set_defaults(fn=cmd_sandbox)
     p = sub.add_parser("ui", help="local trace and journal devtools UI")
     p.add_argument("--host", default="127.0.0.1", help="bind address (loopback only; default: 127.0.0.1)")
     p.add_argument("--port", type=int, help="port (default: reuse the project port, or pick a free one in 8011-8100)")
@@ -1282,7 +1350,7 @@ def main(argv: list[str] | None = None) -> int:
             source, _ = _snapshot_inputs(args)
             if not Path(source).is_file():
                 raise _UsageError(f"no journal at {source} (pass --journal PATH before the command)")
-        elif args.command not in ("check", "ui", "annotate", "annotations"):
+        elif args.command not in ("check", "ui", "annotate", "annotations", "sandbox"):
             for journal in dict.fromkeys([args.journal, getattr(args, "journal_b", None)]):
                 if journal and not Path(journal).is_file():
                     raise _UsageError(f"no journal at {journal} (pass --journal PATH before the command)")

@@ -183,8 +183,10 @@ Presets other than Phoenix were built from the vendors' OTLP documentation as of
 
 ## Client and framework instrumentation
 
-`jl.integrations` records OpenInference spans for clients you already own. It
-does not monkeypatch globally, so instrument the specific client you pass in:
+`jl.integrations` records OpenInference spans for clients you already own
+(Python; TypeScript has the same helpers on `jl.integrations` for OpenAI,
+Anthropic, MCP, vector stores and `traced`). It does not monkeypatch globally,
+so instrument the specific client you pass in:
 
 ```python
 from openai import AsyncOpenAI

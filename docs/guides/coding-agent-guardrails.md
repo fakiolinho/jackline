@@ -7,8 +7,11 @@ has nothing valuable to take.
 
 ## 1. Sandbox where the agent executes
 
-Run the agent in a disposable container or devcontainer with only the checkout
-mounted. Do not mount SSH keys, cloud credentials, browser profiles or the host
+Generate a hardened two-network Docker sandbox with `jackline sandbox init DIR
+--repo PATH` (read-only root, dropped capabilities, no-new-privileges, resource
+limits, only the repo mounted) and start it with `jackline sandbox up DIR`; see
+the [sandbox guide](sandbox.md). Or run the agent in your own disposable
+container/devcontainer with only the checkout mounted. Do not mount SSH keys, cloud credentials, browser profiles or the host
 keychain into it. The [sandbox example](https://github.com/fakiolinho/jackline/tree/main/examples/sandbox)
 uses two Docker networks: the agent network has no route out, and the only
 reachable services are the Jackline gateway (`8080`) and its egress proxy

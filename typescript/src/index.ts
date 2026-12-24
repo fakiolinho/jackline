@@ -14,6 +14,7 @@
  */
 
 export * as approvals from "./approvals.js";
+export * as integrations from "./integrations.js";
 export * as journal from "./journal.js";
 export * as mcp from "./mcp.js";
 export * as mock from "./mock.js";
