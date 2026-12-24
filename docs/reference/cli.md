@@ -434,6 +434,12 @@ Adds and lists local quality feedback for runs and spans. Records are JSONL in
 and endorsements. Annotations can be filtered and fed into eval cases. See
 [Local devtools UI](../guides/devtools.md#annotations).
 
+### Gateway TOML policies
+
+`--policy` accepts a Jackline policy JSON/YAML file or a gateway `jackline.toml`
+(mapping its `requires_trusted` rules); use `jl.gateway_config.load` for
+budgets/grants and warnings about gateway-only rules.
+
 ## `jackline saves`
 
 ```text

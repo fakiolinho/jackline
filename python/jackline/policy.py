@@ -143,7 +143,12 @@ class Policy:
 
     @classmethod
     def load(cls, path: str | Path) -> Policy:
-        text = Path(path).read_text()
+        file = Path(path)
+        text = file.read_text()
+        if file.suffix.lower() == ".toml":
+            from .gateway_config import load as load_gateway_config
+
+            return load_gateway_config(file).policy
         try:
             data = json.loads(text)
         except json.JSONDecodeError:

@@ -963,3 +963,25 @@ Each message is marked `*` when it is new in that call's context. If an earlier 
 - `GET /metrics` serves Prometheus metrics: calls by verdict, settled and estimated cost, the latency added before forwarding, and the time until the provider's response headers.
 
 Logs are JSON on standard output, without prompts or outputs. Set `RUST_LOG=debug` for more.
+
+
+## Using the same gateway config in local library runs
+
+`jl.gateway_config.load("jackline.toml", scope="agents/task:1")` loads the
+native gateway TOML for local dev/tests:
+
+```python
+cfg = jl.gateway_config.load("jackline.toml", scope="agents/task:1")
+result = await jl.start(
+    agent, journal="dev.db",
+    policy=cfg.policy, budget=cfg.budget, grants=cfg.grants,
+)
+```
+
+It selects `policy` (or `default_policy`/the single policy), maps
+`requires_trusted` rules, `allow_tools` grants (when `deny_unlisted` is on) and
+`$`/`steps`/`seconds` limits from matching `[[budget]]` rules. Gateway-only
+features (shell classification, argument constraints, receipts, egress
+allow-lists, context-label `no_flow`, daily/rate limits, output labels) are
+returned in `cfg.warnings` rather than silently ignored. `jl.Policy.load` and
+`jackline policy simulate --policy jackline.toml` also accept gateway TOML.

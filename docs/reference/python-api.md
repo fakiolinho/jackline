@@ -539,6 +539,19 @@ jl.playground.save_case("cases.json", report)
 policy and grants; the default budget is $1 / 2 minutes. See
 [Prompt playground](../guides/playground.md).
 
+### `jl.gateway_config`
+
+```python
+cfg = jl.gateway_config.load("jackline.toml", policy=None, scope="agents/task:1")
+cfg.policy    # jl.Policy mapped from requires_trusted rules
+cfg.budget    # jl.Budget from tightest matching [[budget]] rule
+cfg.grants    # allow_tools list when deny_unlisted is enabled, else None
+cfg.warnings  # gateway-only rules not enforced locally
+```
+
+Loads the native gateway TOML for local library runs and policy experiments.
+`jl.Policy.load("jackline.toml")` uses the same loader.
+
 ## Values and labels
 
 ### `jl.Handle`
@@ -748,7 +761,7 @@ class Policy:
 A list of rules, checked by the kernel on every tool call. Every rule is evaluated and the strictest outcome wins: refuse, then ask for approval, then allow.
 
 - `export(path)` writes the policy for review: YAML (through PyYAML) for `.yaml`/`.yml` when PyYAML is installed, JSON otherwise.
-- `load(path)` reads it back (JSON, or YAML with PyYAML). `Policy.load(p) == policy` for an exported policy.
+- `load(path)` reads it back (JSON, YAML with PyYAML, or a gateway `jackline.toml` via `jl.gateway_config.load`). `Policy.load(p) == policy` for an exported policy.
 - Rules are validated when the run starts: an unknown rule name or option raises `ValueError`.
 
 ### Rule builders

@@ -12,14 +12,24 @@ Run the agent under real policy and budget checks with local tracing enabled:
 ```python
 import jackline as jl
 
-policy = jl.Policy.load("jackline.toml")   # same rules as production
+cfg = jl.gateway_config.load("jackline.toml", scope="agents/task:1")
 result = await jl.start(
     agent,
     journal="dev.db",
-    policy=policy,
-    budget=jl.Budget(usd=0.50, minutes=5),
+    policy=cfg.policy,       # mapped requires_trusted rules
+    budget=cfg.budget,       # mapped $, steps, seconds limits
+    grants=cfg.grants,       # allow_tools list (when deny_unlisted is on)
 )
+print("gateway-only rules:", cfg.warnings)
 ```
+
+`jl.gateway_config.load` reads the same native gateway TOML used in
+production. Gateway-only features (shell classification, argument constraints,
+receipts, egress allow-lists, context-label `no_flow`, daily/rate windows,
+output labels) are surfaced in `cfg.warnings` rather than silently dropped; run
+through the gateway/sandbox when those are the boundary you are testing.
+`jl.Policy.load("jackline.toml")` and `jackline policy simulate --policy
+jackline.toml` also accept gateway TOML directly.
 
 ```bash
 export JACKLINE_TRACE_FILE=traces.jsonl
