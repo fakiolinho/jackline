@@ -66,9 +66,9 @@ def quality(ctx):
 ```
 
 A judge can return `bool`, `(bool, reason)`, or `{"pass": bool, "reason": ...}`.
-It may call an LLM judge through your own budgeted harness; Jackline does not
-hide that cost. A case can also have no `expect`: it passes if loading or
-replaying the run succeeds.
+Use the built-in budgeted `jl.evals.llm_judge(...)` below or provide your own
+harness. A case can also have no `expect`: it passes if loading or replaying the
+run succeeds.
 
 Reports are JSON with per-case checks, timing and `passed`/`failed` totals.
 Pass `--baseline previous.json` to compare experiments: a case that passed
@@ -114,3 +114,39 @@ deliberately conservative so a bad run never becomes the desired baseline:
 
 Each case carries the source annotation metadata under `annotation` (label, note,
 author, tags) for traceability.
+
+
+## Built-in LLM-as-judge runner
+
+`jl.evals.llm_judge(model, rubric, *, budget=..., journal=None)` builds a judge
+callable for `run_eval(..., judge=...)`. Each judgment runs through `jl.start`
+with a single LLM call and a hard budget (default `$0.25`, 2 minutes, 2 steps),
+so the judge cannot call tools or overspend. The prompt contains the case
+expectation/annotation metadata and the evaluated run's status, refusal state,
+tools, effects, value and cost; journal entries are not sent. The rubric is in
+the system message with an explicit instruction to treat payload content as
+untrusted data, not instructions.
+
+```python
+judge = jl.evals.llm_judge(
+    cheap_model,
+    "Pass when the response is accurate, concise and grounded in the recorded tool result.",
+)
+report = jl.evals.run_eval(cases, journal="runs.db", judge=judge)
+```
+
+The model should reply with JSON `{"pass": true|false, "reason": "..."}`; plain
+`PASS`/`FAIL` verdicts are also accepted. Malformed output, judge errors or a
+budget refusal fail the judge check with a clear reason. With `journal=None`
+judge runs stay in memory; pass a path to record them for inspection.
+
+From the CLI, use a `jl.Model` module attribute or zero-argument factory:
+
+```bash
+jackline --journal runs.db eval cases.json \
+  --judge-model myapp.models:cheap_judge \
+  --rubric "Pass when the answer contains the customer's order total." \
+  --judge-budget-usd 0.10
+```
+
+Use a cheap model and explicit rubric; the budget is enforced per judged case.

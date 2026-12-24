@@ -451,6 +451,18 @@ rows = jl.annotations.all(path, run_id="r1", label="good")
 `trace_id` and `label`. The same store backs the devtools annotations UI and
 `jackline annotate`.
 
+### `jl.evals.llm_judge`
+
+```python
+judge = jl.evals.llm_judge(cheap_model, "Pass when the answer is accurate.")
+report = jl.evals.run_eval(cases, journal="runs.db", judge=judge)
+```
+
+Runs one budgeted LLM call per case through `jl.start` (default hard budget
+$0.25 / 2 minutes / 2 steps), sends case metadata plus actual status/tools/
+value/cost (not journal entries), and parses JSON or plain PASS/FAIL verdicts.
+Configure `budget=` or `journal=` as needed.
+
 ### `jl.evals.cases_from_annotations`
 
 ```python

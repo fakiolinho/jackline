@@ -594,7 +594,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise _UsageError(f"can't read eval cases `{args.cases}`: {exc}") from None
     agent = _load_agent(args.agent) if args.agent else None
+    if args.judge and args.judge_model:
+        raise _UsageError("use either --judge or --judge-model, not both")
     judge = _load_agent(args.judge) if args.judge else None
+    if args.judge_model:
+        from ._run import Budget
+
+        try:
+            model = _load_model(args.judge_model)
+        except _UsageError:
+            raise
+        judge_budget = Budget(usd=args.judge_budget_usd) if args.judge_budget_usd is not None else None
+        judge = evals.llm_judge(model, args.rubric or "", budget=judge_budget)
     report = evals.run_eval(cases, journal=args.journal, agent=agent, judge=judge, name=name)
     if args.baseline:
         try:
@@ -1219,6 +1230,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("cases", help="JSON or JSONL file of cases")
     p.add_argument("--agent", help="module:function to replay each run before checking (optional)")
     p.add_argument("--judge", help="module:function judge(context) -> bool or (bool, reason)")
+    p.add_argument("--judge-model", help="module:attribute Model for the built-in LLM-as-judge")
+    p.add_argument("--rubric", help="rubric/system prompt for --judge-model (optional)")
+    p.add_argument("--judge-budget-usd", type=float, help="hard per-case budget for --judge-model (default: $0.25)")
     p.add_argument("--out", help="write the JSON eval report to this file")
     p.add_argument("--baseline", help="previous JSON report; fail on regressions")
     p.set_defaults(fn=cmd_eval)
