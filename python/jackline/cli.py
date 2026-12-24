@@ -620,6 +620,10 @@ def cmd_ui(args: argparse.Namespace) -> int:
         )
         _emit(stopped, args.json, lambda rows: _render_devtools_stopped(rows))
         return 0 if stopped else 1
+    agent = _load_agent(args.agent) if args.agent else None
+    model = _load_model(args.model) if args.model else None
+    if args.playground_budget_usd is not None and args.playground_budget_usd <= 0:
+        raise _UsageError("--playground-budget-usd must be positive")
     try:
         devtools.serve(
             journal=journal,
@@ -629,6 +633,11 @@ def cmd_ui(args: argparse.Namespace) -> int:
             project=args.project,
             annotations=args.annotations,
             evals=args.eval_report,
+            agent=agent,
+            model=model,
+            agent_spec=args.agent,
+            model_spec=args.model,
+            playground_budget_usd=args.playground_budget_usd,
         )
     except OSError as exc:
         raise _UsageError(str(exc)) from None
@@ -1317,6 +1326,13 @@ def main(argv: list[str] | None = None) -> int:
         "--eval-report",
         action="append",
         help="JSON eval report (or directory of reports) to show in the Evals tab (repeatable)",
+    )
+    p.add_argument("--agent", help="module:function agent for the local Playground panel (runs live under budget)")
+    p.add_argument("--model", help="module:attribute Model override for the Playground panel")
+    p.add_argument(
+        "--playground-budget-usd",
+        type=float,
+        help="hard per-playground-run budget in dollars (default: 0.25 / 2 minutes)",
     )
     p.add_argument("--status", action="store_true", help="list active Jackline devtools servers and exit")
     p.add_argument("--stop", action="store_true", help="stop the matching project's devtools server and exit")

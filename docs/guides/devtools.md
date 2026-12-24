@@ -217,3 +217,28 @@ status codes to `ERROR`/`OK`, and keeps the original attributes (plus
 collector-style exporter can send both without errors. Python/TS OTLP exports
 use protobuf by default and should keep going to Phoenix/collectors; their
 local JSONL tracing already feeds DevTools.
+
+
+## Prompt playground panel
+
+Start the local UI with an agent (and optionally a model override) to enable a
+**Playground** card on each journal run:
+
+```bash
+jackline ui --journal runs.db --traces traces.jsonl \
+  --agent myapp.agents:support \
+  --model myapp.models:cheap \
+  --playground-budget-usd 0.25
+```
+
+The card edits the first user/system prompt for that recorded run and calls
+`POST /api/playground`, which re-runs `jl.playground` from the recorded input
+args with the original policy/grants and a hard budget (default $0.25 / 2 min).
+The new run is appended to the same journal and the panel shows before/after
+status/output/spend.
+
+**Safety:** this executes the agent **live** — tool calls can have real side
+effects and a real model costs money. Only enable `--agent` on a loopback dev
+server with a trusted local agent, use a cheap/model override, and keep the
+hard budget cap. Cross-origin POSTs are rejected. Without `--agent`,
+`/api/health` reports `playground: false` and the endpoint returns 503.
