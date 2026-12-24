@@ -1972,7 +1972,7 @@ async fn delegate(State(app): State<Arc<App>>, req: Request) -> Response {
             )
         }
     };
-    axum::Json(json!({
+    crate::json_response(json!({
         "token": wire,
         "id": token.id,
         "scope": token.scope,
@@ -2048,7 +2048,7 @@ async fn complete_delegation(
     if let Some(hold) = hold {
         app.budgets.settle(&hold, spent_usd);
     }
-    axum::Json(json!({
+    crate::json_response(json!({
         "id": id,
         "completed": true,
         "spent_usd_micros": spent_usd,
@@ -2227,7 +2227,7 @@ async fn admin_issue_receipt(State(app): State<Arc<App>>, req: Request) -> Respo
             )
         }
     };
-    axum::Json(json!({
+    crate::json_response(json!({
         "token": wire,
         "id": receipt.id,
         "tool": receipt.tool,

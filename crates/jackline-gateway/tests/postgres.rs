@@ -24,7 +24,7 @@ async fn provider(State(log): State<Arc<Mutex<Vec<Value>>>>, req: Request) -> Re
     )
     .unwrap();
     log.lock().unwrap().push(body);
-    axum::Json(json!({
+    jackline_gateway::json_response(json!({
         "id": "r",
         "status": "completed",
         "output": [],

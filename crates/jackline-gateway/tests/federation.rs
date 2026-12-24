@@ -43,7 +43,7 @@ async fn fake_responses(State(log): State<Log>, req: Request) -> Response {
             "arguments": "{}",
             "status": "completed"
         });
-        return axum::Json(json!({
+        return jackline_gateway::json_response(json!({
             "id": "r",
             "status": "completed",
             "output": [item],
@@ -51,7 +51,7 @@ async fn fake_responses(State(log): State<Log>, req: Request) -> Response {
         }))
         .into_response();
     }
-    axum::Json(json!({
+    jackline_gateway::json_response(json!({
         "id": "r",
         "status": "completed",
         "output": [],
