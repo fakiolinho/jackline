@@ -68,16 +68,20 @@ def test_devtools_port_registry_reuses_and_allocates_ports(tmp_path, monkeypatch
     traces = tmp_path / "traces.jsonl"
     traces.write_text("")
 
-    # Hold the preferred port: a new project should move to the next free port.
+    # Hold a free preferred port so a new project should move to the next free one.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        base_port = probe.getsockname()[1]
+    monkeypatch.setattr(devtools, "DEFAULT_PORT", base_port)
     blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    blocker.bind(("127.0.0.1", devtools.DEFAULT_PORT))
+    blocker.bind(("127.0.0.1", base_port))
     blocker.listen(1)
     try:
         server, entry, reused = devtools.start_devtools_server(
             journal=journal, traces=traces, project="blocked-project"
         )
         assert not reused and server is not None
-        assert entry["port"] != devtools.DEFAULT_PORT
+        assert entry["port"] != base_port
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
