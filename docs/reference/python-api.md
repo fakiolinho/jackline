@@ -451,6 +451,52 @@ rows = jl.annotations.all(path, run_id="r1", label="good")
 `trace_id` and `label`. The same store backs the devtools annotations UI and
 `jackline annotate`.
 
+### `jl.evals.cases_from_annotations`
+
+```python
+dataset = jl.evals.cases_from_annotations(
+    "runs.db.annotations.jsonl", journal="runs.db", label="good"
+)
+Path("cases.json").write_text(json.dumps(dataset, indent=2))
+```
+
+Promotes positive or explicitly `expect:*`-tagged annotations into eval cases;
+returns `{name, cases, promoted, skipped}`. Negative/unclear annotations are
+skipped unless they carry an explicit expectation tag.
+
+### `jl.integrations`
+
+Optional dependency-free instrumentation helpers:
+
+```python
+jl.integrations.instrument_client(openai_client)       # auto-detect
+jl.integrations.instrument_anthropic(anthropic_client) # messages.create
+jl.integrations.instrument_mcp(session)                # call_tool -> TOOL span
+jl.integrations.instrument_vector_store(store)         # search -> RETRIEVER span
+handler = jl.integrations.langchain_handler()          # callbacks=[handler]
+@jl.integrations.traced("step", kind="CHAIN")
+```
+
+All helpers record OpenInference spans into the active trace/OTLP pipeline and
+delegate to the original client call unchanged. They observe calls only; use
+Jackline model adapters/tools for policy, budget and journal enforcement.
+
+### `jl.playground`
+
+Re-run a recorded run with edited prompt/model under budget:
+
+```python
+report = await jl.playground.run_async(
+    agent, "r1", journal="runs.db", prompt="new prompt", model=cheap_model,
+    out_journal="playground.db",
+)
+jl.playground.save_case("cases.json", report)
+```
+
+`run` is the synchronous wrapper. The new run keeps the recorded input args,
+policy and grants; the default budget is $1 / 2 minutes. See
+[Prompt playground](../guides/playground.md).
+
 ## Values and labels
 
 ### `jl.Handle`

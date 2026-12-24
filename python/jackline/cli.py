@@ -7,6 +7,8 @@
     jackline replay module:agent RUN replay a run offline; exit 1 on divergence
     jackline verify module:agent     replay every finished run; for CI
     jackline policy simulate         re-evaluate a candidate policy over recorded calls
+    jackline playground RUN --agent module:function
+                                      re-run with edited prompt/model under budget
     jackline snapshot RUN --until CALL -o OUT
                                       cut a run into a test fixture journal
     jackline ui [--port 8011]         local trace and journal devtools UI
@@ -128,6 +130,33 @@ def _load_agent(spec: str):
     if not callable(obj):
         raise _UsageError(f"`{spec}` isn't a function")
     return obj
+
+
+def _load_model(spec: str):
+    from ._run import Model
+
+    if ":" not in spec:
+        raise _UsageError(f"model must be given as module:attribute, e.g. myapp.models:cheap (got `{spec}`)")
+    module, attr = spec.split(":", 1)
+    sys.path.insert(0, str(Path.cwd()))
+    try:
+        mod = importlib.import_module(module)
+    except ImportError as exc:
+        raise _UsageError(f"can't import `{module}`: {exc}") from None
+    try:
+        obj = getattr(mod, attr)
+    except AttributeError:
+        raise _UsageError(f"`{module}` has no `{attr}`") from None
+    if isinstance(obj, Model):
+        return obj
+    if callable(obj):
+        try:
+            made = obj()
+        except Exception as exc:
+            raise _UsageError(f"can't build model `{spec}`: {exc}") from None
+        if isinstance(made, Model):
+            return made
+    raise _UsageError(f"`{spec}` is not a jackline.Model instance or zero-argument factory")
 
 
 # ---------------------------------------------------------------- commands
@@ -534,6 +563,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
             port=args.port,
             project=args.project,
             annotations=args.annotations,
+            evals=args.eval_report,
         )
     except OSError as exc:
         raise _UsageError(str(exc)) from None
@@ -617,6 +647,7 @@ def cmd_annotate(args: argparse.Namespace) -> int:
             run_id=args.run,
             span_id=args.span,
             trace_id=args.trace,
+            tags=args.tag,
         )
     except ValueError as exc:
         raise _UsageError(str(exc)) from None
@@ -627,12 +658,35 @@ def cmd_annotate(args: argparse.Namespace) -> int:
 def cmd_annotations(args: argparse.Namespace) -> int:
     from . import annotations
 
+    if args.promote:
+        from . import evals
+
+        try:
+            dataset = evals.cases_from_annotations(
+                _annotations_file(args),
+                journal=args.journal,
+                label=args.label,
+                tag=args.tag,
+                name=Path(args.promote).stem,
+            )
+        except ValueError as exc:
+            raise _UsageError(str(exc)) from None
+        Path(args.promote).write_text(json.dumps(dataset, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _emit(
+            dataset,
+            args.json,
+            lambda o: print(f"{o['promoted']} eval case(s) written to {args.promote} ({o['skipped']} skipped)"),
+        )
+        return 0
+
     rows = annotations.all(
         _annotations_file(args),
         run_id=args.run,
         span_id=args.span,
         trace_id=args.trace,
         label=args.label,
+        author=args.author,
+        tag=args.tag,
     )
 
     def render(rows):
@@ -641,12 +695,52 @@ def cmd_annotations(args: argparse.Namespace) -> int:
             return
         for row in rows:
             note = f" — {row['note']}" if row.get("note") else ""
+            tags = f" tags={','.join(row['tags'])}" if row.get("tags") else ""
             print(
-                f"{row['id']} {row['target']}:{row['target_id']} [{row['label']}] {row.get('author') or 'local'}{note}"
+                f"{row['id']} {row['target']}:{row['target_id']} [{row['label']}] {row.get('author') or 'local'}{tags}{note}"
             )
 
     _emit(rows, args.json, render)
     return 0
+
+
+def cmd_playground(args: argparse.Namespace) -> int:
+    from . import playground
+    from ._run import Budget
+
+    agent = _load_agent(args.agent)
+    model = _load_model(args.model) if args.model else None
+    if args.save_case and not args.out_journal:
+        raise _UsageError("--save-case needs --out-journal FILE so the new run can be re-run by evals")
+    try:
+        report = playground.run(
+            agent,
+            args.run,
+            journal=args.journal,
+            prompt=args.prompt,
+            system=args.system,
+            model=model,
+            budget=Budget(usd=args.budget_usd) if args.budget_usd is not None else None,
+            out_journal=args.out_journal,
+        )
+        if args.save_case:
+            report["saved_case"] = playground.save_case(args.save_case, report)
+    except (ValueError, TypeError, JacklineError) as exc:
+        raise _UsageError(str(exc)) from None
+
+    def render(o: dict[str, Any]):
+        mark = _OK if o["status"] == "completed" else _FAIL
+        print(f"{mark} playground {o['new_run_id']} ({o['status']})")
+        print(f"  original: {o['old']['status']} -> new: {o['new']['status']}")
+        print(f"  output: {_short(o['old']['output'], 70)} {_ARROW} {_short(o['new']['output'], 70)}")
+        calls = len(o["new"]["llm_calls"])
+        cost = o["spent"].get("usd_micros") if isinstance(o["spent"], dict) else None
+        print(f"  llm calls: {calls}, spent: {_usd(cost)}")
+        if o.get("saved_case"):
+            print(f"  saved case: {o['saved_case']['id']}")
+
+    _emit(report, args.json, render)
+    return 0 if report["status"] == "completed" else 1
 
 
 def cmd_policy_simulate(args: argparse.Namespace) -> int:
@@ -1113,6 +1207,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--traces", help="JSONL span file (default: JACKLINE_TRACE_FILE)")
     p.add_argument("--project", help="project label used to reuse/track ports (default: current directory name)")
     p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
+    p.add_argument(
+        "--eval-report",
+        action="append",
+        help="JSON eval report (or directory of reports) to show in the Evals tab (repeatable)",
+    )
     p.add_argument("--status", action="store_true", help="list active Jackline devtools servers and exit")
     p.add_argument("--stop", action="store_true", help="stop the matching project's devtools server and exit")
     p.set_defaults(fn=cmd_ui)
@@ -1130,6 +1229,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--author", default="local", help="who added the annotation")
     p.add_argument("--span", help="span id to annotate (default: the run itself)")
     p.add_argument("--trace", help="trace id for span annotations")
+    p.add_argument("--tag", action="append", help="tag for filtering/promoting annotations (repeatable)")
     p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
     p.set_defaults(fn=cmd_annotate)
     p = sub.add_parser("annotations", help="list local quality annotations")
@@ -1137,8 +1237,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--span")
     p.add_argument("--trace")
     p.add_argument("--label")
+    p.add_argument("--author")
+    p.add_argument("--tag")
+    p.add_argument("--promote", metavar="OUT.json", help="write matching annotations as an eval dataset")
     p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
     p.set_defaults(fn=cmd_annotations)
+    p = sub.add_parser("playground", help="re-run an agent with edited prompt/model from a recorded run")
+    p.add_argument("run", help="recorded run id")
+    p.add_argument("--agent", required=True, help="module:function taking run and the recorded input args")
+    p.add_argument("--prompt", help="replacement text for the first user message")
+    p.add_argument("--system", help="replacement system prompt for the first LLM call")
+    p.add_argument("--model", help="module:attribute Model instance or zero-argument factory")
+    p.add_argument("--budget-usd", type=float, help="hard budget for the new run (default: $1 / 2 minutes)")
+    p.add_argument("--out-journal", help="write the new run to this journal (required for --save-case)")
+    p.add_argument("--save-case", help="append a regression case for the new run to this JSON eval dataset")
+    p.set_defaults(fn=cmd_playground)
     p = sub.add_parser("policy", help="inspect and simulate policies")
     policy_sub = p.add_subparsers(dest="policy_command", required=True)
     ps = policy_sub.add_parser("simulate", help="re-evaluate a candidate policy over recorded calls")

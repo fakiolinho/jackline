@@ -115,6 +115,122 @@ def test_devtools_annotations_api_and_ui(tmp_path):
             raise AssertionError("empty label should be rejected")
         except Exception as exc:  # urllib raises HTTPError with code 400
             assert getattr(exc, "code", None) == 400
+        cross = Request(
+            f"{base}/api/annotations",
+            data=json.dumps({"target": "span", "target_id": "sp-1", "label": "good"}).encode(),
+            headers={"content-type": "application/json", "origin": "http://evil.example"},
+            method="POST",
+        )
+        try:
+            urlopen(cross)
+            raise AssertionError("cross-origin POST should be rejected")
+        except Exception as exc:
+            assert getattr(exc, "code", None) == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_annotation_filters_and_promotion(tmp_path):
+    import jackline as jl
+
+    async def make_runs():
+        @jl.tool(effect="read_only")
+        def search(q: str) -> str:
+            return "result"
+
+        async def agent(run, q: str):
+            h = await run.call(search, q=q)
+            return run.reveal(h)
+
+        db = tmp_path / "runs.db"
+        await jl.start(agent, "hello", run_id="good-run", journal=db)
+        return db
+
+    import asyncio
+
+    db = asyncio.run(make_runs())
+    notes = tmp_path / "notes.jsonl"
+    jl.annotations.add(
+        notes,
+        target="run",
+        target_id="good-run",
+        label="good",
+        author="alice",
+        tags=["regression", "search"],
+    )
+    jl.annotations.add(notes, target="run", target_id="bad-run", label="bad", author="alice", tags=["search"])
+    jl.annotations.add(
+        notes,
+        target="run",
+        target_id="good-run",
+        label="needs-review",
+        author="bob",
+        tags=["expect:refused"],
+    )
+    assert [a["author"] for a in jl.annotations.all(notes, tag="search")] == ["alice", "alice"]
+    assert [a["label"] for a in jl.annotations.all(notes, author="bob")] == ["needs-review"]
+
+    out = _cli(
+        "--journal",
+        str(db),
+        "annotations",
+        "--annotations",
+        str(notes),
+        "--promote",
+        str(tmp_path / "cases.json"),
+        cwd=tmp_path,
+    )
+    assert out.returncode == 0, out.stderr
+    dataset = json.loads((tmp_path / "cases.json").read_text())
+    assert dataset["promoted"] == 2 and dataset["skipped"] == 1
+    expect_by_id = {c["id"]: c["expect"] for c in dataset["cases"]}
+    assert any(e.get("tools_include") == ["search"] and e.get("status") == "completed" for e in expect_by_id.values())
+    assert {"refused": True} in expect_by_id.values()
+    # The promoted dataset is directly usable by jackline eval.
+    name, cases = jl.evals.load_cases(tmp_path / "cases.json")
+    assert name == "cases"
+    report = jl.evals.run_eval(cases, journal=db)
+    assert report["passed"] == 1  # baseline case passes; expect:refused case fails on this run
+
+
+def test_devtools_eval_reports_api_and_ui(tmp_path):
+    traces = tmp_path / "traces.jsonl"
+    traces.write_text("")
+    report = tmp_path / "report.json"
+    report.write_text(
+        json.dumps(
+            {
+                "name": "nightly",
+                "passed": 1,
+                "failed": 1,
+                "total": 2,
+                "cases": [
+                    {"id": "c1", "run_id": "r1", "passed": True, "status": "completed", "checks": []},
+                    {
+                        "id": "c2",
+                        "run_id": "r2",
+                        "passed": False,
+                        "status": "completed",
+                        "checks": [{"name": "status", "passed": False, "detail": "failed"}],
+                    },
+                ],
+                "comparison": {"regressions": [{"id": "c2"}], "fixed": []},
+            }
+        )
+    )
+    server = create_server(journal=tmp_path / "runs.db", traces=traces, evals=report, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        html = urlopen(f"{base}/").read().decode()
+        assert "tabEvals" in html and "/api/evals" in html and "renderEvalReport" in html
+        data = json.loads(urlopen(f"{base}/api/evals").read())
+        assert len(data["reports"]) == 1
+        shown = data["reports"][0]
+        assert shown["name"] == "nightly" and shown["failed"] == 1 and len(shown["cases"]) == 2
+        assert shown["comparison"]["regressions"][0]["id"] == "c2"
     finally:
         server.shutdown()
         server.server_close()

@@ -21,6 +21,7 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`snapshot [JOURNAL] RUN`](#jackline-snapshot) | Cut a run into a portable test fixture journal. |
 | [`ui [--port 8011]`](#jackline-ui) | Serve the local trace and journal devtools UI. |
 | [`eval CASES`](#jackline-eval) | Run labelled eval cases over recorded runs and compare regressions. |
+| [`playground RUN`](#jackline-playground) | Re-run a recorded input with edited prompt/model under budget. |
 | [`annotate RUN`](#jackline-annotate-and-jackline-annotations) | Add quality feedback to a run or trace span. |
 | [`annotations`](#jackline-annotate-and-jackline-annotations) | List local run/span annotations. |
 | [`saves [--since 7d]`](#jackline-saves) | What the guardrails stopped: refused calls, denials, duplicate actions prevented. |
@@ -338,7 +339,7 @@ The fixture can be replayed offline with [`jackline replay`](#jackline-replay) o
 ## `jackline ui`
 
 ```text
-jackline [--journal J] ui [--traces FILE] [--project NAME] [--port PORT] [--host 127.0.0.1] [--status|--stop]
+jackline [--journal J] ui [--traces FILE] [--project NAME] [--port PORT] [--host 127.0.0.1] [--annotations FILE] [--eval-report FILE|DIR]... [--status|--stop]
 ```
 
 Serves the local Jackline devtools UI on a loopback address: trace summaries and
@@ -346,8 +347,9 @@ span trees from the OpenInference JSONL file (or `JACKLINE_TRACE_FILE`), plus
 journal runs and entries. The server reuses the project's running instance and
 remembered port, or picks the next free port in `8011-8100` for parallel
 projects; `--status` lists active servers and `--stop` stops the matching one. It also serves `/embed.js`, which defines a
-`<jackline-devtools>` custom element for embedding the UI in a side panel. See
-[Local devtools UI](../guides/devtools.md).
+`<jackline-devtools>` custom element for embedding the UI in a side panel.
+`--eval-report` serves eval reports (or directories of reports) in the Evals tab.
+See [Local devtools UI](../guides/devtools.md).
 
 ## `jackline eval`
 
@@ -361,11 +363,31 @@ format and judges. `--out` writes the JSON report, and `--baseline` compares it
 with a previous experiment, reporting regressions and exiting 1 on a failure or
 regression.
 
+### Promoting annotations
+
+`jackline annotations --promote OUT.json` writes matching positive/explicitly-tagged
+annotations as an eval dataset for `jackline eval`. Use `--label`, `--tag` and
+`--author` to filter. Negative or unclear annotations are skipped unless tagged
+`expect:refused` or `expect:completed`. See [Evals](../guides/evals.md).
+
+## `jackline playground`
+
+```text
+jackline [--journal J] [--json] playground RUN --agent MODULE:FUNCTION
+  [--prompt TEXT] [--system TEXT] [--model MODULE:ATTR] [--budget-usd N]
+  [--out-journal FILE] [--save-case CASES.json]
+```
+
+Re-runs the agent with the recorded input args, original policy/grants and a
+hard budget, optionally replacing the first prompt/system and model adapter.
+Writes the new run to `--out-journal` and can append a regression case to an
+eval dataset with `--save-case`. See [Prompt playground](../guides/playground.md).
+
 ## `jackline annotate` and `jackline annotations`
 
 ```text
-jackline [--journal J] annotate RUN --label LABEL [--note TEXT] [--author WHO] [--span ID] [--trace ID] [--annotations FILE]
-jackline [--json] annotations [--run ID] [--span ID] [--trace ID] [--label LABEL] [--annotations FILE]
+jackline [--journal J] annotate RUN --label LABEL [--note TEXT] [--author WHO] [--tag TAG]... [--span ID] [--trace ID] [--annotations FILE]
+jackline [--journal J] [--json] annotations [--run ID] [--span ID] [--trace ID] [--label LABEL] [--author WHO] [--tag TAG] [--promote OUT.json] [--annotations FILE]
 ```
 
 Adds and lists local quality feedback for runs and spans. Records are JSONL in
