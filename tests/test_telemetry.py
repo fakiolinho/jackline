@@ -60,6 +60,7 @@ async def test_trace_can_omit_payloads(tmp_path):
     assert result.status == "completed", result.error
     spans = [json.loads(line) for line in trace_file.read_text().splitlines()]
     assert all(s["input"] is None and s["output"] is None for s in spans)
+    assert all("input.value" not in s["attributes"] and "output.value" not in s["attributes"] for s in spans)
     assert all(s["attributes"]["openinference.span.kind"] for s in spans)
     jl.telemetry.reset()
 
