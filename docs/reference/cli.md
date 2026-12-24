@@ -21,6 +21,8 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`snapshot [JOURNAL] RUN`](#jackline-snapshot) | Cut a run into a portable test fixture journal. |
 | [`ui [--port 8011]`](#jackline-ui) | Serve the local trace and journal devtools UI. |
 | [`eval CASES`](#jackline-eval) | Run labelled eval cases over recorded runs and compare regressions. |
+| [`annotate RUN`](#jackline-annotate-and-jackline-annotations) | Add quality feedback to a run or trace span. |
+| [`annotations`](#jackline-annotate-and-jackline-annotations) | List local run/span annotations. |
 | [`saves [--since 7d]`](#jackline-saves) | What the guardrails stopped: refused calls, denials, duplicate actions prevented. |
 | [`policy simulate`](../guides/policy-simulation.md) | Re-evaluate a candidate policy over the calls a journal recorded (prototype). |
 | [`check PATH...`](#jackline-check) | Lint agent code for non-determinism and unmediated calls. |
@@ -358,6 +360,18 @@ with `cases`; see [Evals and regression runs](../guides/evals.md) for the case
 format and judges. `--out` writes the JSON report, and `--baseline` compares it
 with a previous experiment, reporting regressions and exiting 1 on a failure or
 regression.
+
+## `jackline annotate` and `jackline annotations`
+
+```text
+jackline [--journal J] annotate RUN --label LABEL [--note TEXT] [--author WHO] [--span ID] [--trace ID] [--annotations FILE]
+jackline [--json] annotations [--run ID] [--span ID] [--trace ID] [--label LABEL] [--annotations FILE]
+```
+
+Adds and lists local quality feedback for runs and spans. Records are JSONL in
+`<journal>.annotations.jsonl` by default and are independent of safety approvals
+and endorsements. Annotations can be filtered and fed into eval cases. See
+[Local devtools UI](../guides/devtools.md#annotations).
 
 ## `jackline saves`
 

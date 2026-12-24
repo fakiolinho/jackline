@@ -26,6 +26,7 @@ try:
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
+from . import annotations as _annotations
 from . import journal as _journal
 
 __all__ = ["create_server", "serve"]
@@ -119,7 +120,11 @@ def _journal_entries(journal_path: str | Path | None, run_id: str) -> list[dict[
     return _journal.entries(run_id, journal=journal_path)
 
 
-def _handler(journal_path: str | Path | None, traces_path: str | Path | None):
+def _handler(
+    journal_path: str | Path | None,
+    traces_path: str | Path | None,
+    annotations_path: str | Path | None = None,
+):
     class Handler(BaseHTTPRequestHandler):
         server_version = "JacklineDevtools/1"
 
@@ -137,6 +142,42 @@ def _handler(journal_path: str | Path | None, traces_path: str | Path | None):
 
         def _json(self, value: Any, status: int = 200) -> None:
             self._send(status, json.dumps(value, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path != "/api/annotations":
+                self._json({"error": "not found"}, 404)
+                return
+            length = int(self.headers.get("content-length") or 0)
+            if length <= 0 or length > 64 * 1024:
+                self._json({"error": "annotation body is too large or empty"}, 400)
+                return
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._json({"error": "annotation body must be JSON"}, 400)
+                return
+            if not isinstance(body, dict):
+                self._json({"error": "annotation body must be an object"}, 400)
+                return
+            path = annotations_path or _annotations.default_path(journal_path)
+            try:
+                record = _annotations.add(
+                    path,
+                    target=body.get("target") or ("span" if body.get("span_id") else "run"),
+                    target_id=body.get("target_id") or body.get("span_id") or body.get("run_id") or "",
+                    label=body.get("label", ""),
+                    note=body.get("note", ""),
+                    author=body.get("author", "local"),
+                    run_id=body.get("run_id"),
+                    span_id=body.get("span_id"),
+                    trace_id=body.get("trace_id"),
+                    tags=body.get("tags") if isinstance(body.get("tags"), list) else None,
+                )
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+                return
+            self._json(record, 201)
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -167,6 +208,17 @@ def _handler(journal_path: str | Path | None, traces_path: str | Path | None):
                 items.sort(key=lambda s: (s.get("start_ms") or 0, s.get("end_ms") or 0))
                 self._json({"trace_id": trace_id, "spans": items})
                 return
+            if path == "/api/annotations":
+                query = parse_qs(parsed.query)
+                rows = _annotations.all(
+                    annotations_path or _annotations.default_path(journal_path),
+                    run_id=query.get("run_id", [None])[0],
+                    span_id=query.get("span_id", [None])[0],
+                    trace_id=query.get("trace_id", [None])[0],
+                    label=query.get("label", [None])[0],
+                )
+                self._json({"annotations": rows})
+                return
             if path == "/api/journal/runs":
                 self._json({"runs": _journal_runs(journal_path)})
                 return
@@ -192,11 +244,12 @@ def create_server(
     traces: str | Path | None = None,
     host: str = "127.0.0.1",
     port: int = 8011,
+    annotations: str | Path | None = None,
 ) -> ThreadingHTTPServer:
     """Bind a local devtools server (use port=0 to pick an ephemeral port)."""
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("the Jackline devtools server only binds to loopback")
-    return _Server((host, port), _handler(journal, traces))
+    return _Server((host, port), _handler(journal, traces, annotations))
 
 
 DEFAULT_PORT = 8011
@@ -371,6 +424,7 @@ def start_devtools_server(
     port: int | None = None,
     project: str | None = None,
     reuse: bool = True,
+    annotations: str | Path | None = None,
 ) -> tuple[ThreadingHTTPServer | None, dict[str, Any], bool]:
     """Start or reuse a devtools server and record it in the local registry.
 
@@ -381,6 +435,7 @@ def start_devtools_server(
     key = _project_key(project, journal, traces)
     key_str = _key_string(key)
     host = "127.0.0.1" if host == "localhost" else host
+    annotation_path = str(Path(annotations).resolve() if annotations else _annotations.default_path(journal).resolve())
     with _registry_lock():
         registry = _read_registry()
         active = _prune_servers(registry.get("servers", []))
@@ -389,6 +444,7 @@ def start_devtools_server(
                 if (
                     entry.get("key") == key_str
                     and entry.get("host") == host
+                    and entry.get("annotations", annotation_path) == annotation_path
                     and (port is None or entry.get("port") == port)
                     and _healthy(str(entry.get("host")), int(entry.get("port")))
                 ):
@@ -400,7 +456,13 @@ def start_devtools_server(
         if not isinstance(preferred, int):
             preferred = DEFAULT_PORT
         chosen = _choose_port(host, port, preferred, active_ports)
-        server = create_server(journal=journal, traces=traces, host=host, port=chosen)
+        server = create_server(
+            journal=journal,
+            traces=traces,
+            host=host,
+            port=chosen,
+            annotations=annotation_path,
+        )
         entry = {
             "key": key_str,
             "project": key[0],
@@ -409,6 +471,7 @@ def start_devtools_server(
             "port": chosen,
             "journal": key[1],
             "traces": key[2],
+            "annotations": annotation_path,
             "url": f"http://{host}:{chosen}/",
             "started_at": int(time.time() * 1000),
         }
@@ -479,6 +542,7 @@ def serve(
     host: str = "127.0.0.1",
     port: int | None = None,
     project: str | None = None,
+    annotations: str | Path | None = None,
 ) -> None:
     server, entry, reused = start_devtools_server(
         journal=journal,
@@ -486,6 +550,7 @@ def serve(
         host=host,
         port=port,
         project=project,
+        annotations=annotations,
     )
     if reused or server is None:
         print(f"Jackline devtools already running for {entry.get('project')}: {entry.get('url')}")
@@ -676,14 +741,42 @@ function renderSpanDetail(s) {
       <div><div class="kv">Output</div><pre>${esc(JSON.stringify(s.output, null, 2))}</pre></div>
       <div><div class="kv">Attributes</div><pre>${esc(JSON.stringify(s.attributes, null, 2))}</pre></div>
       <div><div class="kv">Timing</div><pre>${esc(JSON.stringify({start_ms:s.start_ms,end_ms:s.end_ms,status:s.status,error:s.error,span_id:s.span_id,parent_span_id:s.parent_span_id,trace_id:s.trace_id}, null, 2))}</pre></div>
+    </div></div>
+    <div id="annotationPanel"></div>`;
+  loadAnnotations("annotationPanel", {target:"span", target_id:s.span_id, run_id:s.run_id, span_id:s.span_id, trace_id:s.trace_id}, `span_id=${encodeURIComponent(s.span_id)}`);
+}
+
+async function loadAnnotations(panelId, payload, query) {
+  const box = $(panelId);
+  if (!box) return;
+  let data = {annotations: []};
+  try { data = await getJSON(`/api/annotations?${query}`); } catch (_) {}
+  const inputStyle = "background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px 6px";
+  box.innerHTML = `<div class="card"><div class="card-head"><span>Annotations (${(data.annotations||[]).length})</span></div>
+    <div class="spans">
+      ${(data.annotations||[]).map(a => `<div style="padding:4px 0"><b>${esc(a.label)}</b> <span class="kv">${esc(a.author||"local")}</span> ${esc(a.note||"")}</div>`).join("")}
+      <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
+        <input id="${panelId}-label" placeholder="label (good/bad/unsafe)" style="${inputStyle};flex:1;min-width:140px">
+        <input id="${panelId}-note" placeholder="note" style="${inputStyle};flex:2;min-width:160px">
+        <button id="${panelId}-add">Annotate</button>
+      </div>
     </div></div>`;
+  $(`${panelId}-add`).onclick = async () => {
+    const label = $(`${panelId}-label`).value.trim();
+    if (!label) return;
+    const body = {...payload, label, note: $(`${panelId}-note`).value.trim()};
+    const r = await fetch("/api/annotations", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
+    if (r.ok) await loadAnnotations(panelId, payload, query);
+  };
 }
 
 async function loadRun(runId) {
   const data = await getJSON(`/api/journal/runs/${encodeURIComponent(runId)}`);
   const entries = data.entries || [];
   $("content").innerHTML = `<div class="card"><div class="card-head"><span>Journal run ${esc(runId)}</span><span class="pill">${entries.length} entries</span></div>
-    <div class="spans">${entries.map(e => `<div class="span-row" style="grid-template-columns:1fr 120px 80px"><div class="span-name"><span class="kind">${esc(e.kind)}</span>${esc((e.identity && (e.identity.task_path+"#"+e.identity.seq)) || e.target || "")}</div><div>${esc(e.effect_kind || "")}</div><div>${esc(e.status || "")}</div></div>`).join("")}</div></div>`;
+    <div class="spans">${entries.map(e => `<div class="span-row" style="grid-template-columns:1fr 120px 80px"><div class="span-name"><span class="kind">${esc(e.kind)}</span>${esc((e.identity && (e.identity.task_path+"#"+e.identity.seq)) || e.target || "")}</div><div>${esc(e.effect_kind || "")}</div><div>${esc(e.status || "")}</div></div>`).join("")}</div></div>
+    <div id="runAnnotationPanel"></div>`;
+  loadAnnotations("runAnnotationPanel", {target:"run", target_id:runId, run_id:runId}, `run_id=${encodeURIComponent(runId)}`);
 }
 
 $("tabTraces").onclick = () => { tab = "traces"; selectedTrace = null; selectedSpan = null; refresh(); };

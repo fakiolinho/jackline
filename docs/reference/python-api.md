@@ -433,6 +433,19 @@ diff = jl.evals.compare_reports(baseline, report)
 text, cost), optionally replays through `jl.replay` with `agent=`, and supports
 custom judges. See [Evals and regression runs](../guides/evals.md).
 
+### `jl.annotations`
+
+Local quality feedback records (separate from safety approvals):
+
+```python
+jl.annotations.add("runs.db.annotations.jsonl", target="run", target_id="r1", label="good", note="...")
+rows = jl.annotations.all(path, run_id="r1", label="good")
+```
+
+`target` is `"run"` or `"span"`; filters include `run_id`, `span_id`,
+`trace_id` and `label`. The same store backs the devtools annotations UI and
+`jackline annotate`.
+
 ## Values and labels
 
 ### `jl.Handle`

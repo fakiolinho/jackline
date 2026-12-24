@@ -80,6 +80,25 @@ Or load `http://127.0.0.1:8011/embed.js` and use the custom element:
 <jackline-devtools port="8011" style="height:600px"></jackline-devtools>
 ```
 
-For a local side drawer, keep the panel read-only and pass the current scope or
-PR context to your own wrapper; do not expose gateway or admin keys to browser
+## Annotations
+
+The devtools UI and API include local human feedback for runs and spans,
+separate from safety approvals and endorsements:
+
+```bash
+jackline --journal runs.db annotate good-run --label good --note "answered correctly"
+jackline --journal runs.db annotate good-run --span SPAN_ID --trace TRACE_ID --label bad --note "wrong tool"
+jackline --journal runs.db annotations --run good-run
+```
+
+Annotations are stored as JSONL next to the journal
+(`<journal>.annotations.jsonl`, override with `--annotations FILE`). In the UI,
+select a span or open a journal run and add a label/note in its Annotations
+card. The API exposes `GET /api/annotations` (filter by `run_id`, `span_id`,
+`trace_id`, `label`) and `POST /api/annotations` with
+`{"target":"run"|"span","target_id":"...","label":"...","note":"..."}`.
+Annotations can be filtered to build eval datasets.
+
+For a local side drawer, keep the panel read-only except for explicit
+annotations/replay actions and do not expose gateway or admin keys to browser
 code.
