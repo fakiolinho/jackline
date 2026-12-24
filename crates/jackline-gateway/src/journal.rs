@@ -25,7 +25,7 @@ use jackline_core::entry::{
 };
 use jackline_core::pricing::PriceBook;
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -437,7 +437,12 @@ impl Journal {
                 consumed_ms     INTEGER
              );
              CREATE INDEX IF NOT EXISTS approvals_digest ON approvals (digest, row_id);
-             CREATE INDEX IF NOT EXISTS approvals_status ON approvals (status, row_id);",
+             CREATE INDEX IF NOT EXISTS approvals_status ON approvals (status, row_id);
+             CREATE TABLE IF NOT EXISTS delegation_ledger (
+                id          TEXT    PRIMARY KEY,
+                state       TEXT    NOT NULL,
+                updated_ms  INTEGER NOT NULL
+             );",
         )?;
         conn.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('format_version', ?1)",
@@ -449,6 +454,27 @@ impl Journal {
             conn: Mutex::new(conn),
             key,
         })
+    }
+
+    /// Run a closure inside an immediate SQLite transaction, used for the
+    /// gateway's shared delegation ledger. The outer error is a store error;
+    /// the inner result is returned without committing when it is an error.
+    pub(crate) fn delegation_transaction<T, E>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, E>,
+    ) -> std::result::Result<Result<T, E>, rusqlite::Error> {
+        let mut conn = self.conn.lock().expect("journal lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match f(&tx) {
+            Ok(value) => {
+                tx.commit()?;
+                Ok(Ok(value))
+            }
+            Err(err) => {
+                drop(tx);
+                Ok(Err(err))
+            }
+        }
     }
 
     /// Record a call before it is forwarded. Returns the row id.

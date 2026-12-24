@@ -12,13 +12,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::BudgetRule;
 use crate::scope::Scope;
 
 pub(crate) const DAY_MS: u64 = 86_400_000;
 pub(crate) const MINUTE_MS: u64 = 60_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Window {
     Life,
     Day(u64),
@@ -132,7 +134,7 @@ pub(crate) fn seconds_left(
 }
 
 /// A reservation to settle later: the counters it touched.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Reservation {
     pub(crate) money: Vec<(String, Window)>,
     pub amount_micros: u64,

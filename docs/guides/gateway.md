@@ -315,7 +315,7 @@ curl -s -X POST http://127.0.0.1:8080/jackline/v1/delegation/CAPABILITY_ID/compl
   -H "Authorization: Bearer $GATEWAY_KEY"
 ```
 
-That marks the capability completed, charges the parent scope only the child's actual spend and releases the unused hold back to the parent; later calls with the token are refused with `capability_completed`. The per-token ledger is in memory on each gateway, so share the same gateway (or complete before moving) when relying on parent hold reclaim across services.
+That marks the capability completed, charges the parent scope only the child's actual spend and releases the unused hold back to the parent; later calls with the token are refused with `capability_completed`. The per-token ledger is stored in the gateway journal (the `delegation_ledger` table) inside an immediate SQLite transaction, so sub-budget usage, steps and completion survive a gateway restart and are shared by gateways using the same journal file. When several gateways run on different hosts, configure a shared `[budget_store]` (Redis or PostgreSQL) so parent-hold settlement hits the same budget counters; the journal file must be on a filesystem with working SQLite locking.
 
 Tokens are HMAC-SHA256 protected with the shared secret; rotate the secret by issuing new tokens under a new value and keeping the old gateways on the old value until tokens expire. The gateway does not forward any `X-Jackline-*` headers upstream, including the capability header and receipt headers.
 

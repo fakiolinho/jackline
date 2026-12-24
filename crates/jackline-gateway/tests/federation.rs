@@ -75,6 +75,10 @@ struct Env {
 }
 
 async fn setup(name: &str, policy: &str) -> Env {
+    setup_at(policy, temp_journal(name)).await
+}
+
+async fn setup_at(policy: &str, journal: std::path::PathBuf) -> Env {
     let log: Log = Arc::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream = listener.local_addr().unwrap();
@@ -82,7 +86,6 @@ async fn setup(name: &str, policy: &str) -> Env {
         .route("/v1/responses", axum::routing::post(fake_responses))
         .with_state(log.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let journal = temp_journal(name);
     let text = format!(
         r#"
         mode = "enforce"
@@ -715,4 +718,119 @@ async fn token_steps_and_attenuated_budgets_cannot_be_widened() {
     let child: Value = r.json().await.unwrap();
     assert_eq!(child["budget"]["usd_micros"], 5000);
     assert_eq!(child["budget"]["steps"], 1);
+}
+
+#[tokio::test]
+async fn delegation_ledger_is_shared_through_the_journal_and_survives_restart() {
+    let first = setup("token-shared", "").await;
+    let r = first
+        .mint(
+            json!({
+                "scope": "platform/org:1/team:2",
+                "agent": "researcher",
+                "budget": {"usd": 0.003, "steps": 2}
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let minted: Value = r.json().await.unwrap();
+    let token = minted["token"].as_str().unwrap().to_string();
+    let id = minted["id"].as_str().unwrap().to_string();
+
+    // First call spends one step on the first gateway.
+    let r = first
+        .post(
+            req("hi"),
+            "platform/org:1/team:2",
+            "shared-child",
+            Some(&token),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.bytes().await.unwrap();
+    wait_finished(&first, 1).await;
+
+    // A second gateway sharing the same journal sees the same ledger state.
+    let second = setup_at("", first.journal.clone()).await;
+    let r = second
+        .post(
+            req("hi"),
+            "platform/org:1/team:2",
+            "shared-child",
+            Some(&token),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.bytes().await.unwrap();
+    wait_finished(&second, 2).await;
+
+    // Both gateways now see the two-step limit exhausted; no third call fits.
+    for env in [&first, &second] {
+        let r = env
+            .post(
+                req("hi"),
+                "platform/org:1/team:2",
+                "shared-child",
+                Some(&token),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 402);
+        let err: Value = r.json().await.unwrap();
+        assert_eq!(err["error"]["code"], "capability_budget_exceeded");
+    }
+
+    // Completion on the second gateway reads the shared spend and writes the
+    // completed state; the first gateway then refuses further calls too.
+    let done: Value = second
+        .client
+        .post(format!(
+            "http://{}/jackline/v1/delegation/{id}/complete",
+            second.gateway
+        ))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(done["completed"], true);
+    assert_eq!(done["spent_usd_micros"], 3000);
+    assert_eq!(done["steps"], 2);
+    assert_eq!(done["released_usd_micros"], 0);
+
+    let r = first
+        .post(
+            req("hi"),
+            "platform/org:1/team:2",
+            "shared-child",
+            Some(&token),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "capability_completed"
+    );
+    // Completing again is rejected.
+    let again = second
+        .client
+        .post(format!(
+            "http://{}/jackline/v1/delegation/{id}/complete",
+            second.gateway
+        ))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 409);
 }
