@@ -354,7 +354,7 @@ See [Local devtools UI](../guides/devtools.md).
 ## `jackline eval`
 
 ```text
-jackline [--journal J] [--json] eval CASES [--agent MODULE:FUNCTION] [--judge MODULE:FUNCTION] [--out REPORT.json] [--baseline REPORT.json]
+jackline [--journal J] [--json] eval CASES [--agent MODULE:FUNCTION] [--judge MODULE:FUNCTION | --judge-model MODULE:MODEL [--rubric TEXT] [--judge-budget-usd N]] [--out REPORT.json] [--baseline REPORT.json]
 ```
 
 Runs labelled eval cases over a journal. Cases are JSON, JSONL, or an object
@@ -382,6 +382,12 @@ Re-runs the agent with the recorded input args, original policy/grants and a
 hard budget, optionally replacing the first prompt/system and model adapter.
 Writes the new run to `--out-journal` and can append a regression case to an
 eval dataset with `--save-case`. See [Prompt playground](../guides/playground.md).
+
+### LLM judge options
+
+`--judge-model MODULE:MODEL` uses the built-in `jl.evals.llm_judge` with an
+optional `--rubric` and per-case hard `--judge-budget-usd` cap (default $0.25).
+It is mutually exclusive with `--judge`. See [Evals](../guides/evals.md).
 
 ## `jackline annotate` and `jackline annotations`
 

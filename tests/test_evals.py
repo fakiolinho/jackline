@@ -139,3 +139,123 @@ async def _good_agent(run: jl.Run):
         return {"id": order_id, "total": 42.5}
 
     return run.reveal(await run.call(lookup, order_id="1042"))
+
+
+def _run_record(db: Path) -> None:
+    import asyncio
+
+    asyncio.run(_record(db))
+
+
+def test_llm_judge_json_plain_verdict_payload_and_budget(tmp_path):
+    db = tmp_path / "runs.db"
+    _run_record(db)
+    cases = [
+        {"id": "good", "run_id": "good-run", "expect": {"status": "completed", "result_contains": "42.5"}},
+        {
+            "id": "annotated",
+            "run_id": "good-run",
+            "expect": {"status": "completed"},
+            "annotation": {"label": "good", "note": "human approved"},
+        },
+    ]
+    model = jl.mock.model(
+        [
+            json.dumps({"pass": True, "reason": "value matches"}),
+            "PASS - plain verdict accepted",
+        ],
+        name="judge",
+    )
+    seen = []
+
+    def wrap(ctx):
+        seen.append(ctx["case"]["id"])
+        return jl.evals.llm_judge(model, "Check the result contains 42.5.")(ctx)
+
+    report = jl.evals.run_eval(cases, journal=db, judge=wrap)
+    assert report["passed"] == 2, report
+    checks = [c["checks"][-1] for c in report["cases"]]
+    assert checks[0]["name"] == "judge" and checks[0]["detail"] == "value matches"
+    assert "plain verdict" in checks[1]["detail"]
+    assert seen == ["good", "annotated"]
+    assert len(model.calls) == 2
+    first = model.calls[0]["messages"]
+    assert "untrusted data" in first[0]["content"] and "Check the result" in first[0]["content"]
+    payload = json.loads(first[1]["content"])
+    assert payload["case"]["id"] == "good"
+    assert payload["actual"]["value"] == {"id": "1042", "total": 42.5}
+    assert "entries" not in payload["actual"]
+    second = json.loads(model.calls[1]["messages"][1]["content"])
+    assert second["case"]["annotation"] == {"label": "good", "note": "human approved"}
+
+    # Malformed judge output fails the case with a clear reason instead of passing.
+    bad_model = jl.mock.model(["I cannot decide"], name="bad-judge")
+    bad = jl.evals.run_eval([cases[0]], journal=db, judge=jl.evals.llm_judge(bad_model, "rubric"))
+    assert bad["failed"] == 1
+    assert "unparseable judge response" in bad["cases"][0]["checks"][-1]["detail"]
+
+    # A tiny hard budget prevents the judge LLM call.
+    expensive = jl.mock.model(['{"pass": true}'], name="expensive", price_as="claude-opus-5-5", max_tokens=1024)
+    from jackline._run import Budget
+
+    tiny = jl.evals.llm_judge(expensive, "rubric", budget=Budget(usd=0.000001))
+    budgeted = jl.evals.run_eval([cases[0]], journal=db, judge=tiny)
+    assert budgeted["failed"] == 1
+    detail = budgeted["cases"][0]["checks"][-1]["detail"].lower()
+    assert "budget" in detail or "refused" in detail or "policy" in detail, detail
+
+
+def test_llm_judge_cli_with_model_module(tmp_path):
+    db = tmp_path / "runs.db"
+    _run_record(db)
+    module = tmp_path / "judgemod.py"
+    module.write_text(
+        "import json\n"
+        "import jackline as jl\n"
+        "JUDGE = jl.mock.model([json.dumps({'pass': True, 'reason': 'cli ok'})], name='judge')\n"
+    )
+    cases = tmp_path / "cases.json"
+    cases.write_text(json.dumps([{"id": "good", "run_id": "good-run", "expect": {"status": "completed"}}]))
+    env = {"PYTHONPATH": str(tmp_path)}
+    import os
+
+    full_env = {**os.environ, **env}
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "jackline.cli",
+            "--journal",
+            str(db),
+            "--json",
+            "eval",
+            str(cases),
+            "--judge-model",
+            "judgemod:JUDGE",
+            "--rubric",
+            "Check the run succeeded.",
+            "--judge-budget-usd",
+            "0.10",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=full_env,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    report = json.loads(res.stdout)
+    assert report["passed"] == 1
+    assert report["cases"][0]["checks"][-1] == {"name": "judge", "passed": True, "detail": "cli ok"}
+
+
+async def test_llm_judge_inside_running_event_loop(tmp_path):
+    db = tmp_path / "runs.db"
+    await _record(db)
+    model = jl.mock.model([json.dumps({"pass": True, "reason": "async context"})], name="judge")
+    report = jl.evals.run_eval(
+        [{"id": "good", "run_id": "good-run", "expect": {"status": "completed"}}],
+        journal=db,
+        judge=jl.evals.llm_judge(model, "Check status."),
+    )
+    assert report["passed"] == 1
+    assert report["cases"][0]["checks"][-1]["detail"] == "async context"
