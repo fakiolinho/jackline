@@ -171,10 +171,16 @@ async def test_snapshot_cuts_a_run_into_a_portable_fixture_and_resumes(tmp_path)
     assert whole_json["until"] is None and whole_json["entries"] > len(entries)
     assert jl.journal.entries("r1", journal=full)[-1]["kind"] == "run_ended"
 
+    # Close any lingering journalled connection so its WAL checkpoint cannot
+    # race with the byte snapshot below.
+    import gc
+
+    gc.collect()
     before = out.read_bytes()
     existing = cli("snapshot", str(src), "r1", "--until", "root#0", "-o", str(out), cwd=tmp_path)
     assert existing.returncode == 2
     assert "already exists" in existing.stderr
+    gc.collect()
     assert out.read_bytes() == before
 
     missing_out = tmp_path / "missing.journal"
