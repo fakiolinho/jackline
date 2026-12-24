@@ -111,9 +111,10 @@ Annotations are stored as JSONL next to the journal
 (`<journal>.annotations.jsonl`, override with `--annotations FILE`). In the UI,
 select a span or open a journal run and add a label/note in its Annotations
 card. The API exposes `GET /api/annotations` (filter by `run_id`, `span_id`,
-`trace_id`, `label`) and `POST /api/annotations` with
-`{"target":"run"|"span","target_id":"...","label":"...","note":"..."}`.
-Annotations can be filtered to build eval datasets.
+`trace_id`, `label`, `author`, `tag`) and `POST /api/annotations` with
+`{"target":"run"|"span","target_id":"...","label":"...","note":"...","tags":[...]}`.
+Annotations can be filtered and promoted to eval datasets with
+`jackline annotations --promote cases.json`.
 
 For a local side drawer, keep the panel read-only except for explicit
 annotations/replay actions and do not expose gateway or admin keys to browser
@@ -137,3 +138,22 @@ served read-only over loopback; no eval command is executed by the UI.
 
 Annotations list endpoints also accept `author` and `tag` query filters, and
 the annotation form supports comma-separated tags.
+
+
+## Trace debugging depth
+
+- **Search** — the header search box filters traces (name, run id, trace id,
+  kinds), journal runs (run id/status) and eval reports.
+- **Live polling** — tick **Live** to refresh the current tab every 2 seconds.
+- **Conversation reconstruction** — selecting an LLM span shows the recorded
+  messages as a role/content conversation above the span detail panels.
+- **Before / after comparison** — the **Compare** tab calls
+  `GET /api/diff?left=TRACE_ID&right=TRACE_ID` and aligns spans by kind, name
+  and occurrence. Spans are reported as `same`, `changed`, `added` or
+  `removed`; semantic changes compare status, error, input, output and
+  model/tool attributes while ignoring run ids/session ids and duplicated
+  payload attributes. Changed rows show before/after payloads side by side,
+  making prompt-playground or policy changes easy to inspect.
+
+The diff endpoint is read-only and loopback-only like the rest of the devtools
+API.

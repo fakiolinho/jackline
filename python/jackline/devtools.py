@@ -83,6 +83,83 @@ def _trace_summaries(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _span_key(span: dict[str, Any], counts: dict[str, int]) -> str:
+    base = f"{span.get('kind') or 'CHAIN'}:{span.get('name') or ''}"
+    index = counts.get(base, 0)
+    counts[base] = index + 1
+    return f"{base}#{index}"
+
+
+def _semantic_attributes(attributes: Any) -> dict[str, Any]:
+    if not isinstance(attributes, dict):
+        return {}
+    ignored = {
+        "jackline.run_id",
+        "jackline.mode",
+        "jackline.effect_kind",
+        "jackline.target",
+        "session.id",
+        "input.value",
+        "input.mime_type",
+        "output.value",
+        "output.mime_type",
+    }
+    return {k: v for k, v in attributes.items() if k not in ignored and not str(k).startswith("jackline.")}
+
+
+def _span_summary(span: dict[str, Any] | None) -> dict[str, Any] | None:
+    if span is None:
+        return None
+    return {
+        "span_id": span.get("span_id"),
+        "name": span.get("name"),
+        "kind": span.get("kind"),
+        "status": span.get("status"),
+        "error": span.get("error"),
+        "duration_ms": span.get("duration_ms"),
+        "input": span.get("input"),
+        "output": span.get("output"),
+        "attributes": _semantic_attributes(span.get("attributes")),
+    }
+
+
+def _diff_traces(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> dict[str, Any]:
+    left_counts: dict[str, int] = {}
+    right_counts: dict[str, int] = {}
+    left_by_key = {_span_key(s, left_counts): s for s in left}
+    right_by_key = {_span_key(s, right_counts): s for s in right}
+    keys = list(left_by_key)
+    keys.extend(k for k in right_by_key if k not in left_by_key)
+    rows = []
+    counts = {"added": 0, "removed": 0, "changed": 0, "same": 0}
+    for key in keys:
+        left_span = left_by_key.get(key)
+        right_span = right_by_key.get(key)
+        if left_span is None:
+            status, changes = "added", ["added"]
+        elif right_span is None:
+            status, changes = "removed", ["removed"]
+        else:
+            changes = []
+            for field in ("status", "error", "input", "output"):
+                if left_span.get(field) != right_span.get(field):
+                    changes.append(field)
+            if _semantic_attributes(left_span.get("attributes")) != _semantic_attributes(right_span.get("attributes")):
+                changes.append("attributes")
+            status = "changed" if changes else "same"
+        counts[status] += 1
+        rows.append(
+            {
+                "key": key,
+                "status": status,
+                "changes": changes,
+                "left": _span_summary(left_span),
+                "right": _span_summary(right_span),
+            }
+        )
+    return {"rows": rows, "summary": counts, "left_spans": len(left), "right_spans": len(right)}
+
+
 def _journal_runs(journal_path: str | Path | None) -> list[dict[str, Any]]:
     if journal_path is None:
         return []
@@ -256,6 +333,30 @@ def _handler(
                 items = [s for s in _load_spans(traces_path) if s.get("trace_id") == trace_id]
                 items.sort(key=lambda s: (s.get("start_ms") or 0, s.get("end_ms") or 0))
                 self._json({"trace_id": trace_id, "spans": items})
+                return
+            if path == "/api/diff":
+                query = parse_qs(parsed.query)
+                left_id = query.get("left", [None])[0]
+                right_id = query.get("right", [None])[0]
+                if not left_id or not right_id:
+                    self._json({"error": "diff needs left and right trace ids"}, 400)
+                    return
+                spans = _load_spans(traces_path)
+                left_spans = sorted(
+                    (s for s in spans if s.get("trace_id") == left_id),
+                    key=lambda s: (s.get("start_ms") or 0, s.get("end_ms") or 0),
+                )
+                right_spans = sorted(
+                    (s for s in spans if s.get("trace_id") == right_id),
+                    key=lambda s: (s.get("start_ms") or 0, s.get("end_ms") or 0),
+                )
+                if not left_spans or not right_spans:
+                    self._json({"error": "trace not found"}, 404)
+                    return
+                result = _diff_traces(left_spans, right_spans)
+                result["left_trace_id"] = left_id
+                result["right_trace_id"] = right_id
+                self._json(result)
                 return
             if path == "/api/annotations":
                 query = parse_qs(parsed.query)
@@ -696,6 +797,9 @@ pre { margin:0; padding:10px; background:#0a0f1a; border-radius:6px; overflow:au
   <button class="secondary" id="tabTraces">Traces</button>
   <button class="secondary" id="tabRuns">Journal runs</button>
   <button class="secondary" id="tabEvals">Evals</button>
+  <button class="secondary" id="tabCompare">Compare</button>
+  <input id="search" placeholder="Search…" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 8px;width:170px">
+  <label class="kv" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="live"> Live</label>
   <span style="flex:1"></span>
   <button id="refresh">Refresh</button>
 </header>
@@ -712,6 +816,10 @@ let selectedSpan = null;
 let runs = [];
 let evalReports = [];
 let selectedReport = null;
+let searchQuery = "";
+let compareLeft = null;
+let compareRight = null;
+let liveTimer = null;
 
 async function getJSON(url) {
   const r = await fetch(url, {cache:"no-store"});
@@ -725,7 +833,26 @@ function fmtMs(ms) { return ms == null ? "—" : `${Math.round(ms)} ms`; }
 function fmtTime(ms) { return ms ? new Date(ms).toLocaleTimeString() : "—"; }
 function kindColor(kind) { return kind === "LLM" ? "#818cf8" : kind === "TOOL" ? "#34d399" : kind === "RETRIEVER" ? "#fbbf24" : "#60a5fa"; }
 
+function matchesSearch(...values) {
+  if (!searchQuery) return true;
+  const hay = values.map(v => String(v ?? "").toLowerCase()).join(" ");
+  return hay.includes(searchQuery);
+}
+
 async function refresh() {
+  if (tab === "compare") {
+    const data = await getJSON("/api/traces");
+    traces = data.traces || [];
+    $("mode").textContent = `${traces.length} trace${traces.length === 1 ? "" : "s"}`;
+    if (compareLeft && !traces.find(t => t.trace_id === compareLeft)) compareLeft = null;
+    if (compareRight && !traces.find(t => t.trace_id === compareRight)) compareRight = null;
+    if (!compareLeft && traces.length) compareLeft = traces[0].trace_id;
+    if (!compareRight && traces.length > 1) compareRight = traces[1].trace_id;
+    else if (!compareRight && traces.length) compareRight = traces[0].trace_id;
+    renderSidebar();
+    renderCompareView();
+    return;
+  }
   if (tab === "evals") {
     const data = await getJSON("/api/evals");
     evalReports = data.reports || [];
@@ -757,9 +884,20 @@ async function refresh() {
 
 function renderSidebar() {
   const el = $("sidebar");
+  if (tab === "compare") {
+    const visible = traces.filter(t => matchesSearch(t.name, t.run_id, t.trace_id));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No traces</div>`; return; }
+    el.innerHTML = visible.map(t => `<div class="item ${t.trace_id===compareLeft?"active":""}" data-id="${esc(t.trace_id)}">
+      <div class="title">${esc(t.name)}</div>
+      <div class="meta"><span class="${t.has_error?"badge-bad":"badge-ok"}">${t.has_error?"error":"ok"}</span><span>${t.span_count} spans</span><span>${esc(t.run_id||"")}</span></div>
+    </div>`).join("");
+    el.querySelectorAll(".item").forEach(node => node.onclick = () => { compareLeft = node.dataset.id; renderSidebar(); renderCompareView(); });
+    return;
+  }
   if (tab === "evals") {
-    if (!evalReports.length) { el.innerHTML = `<div class="empty">No eval reports</div>`; return; }
-    el.innerHTML = evalReports.map(r => `<div class="item ${r.path===selectedReport?"active":""}" data-id="${esc(r.path)}">
+    const visible = evalReports.filter(r => matchesSearch(r.name, r.path));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No eval reports</div>`; return; }
+    el.innerHTML = visible.map(r => `<div class="item ${r.path===selectedReport?"active":""}" data-id="${esc(r.path)}">
       <div class="title">${esc(r.name)}</div>
       <div class="meta"><span class="${r.failed?"badge-bad":"badge-ok"}">${r.passed}/${r.total} passed</span><span>${r.failed} failed</span></div>
     </div>`).join("");
@@ -767,20 +905,78 @@ function renderSidebar() {
     return;
   }
   if (tab === "traces") {
-    if (!traces.length) { el.innerHTML = `<div class="empty">No traces</div>`; return; }
-    el.innerHTML = traces.map(t => `<div class="item ${t.trace_id===selectedTrace?"active":""}" data-id="${esc(t.trace_id)}">
+    const visible = traces.filter(t => matchesSearch(t.name, t.run_id, t.trace_id, (t.kinds||[]).join(" ")));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No traces</div>`; return; }
+    el.innerHTML = visible.map(t => `<div class="item ${t.trace_id===selectedTrace?"active":""}" data-id="${esc(t.trace_id)}">
       <div class="title">${esc(t.name)}</div>
       <div class="meta"><span class="${t.has_error?"badge-bad":"badge-ok"}">${t.has_error?"error":"ok"}</span><span>${t.span_count} spans</span><span>${fmtMs(t.duration_ms)}</span><span>${esc(t.run_id||"")}</span></div>
     </div>`).join("");
     el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedTrace = node.dataset.id; selectedSpan = null; renderSidebar(); loadTrace(selectedTrace); });
   } else {
-    if (!runs.length) { el.innerHTML = `<div class="empty">No journal runs</div>`; return; }
-    el.innerHTML = runs.map(r => `<div class="item ${r.run_id===selectedTrace?"active":""}" data-id="${esc(r.run_id)}">
+    const visible = runs.filter(r => matchesSearch(r.run_id, r.status));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No journal runs</div>`; return; }
+    el.innerHTML = visible.map(r => `<div class="item ${r.run_id===selectedTrace?"active":""}" data-id="${esc(r.run_id)}">
       <div class="title">${esc(r.run_id)}</div>
       <div class="meta"><span>${esc(r.status)}</span><span>${r.effects ?? 0} effects</span><span>${fmtTime(r.started_ms)}</span></div>
     </div>`).join("");
     el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedTrace = node.dataset.id; renderSidebar(); loadRun(selectedTrace); });
   }
+}
+
+function renderCompareView() {
+  const content = $("content");
+  if (!traces.length) { content.innerHTML = `<div class="empty">Need at least one trace to compare.</div>`; return; }
+  const opts = (selected) => traces.map(t => `<option value="${esc(t.trace_id)}" ${t.trace_id===selected?"selected":""}>${esc(t.name)} — ${esc(t.run_id || t.trace_id)}</option>`).join("");
+  content.innerHTML = `<div class="card"><div class="card-head"><span>Before / after trace diff</span><span class="pill">semantic span diff</span></div>
+    <div class="spans"><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <label class="kv">Before <select id="cmpLeft" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px">${opts(compareLeft)}</select></label>
+      <label class="kv">After <select id="cmpRight" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px">${opts(compareRight)}</select></label>
+      <button id="cmpRun">Compare</button>
+    </div></div></div><div id="diffResult"></div>`;
+  $("cmpLeft").onchange = () => { compareLeft = $("cmpLeft").value; renderSidebar(); };
+  $("cmpRight").onchange = () => { compareRight = $("cmpRight").value; renderSidebar(); };
+  $("cmpRun").onclick = () => { compareLeft = $("cmpLeft").value; compareRight = $("cmpRight").value; renderSidebar(); loadDiff(compareLeft, compareRight); };
+  if (compareLeft && compareRight) loadDiff(compareLeft, compareRight);
+}
+
+async function loadDiff(left, right) {
+  const box = $("diffResult");
+  if (!box) return;
+  let diff;
+  try { diff = await getJSON(`/api/diff?left=${encodeURIComponent(left)}&right=${encodeURIComponent(right)}`); }
+  catch (e) { box.innerHTML = `<div class="card"><div class="spans error-text">${esc(e.message || e)}</div></div>`; return; }
+  const s = diff.summary || {};
+  const badge = (st) => st === "added" ? "badge-ok" : st === "removed" ? "badge-bad" : st === "changed" ? "badge-warn" : "kv";
+  const rows = (diff.rows || []).map(row => {
+    const changed = row.status !== "same";
+    const side = (span, label) => span ? `<div><div class="kv">${label} (${esc(span.status || "")}${span.error?` — ${esc(span.error)}`:""})</div><pre>${esc(JSON.stringify({input:span.input, output:span.output}, null, 2))}</pre></div>` : `<div class="kv">${label}: absent</div>`;
+    return `<div style="padding:7px 0;border-bottom:1px solid var(--line)">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span class="${badge(row.status)}">${esc(row.status.toUpperCase())}</span>
+        <b>${esc(row.key)}</b>
+        ${(row.changes||[]).filter(c => c !== row.status).map(c => `<span class="pill">${esc(c)}</span>`).join("")}
+        <span class="kv">${row.left?fmtMs(row.left.duration_ms):""}${row.left&&row.right?" → ":""}${row.right?fmtMs(row.right.duration_ms):""}</span>
+      </div>
+      ${changed ? `<div class="detail-grid" style="margin-top:6px">${side(row.left, "Before")}${side(row.right, "After")}</div>` : ""}
+    </div>`;
+  }).join("");
+  box.innerHTML = `<div class="card"><div class="card-head"><span>Diff</span><span class="pill">${s.changed || 0} changed · ${s.added || 0} added · ${s.removed || 0} removed · ${s.same || 0} same</span></div>
+    <div class="spans">${rows || `<div class="empty">No spans</div>`}</div></div>`;
+}
+
+function renderConversation(s) {
+  const msgs = s && s.input && Array.isArray(s.input.messages) ? s.input.messages : null;
+  if (!msgs || !msgs.length) return "";
+  const textOf = (content) => {
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) return content.map(b => typeof b === "string" ? b : (b.text || b.type || JSON.stringify(b))).join("\n");
+    return typeof content === "object" && content !== null ? JSON.stringify(content, null, 2) : String(content ?? "");
+  };
+  return `<div class="card"><div class="card-head"><span>Conversation (${msgs.length})</span><span class="pill">reconstructed from recorded input</span></div>
+    <div class="spans">${msgs.map(m => `<div style="padding:5px 0;border-bottom:1px solid var(--line)">
+      <div class="kind" style="border-left:3px solid ${m.role==="assistant"?"#818cf8":m.role==="system"?"#fbbf24":"#34d399"}">${esc(m.role || "message")}</div>
+      <pre style="margin-top:4px">${esc(textOf(m.content))}</pre>
+    </div>`).join("")}</div></div>`;
 }
 
 function renderEvalReport(r) {
@@ -850,7 +1046,7 @@ async function loadTrace(traceId) {
 
 function renderSpanDetail(s) {
   if (!s) { $("spanDetail").innerHTML = ""; return; }
-  $("spanDetail").innerHTML = `<div class="card"><div class="card-head"><span>${esc(s.name)}</span><span class="pill">${esc(s.kind)} · ${fmtMs(s.duration_ms)}</span></div>
+  $("spanDetail").innerHTML = `${renderConversation(s)}<div class="card"><div class="card-head"><span>${esc(s.name)}</span><span class="pill">${esc(s.kind)} · ${fmtMs(s.duration_ms)}</span></div>
     <div class="spans detail-grid">
       <div><div class="kv">Input</div><pre>${esc(JSON.stringify(s.input, null, 2))}</pre></div>
       <div><div class="kv">Output</div><pre>${esc(JSON.stringify(s.output, null, 2))}</pre></div>
@@ -899,7 +1095,13 @@ async function loadRun(runId) {
 $("tabTraces").onclick = () => { tab = "traces"; selectedTrace = null; selectedSpan = null; refresh(); };
 $("tabRuns").onclick = () => { tab = "runs"; selectedTrace = null; refresh(); };
 $("tabEvals").onclick = () => { tab = "evals"; selectedReport = null; refresh(); };
+$("tabCompare").onclick = () => { tab = "compare"; refresh(); };
 $("refresh").onclick = () => refresh();
+$("search").oninput = (e) => { searchQuery = e.target.value.trim().toLowerCase(); renderSidebar(); };
+$("live").onchange = (e) => {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+  if (e.target.checked) liveTimer = setInterval(refresh, 2000);
+};
 refresh();
 </script>
 </body>

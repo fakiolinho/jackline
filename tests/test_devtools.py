@@ -118,3 +118,140 @@ def test_devtools_port_registry_reuses_and_allocates_ports(tmp_path, monkeypatch
         server.shutdown()
         server.server_close()
         devtools.unregister_devtools_server(entry2)
+
+
+def test_devtools_diff_api_and_trace_ui_features(tmp_path):
+    import json
+    from urllib.request import urlopen
+
+    from jackline.devtools import create_server
+
+    traces = tmp_path / "traces.jsonl"
+    now = 1_700_000_000_000
+    spans = [
+        {
+            "trace_id": "t-old",
+            "span_id": "s1",
+            "parent_span_id": None,
+            "name": "run r",
+            "kind": "AGENT",
+            "start_ms": now,
+            "end_ms": now + 20,
+            "duration_ms": 20,
+            "status": "OK",
+            "error": None,
+            "run_id": "old",
+            "input": [1],
+            "output": {"text": "old"},
+            "attributes": {"openinference.span.kind": "AGENT", "session.id": "old", "jackline.run_id": "old"},
+        },
+        {
+            "trace_id": "t-old",
+            "span_id": "s2",
+            "parent_span_id": "s1",
+            "name": "llm:mock",
+            "kind": "LLM",
+            "start_ms": now + 1,
+            "end_ms": now + 9,
+            "duration_ms": 8,
+            "status": "OK",
+            "error": None,
+            "run_id": "old",
+            "input": {"messages": [{"role": "user", "content": "hi"}]},
+            "output": {"text": "old"},
+            "attributes": {"openinference.span.kind": "LLM", "llm.model_name": "old-model"},
+        },
+        {
+            "trace_id": "t-old",
+            "span_id": "s3",
+            "parent_span_id": "s1",
+            "name": "tool:lookup",
+            "kind": "TOOL",
+            "start_ms": now + 10,
+            "end_ms": now + 15,
+            "duration_ms": 5,
+            "status": "OK",
+            "error": None,
+            "run_id": "old",
+            "input": {},
+            "output": "ok",
+            "attributes": {"openinference.span.kind": "TOOL"},
+        },
+        {
+            "trace_id": "t-new",
+            "span_id": "n1",
+            "parent_span_id": None,
+            "name": "run r",
+            "kind": "AGENT",
+            "start_ms": now + 100,
+            "end_ms": now + 125,
+            "duration_ms": 25,
+            "status": "OK",
+            "error": None,
+            "run_id": "new",
+            "input": [1],
+            "output": {"text": "new"},
+            "attributes": {"openinference.span.kind": "AGENT", "session.id": "new", "jackline.run_id": "new"},
+        },
+        {
+            "trace_id": "t-new",
+            "span_id": "n2",
+            "parent_span_id": "n1",
+            "name": "llm:mock",
+            "kind": "LLM",
+            "start_ms": now + 101,
+            "end_ms": now + 109,
+            "duration_ms": 8,
+            "status": "OK",
+            "error": None,
+            "run_id": "new",
+            "input": {"messages": [{"role": "user", "content": "hi"}]},
+            "output": {"text": "new"},
+            "attributes": {"openinference.span.kind": "LLM", "llm.model_name": "new-model"},
+        },
+        {
+            "trace_id": "t-new",
+            "span_id": "n4",
+            "parent_span_id": "n1",
+            "name": "retriever:docs",
+            "kind": "RETRIEVER",
+            "start_ms": now + 110,
+            "end_ms": now + 115,
+            "duration_ms": 5,
+            "status": "OK",
+            "error": None,
+            "run_id": "new",
+            "input": {},
+            "output": ["doc"],
+            "attributes": {"openinference.span.kind": "RETRIEVER"},
+        },
+    ]
+    traces.write_text("\n".join(json.dumps(s) for s in spans) + "\n")
+    server = create_server(traces=traces, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        html = urlopen(f"{base}/").read().decode()
+        assert "tabCompare" in html and "/api/diff" in html and "renderConversation" in html and 'id="live"' in html
+        diff = json.loads(urlopen(f"{base}/api/diff?left=t-old&right=t-new").read())
+        assert diff["left_trace_id"] == "t-old" and diff["right_trace_id"] == "t-new"
+        assert diff["summary"] == {"added": 1, "removed": 1, "changed": 2, "same": 0}, diff["summary"]
+        by_key = {r["key"]: r for r in diff["rows"]}
+        assert by_key["AGENT:run r#0"]["status"] == "changed"
+        assert "output" in by_key["AGENT:run r#0"]["changes"]
+        # run_id/session.id attributes are ignored for semantic comparison.
+        assert "attributes" not in by_key["AGENT:run r#0"]["changes"]
+        assert by_key["LLM:llm:mock#0"]["status"] == "changed"
+        assert "attributes" in by_key["LLM:llm:mock#0"]["changes"]
+        assert by_key["TOOL:tool:lookup#0"]["status"] == "removed"
+        assert by_key["RETRIEVER:retriever:docs#0"]["status"] == "added"
+        assert by_key["TOOL:tool:lookup#0"]["left"]["span_id"] == "s3"
+        try:
+            urlopen(f"{base}/api/diff?left=t-old&right=missing")
+            raise AssertionError("missing trace should 404")
+        except Exception as exc:
+            assert getattr(exc, "code", None) == 404
+    finally:
+        server.shutdown()
+        server.server_close()
