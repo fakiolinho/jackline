@@ -54,7 +54,7 @@ async fn fake_responses(State(log): State<Log>, req: Request) -> Response {
     if let Some(tool) = body.pointer("/tools/0/name").and_then(Value::as_str) {
         let item = json!({"type": "function_call", "id": "fc_1", "call_id": "call_new", "name": tool, "arguments": "{\"sku\":\"AB-1\"}", "status": "completed"});
         if body["stream"] != json!(true) {
-            return axum::Json(
+            return jackline_gateway::json_response(
                 json!({"id": "r", "status": "completed", "output": [item], "usage": usage}),
             )
             .into_response();
@@ -82,8 +82,10 @@ async fn fake_responses(State(log): State<Log>, req: Request) -> Response {
             .unwrap();
     }
     if body["stream"] != json!(true) {
-        return axum::Json(json!({"id": "r", "status": "completed", "output": [], "usage": usage}))
-            .into_response();
+        return jackline_gateway::json_response(
+            json!({"id": "r", "status": "completed", "output": [], "usage": usage}),
+        )
+        .into_response();
     }
     let cut = body["input"].as_str() == Some("cut");
     let events = futures_util::stream::iter(0..6).then(move |i| {
@@ -124,7 +126,8 @@ async fn fake_chat(State(log): State<Log>, req: Request) -> Response {
     });
     let usage = json!({"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 400}, "completion_tokens": 50});
     if body["stream"] != json!(true) {
-        return axum::Json(json!({"id": "c", "choices": [], "usage": usage})).into_response();
+        return jackline_gateway::json_response(json!({"id": "c", "choices": [], "usage": usage}))
+            .into_response();
     }
     let mut chunks = vec![
         data(json!({"choices": [{"delta": {"content": "Hi"}}]})),
@@ -182,8 +185,10 @@ async fn fake_messages(State(log): State<Log>, req: Request) -> Response {
     if body["stream"] != json!(true) {
         let mut usage = start_usage.clone();
         usage["output_tokens"] = json!(output_tokens);
-        return axum::Json(json!({"type": "message", "content": [], "usage": usage}))
-            .into_response();
+        return jackline_gateway::json_response(
+            json!({"type": "message", "content": [], "usage": usage}),
+        )
+        .into_response();
     }
     let chunks = vec![
         anthropic_event(json!({"type": "message_start", "message": {"usage": start_usage}})),
@@ -1793,7 +1798,7 @@ async fn fake_continuation(req: Request) -> Response {
     });
     let usage = json!({"input_tokens": 10, "output_tokens": 5});
     if !stream {
-        return axum::Json(json!({
+        return jackline_gateway::json_response(json!({
             "id": id,
             "status": "completed",
             "output": [item],

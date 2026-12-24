@@ -94,7 +94,7 @@ async fn fake_admin(State(state): State<Arc<AdminState>>, req: axum::extract::Re
     if let Some(id) = path.strip_prefix("/v1/organizations/api_keys/") {
         return match method {
             Method::GET => match state.anthropic_status(id) {
-                Some(status) => axum::Json(json!({
+                Some(status) => jackline_gateway::json_response(json!({
                     "id": id, "type": "api_key", "status": status
                 }))
                 .into_response(),
@@ -107,7 +107,10 @@ async fn fake_admin(State(state): State<Arc<AdminState>>, req: axum::extract::Re
                     .lock()
                     .unwrap()
                     .insert(id.to_string(), status.clone());
-                axum::Json(json!({"id": id, "type": "api_key", "status": status})).into_response()
+                jackline_gateway::json_response(
+                    json!({"id": id, "type": "api_key", "status": status}),
+                )
+                .into_response()
             }
             _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         };
@@ -118,7 +121,9 @@ async fn fake_admin(State(state): State<Arc<AdminState>>, req: axum::extract::Re
 fn spend_limit(state: &AdminState, method: Method, key: &str, body: Value) -> Response {
     match method {
         Method::GET => match state.openai_limit(key) {
-            Some(amount) => axum::Json(spend_limit_body(key, amount)).into_response(),
+            Some(amount) => {
+                jackline_gateway::json_response(spend_limit_body(key, amount)).into_response()
+            }
             None => StatusCode::NOT_FOUND.into_response(),
         },
         Method::POST => {
@@ -126,7 +131,7 @@ fn spend_limit(state: &AdminState, method: Method, key: &str, body: Value) -> Re
                 .as_u64()
                 .unwrap_or_else(|| panic!("threshold_amount missing: {body}"));
             state.openai.lock().unwrap().insert(key.to_string(), amount);
-            axum::Json(spend_limit_body(key, amount)).into_response()
+            jackline_gateway::json_response(spend_limit_body(key, amount)).into_response()
         }
         Method::DELETE => {
             state.openai.lock().unwrap().remove(key);
@@ -158,8 +163,10 @@ async fn fake_responses() -> Response {
         "input_tokens_details": {"cached_tokens": 400},
         "output_tokens": 50
     });
-    axum::Json(json!({"id": "r", "status": "completed", "output": [], "usage": usage}))
-        .into_response()
+    jackline_gateway::json_response(
+        json!({"id": "r", "status": "completed", "output": [], "usage": usage}),
+    )
+    .into_response()
 }
 
 struct Env {

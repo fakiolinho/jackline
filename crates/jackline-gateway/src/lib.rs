@@ -2,6 +2,28 @@
 //! front of model providers, so any agent can use them by changing a base URL.
 //! See `docs/spec/gateway.md`.
 
+use axum::body::Body;
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+
+/// Serialize a value as a JSON response without enabling axum's `json` feature.
+/// That feature turns on `serde_json`'s `raw_value`, which makes `Value`
+/// misread ordinary objects containing its reserved key.
+pub fn json_response<T: Serialize>(value: T) -> Response {
+    match serde_json::to_vec(&value) {
+        Ok(body) => {
+            let mut response = Response::new(Body::from(body));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            response
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 pub mod approvals;
 pub mod brake;
 pub mod budget;

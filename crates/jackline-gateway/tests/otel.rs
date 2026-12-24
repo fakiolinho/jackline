@@ -26,7 +26,7 @@ async fn collector(State(seen): State<Seen>, req: axum::extract::Request) -> imp
     )
     .unwrap_or(Value::Null);
     seen.lock().unwrap().push((path, body));
-    axum::Json(json!({})).into_response()
+    jackline_gateway::json_response(json!({})).into_response()
 }
 
 async fn provider(req: axum::extract::Request) -> axum::response::Response {
@@ -40,7 +40,7 @@ async fn provider(req: axum::extract::Request) -> axum::response::Response {
         "type": "function_call", "id": "fc1", "call_id": "call_1",
         "name": "add_to_cart", "arguments": "{\"sku\":\"AB-1\"}", "status": "completed"
     });
-    axum::Json(json!({
+    jackline_gateway::json_response(json!({
         "id": "r", "status": "completed", "output": [item],
         "usage": {"input_tokens": 10, "output_tokens": 5}
     }))
@@ -251,7 +251,7 @@ async fn proto_collector(
         .unwrap()
         .to_vec();
     seen.lock().unwrap().push((path, content_type, body));
-    axum::Json(json!({})).into_response()
+    jackline_gateway::json_response(json!({})).into_response()
 }
 
 #[tokio::test]
@@ -367,7 +367,7 @@ async fn preset_collector(
         .unwrap()
         .to_vec();
     seen.lock().unwrap().push((path, headers, body));
-    axum::Json(json!({})).into_response()
+    jackline_gateway::json_response(json!({})).into_response()
 }
 
 #[tokio::test]

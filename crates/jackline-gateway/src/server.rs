@@ -1154,7 +1154,7 @@ async fn admin_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Respon
     if let Err(resp) = app.admin_authorized(&headers) {
         return resp;
     }
-    axum::Json(app.status_json()).into_response()
+    crate::json_response(app.status_json()).into_response()
 }
 
 async fn admin_freeze(State(app): State<Arc<App>>, req: Request) -> Response {
@@ -1173,7 +1173,7 @@ async fn admin_freeze(State(app): State<Arc<App>>, req: Request) -> Response {
             let outcomes = app.trip_freeze_brakes(now).await;
             let mut status = app.status_json();
             status["brake_results"] = json!(outcomes);
-            axum::Json(status).into_response()
+            crate::json_response(status).into_response()
         }
         Err(e) => api_error(
             Endpoint::Other,
@@ -1196,7 +1196,7 @@ async fn admin_unfreeze(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
             let outcomes = app.restore_freeze_brakes().await;
             let mut status = app.status_json();
             status["brake_results"] = json!(outcomes);
-            axum::Json(status).into_response()
+            crate::json_response(status).into_response()
         }
         Err(e) => api_error(
             Endpoint::Other,
@@ -1239,7 +1239,7 @@ async fn admin_suspend(
             let outcomes = app.trip_key_brakes(&id, now).await;
             let mut status = app.status_json();
             status["brake_results"] = json!(outcomes);
-            axum::Json(status).into_response()
+            crate::json_response(status).into_response()
         }
         Err(e) => api_error(
             Endpoint::Other,
@@ -1266,7 +1266,7 @@ async fn admin_resume(
             let outcomes = app.restore_key_brakes(&id).await;
             let mut status = app.status_json();
             status["brake_results"] = json!(outcomes);
-            axum::Json(status).into_response()
+            crate::json_response(status).into_response()
         }
         Err(e) => api_error(
             Endpoint::Other,
@@ -1287,7 +1287,7 @@ async fn admin_approvals(State(app): State<Arc<App>>, headers: HeaderMap) -> Res
     let _ = app.journal.expire_pending_approvals(now);
     match app.journal.list_approvals(now, 50) {
         Ok((pending, recent)) => {
-            axum::Json(json!({"pending": pending, "recent": recent})).into_response()
+            crate::json_response(json!({"pending": pending, "recent": recent})).into_response()
         }
         Err(e) => api_error(
             Endpoint::Other,
@@ -1392,7 +1392,7 @@ async fn admin_approval_decision(
             } else {
                 "admin_deny"
             });
-            axum::Json(row).into_response()
+            crate::json_response(row).into_response()
         }
         Ok(None) => api_error(
             Endpoint::Other,
@@ -1475,7 +1475,7 @@ async fn endorse(State(app): State<Arc<App>>, req: Request) -> Response {
         );
     }
     match app.journal.endorse(run, &ids, now_ms()) {
-        Ok(n) => axum::Json(json!({"run_id": run, "endorsed": n})).into_response(),
+        Ok(n) => crate::json_response(json!({"run_id": run, "endorsed": n})).into_response(),
         Err(e) => api_error(
             endpoint,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2303,7 +2303,7 @@ async fn budget_left(
                 Some((left, s)) if usd => json!({"remaining": *left as f64 / 1e6, "scope": s}),
                 Some((left, s)) => json!({"remaining": left, "scope": s}),
             };
-            axum::Json(json!({
+            crate::json_response(json!({
                 "scope": scope.as_string(),
                 "run": run,
                 "usd": field(&r.usd_micros, true),

@@ -86,7 +86,7 @@ async fn bedrock(State(log): State<Log>, req: Request) -> Response {
             }
             None => json!([{"text": "hello"}]),
         };
-        return axum::Json(json!({
+        return jackline_gateway::json_response(json!({
             "output": {"message": {"role": "assistant", "content": content}},
             "stopReason": if call.is_some() { "tool_use" } else { "end_turn" },
             "usage": usage,

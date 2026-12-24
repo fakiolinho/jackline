@@ -63,7 +63,7 @@ async fn gemini(State(log): State<Log>, req: Request) -> Response {
             .body(Body::from(text))
             .unwrap();
     }
-    axum::Json(resp).into_response()
+    jackline_gateway::json_response(resp).into_response()
 }
 
 async fn spawn(router: Router) -> SocketAddr {

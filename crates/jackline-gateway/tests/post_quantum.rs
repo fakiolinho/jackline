@@ -58,7 +58,7 @@ async fn tls_upstream(name: &str, groups: Vec<&'static dyn SupportedKxGroup>) ->
         axum::routing::post(move || {
             counted.fetch_add(1, Ordering::SeqCst);
             async {
-                axum::Json(json!({
+                jackline_gateway::json_response(json!({
                     "output": [],
                     "usage": {"input_tokens": 10, "output_tokens": 5},
                 }))
