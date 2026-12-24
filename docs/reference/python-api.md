@@ -451,6 +451,19 @@ rows = jl.annotations.all(path, run_id="r1", label="good")
 `trace_id` and `label`. The same store backs the devtools annotations UI and
 `jackline annotate`.
 
+### `jl.evals.cases_from_annotations`
+
+```python
+dataset = jl.evals.cases_from_annotations(
+    "runs.db.annotations.jsonl", journal="runs.db", label="good"
+)
+Path("cases.json").write_text(json.dumps(dataset, indent=2))
+```
+
+Promotes positive or explicitly `expect:*`-tagged annotations into eval cases;
+returns `{name, cases, promoted, skipped}`. Negative/unclear annotations are
+skipped unless they carry an explicit expectation tag.
+
 ### `jl.playground`
 
 Re-run a recorded run with edited prompt/model under budget:

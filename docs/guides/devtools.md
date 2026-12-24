@@ -118,3 +118,22 @@ Annotations can be filtered to build eval datasets.
 For a local side drawer, keep the panel read-only except for explicit
 annotations/replay actions and do not expose gateway or admin keys to browser
 code.
+
+
+## Eval reports in DevTools
+
+Serve one or more JSON reports produced by `jackline eval --out REPORT.json`
+(individual files or a directory of `*.json` reports):
+
+```bash
+jackline ui --eval-report reports/ --eval-report latest.json
+```
+
+A new **Evals** tab shows each report's pass/fail counts, per-case checks and
+baseline comparison regressions/fixed cases. Reports are read from disk on each
+request so rerunning an eval appears on refresh. The local API exposes
+`GET /api/evals` and returns summaries plus each report's cases. Reports are
+served read-only over loopback; no eval command is executed by the UI.
+
+Annotations list endpoints also accept `author` and `tag` query filters, and
+the annotation form supports comma-separated tags.

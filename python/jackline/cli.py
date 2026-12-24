@@ -563,6 +563,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
             port=args.port,
             project=args.project,
             annotations=args.annotations,
+            evals=args.eval_report,
         )
     except OSError as exc:
         raise _UsageError(str(exc)) from None
@@ -646,6 +647,7 @@ def cmd_annotate(args: argparse.Namespace) -> int:
             run_id=args.run,
             span_id=args.span,
             trace_id=args.trace,
+            tags=args.tag,
         )
     except ValueError as exc:
         raise _UsageError(str(exc)) from None
@@ -656,12 +658,35 @@ def cmd_annotate(args: argparse.Namespace) -> int:
 def cmd_annotations(args: argparse.Namespace) -> int:
     from . import annotations
 
+    if args.promote:
+        from . import evals
+
+        try:
+            dataset = evals.cases_from_annotations(
+                _annotations_file(args),
+                journal=args.journal,
+                label=args.label,
+                tag=args.tag,
+                name=Path(args.promote).stem,
+            )
+        except ValueError as exc:
+            raise _UsageError(str(exc)) from None
+        Path(args.promote).write_text(json.dumps(dataset, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _emit(
+            dataset,
+            args.json,
+            lambda o: print(f"{o['promoted']} eval case(s) written to {args.promote} ({o['skipped']} skipped)"),
+        )
+        return 0
+
     rows = annotations.all(
         _annotations_file(args),
         run_id=args.run,
         span_id=args.span,
         trace_id=args.trace,
         label=args.label,
+        author=args.author,
+        tag=args.tag,
     )
 
     def render(rows):
@@ -670,8 +695,9 @@ def cmd_annotations(args: argparse.Namespace) -> int:
             return
         for row in rows:
             note = f" — {row['note']}" if row.get("note") else ""
+            tags = f" tags={','.join(row['tags'])}" if row.get("tags") else ""
             print(
-                f"{row['id']} {row['target']}:{row['target_id']} [{row['label']}] {row.get('author') or 'local'}{note}"
+                f"{row['id']} {row['target']}:{row['target_id']} [{row['label']}] {row.get('author') or 'local'}{tags}{note}"
             )
 
     _emit(rows, args.json, render)
@@ -1181,6 +1207,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--traces", help="JSONL span file (default: JACKLINE_TRACE_FILE)")
     p.add_argument("--project", help="project label used to reuse/track ports (default: current directory name)")
     p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
+    p.add_argument(
+        "--eval-report",
+        action="append",
+        help="JSON eval report (or directory of reports) to show in the Evals tab (repeatable)",
+    )
     p.add_argument("--status", action="store_true", help="list active Jackline devtools servers and exit")
     p.add_argument("--stop", action="store_true", help="stop the matching project's devtools server and exit")
     p.set_defaults(fn=cmd_ui)
@@ -1198,6 +1229,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--author", default="local", help="who added the annotation")
     p.add_argument("--span", help="span id to annotate (default: the run itself)")
     p.add_argument("--trace", help="trace id for span annotations")
+    p.add_argument("--tag", action="append", help="tag for filtering/promoting annotations (repeatable)")
     p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
     p.set_defaults(fn=cmd_annotate)
     p = sub.add_parser("annotations", help="list local quality annotations")
@@ -1205,6 +1237,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--span")
     p.add_argument("--trace")
     p.add_argument("--label")
+    p.add_argument("--author")
+    p.add_argument("--tag")
+    p.add_argument("--promote", metavar="OUT.json", help="write matching annotations as an eval dataset")
     p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
     p.set_defaults(fn=cmd_annotations)
     p = sub.add_parser("playground", help="re-run an agent with edited prompt/model from a recorded run")

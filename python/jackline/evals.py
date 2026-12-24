@@ -13,7 +13,7 @@ from . import journal as _journal
 from ._run import replay as _replay
 from .errors import Divergence, JacklineError
 
-__all__ = ["compare_reports", "evaluate_case", "load_cases", "run_eval"]
+__all__ = ["cases_from_annotations", "compare_reports", "evaluate_case", "load_cases", "run_eval"]
 
 
 def load_cases(path: str | Path) -> tuple[str, list[dict[str, Any]]]:
@@ -256,3 +256,84 @@ def compare_reports(baseline: dict[str, Any], current: dict[str, Any]) -> dict[s
         if not passed and after.get(case_id) is True
     ]
     return {"regressions": regressions, "fixed": fixed}
+
+
+_POSITIVE_LABELS = {"good", "pass", "passed", "approved", "correct", "ok"}
+_NEGATIVE_TAGS = {"expect:refused", "expect-refused", "expect_refused", "expected-refusal", "expect:blocked"}
+_POSITIVE_TAGS = {"expect:completed", "expect-completed", "expect_allowed", "expect:allowed", "expect:pass"}
+
+
+def cases_from_annotations(
+    annotations_path: str | Path,
+    *,
+    journal: Any = "jackline.db",
+    label: str | None = None,
+    tag: str | None = None,
+    name: str | None = None,
+) -> dict[str, Any]:
+    """Promote human annotations into an eval dataset.
+
+    Positive annotations (labels ``good``/``pass``/``passed``/``approved``/
+    ``correct``/``ok``) become regression cases matching the recorded run's
+    status, refusal state and tool calls. Annotations with explicit expectation
+    tags (``expect:refused`` or ``expect:completed``/``expect:allowed``) become
+    expectation cases. Negative or unclear annotations are skipped unless they
+    carry an explicit expectation tag, so a "bad" run never becomes the desired
+    baseline by accident.
+
+    Returns an eval dataset object with ``cases`` plus ``promoted``/``skipped``
+    counts and the source annotation metadata on each case.
+    """
+    from . import annotations as _annotations
+
+    file = Path(annotations_path)
+    rows = _annotations.all(file, label=label, tag=tag)
+    cases: list[dict[str, Any]] = []
+    skipped = 0
+    for ann in rows:
+        tags = {str(t) for t in (ann.get("tags") or [])}
+        ann_label = str(ann.get("label") or "").strip().lower()
+        explicit = tags & (_NEGATIVE_TAGS | _POSITIVE_TAGS)
+        if not explicit and ann_label not in _POSITIVE_LABELS:
+            skipped += 1
+            continue
+        run_id = ann.get("run_id")
+        if not run_id:
+            skipped += 1
+            continue
+        try:
+            snapshot = _run_snapshot(str(run_id), journal)
+        except (JacklineError, Divergence) as exc:
+            raise ValueError(f"annotation {ann.get('id')}: can't read run `{run_id}`: {exc}") from None
+        expect: dict[str, Any] = {}
+        if tags & _NEGATIVE_TAGS:
+            expect["refused"] = True
+        elif tags & _POSITIVE_TAGS:
+            expect["status"] = "completed"
+            expect["refused"] = False
+        else:
+            expect["status"] = snapshot["status"]
+            expect["refused"] = bool(snapshot["refused"])
+            if snapshot["tools"]:
+                expect["tools_include"] = list(snapshot["tools"])
+        cases.append(
+            {
+                "id": str(ann.get("id") or f"{run_id}-{ann_label}"),
+                "run_id": str(run_id),
+                "expect": expect,
+                "annotation": {
+                    "id": ann.get("id"),
+                    "label": ann.get("label"),
+                    "note": ann.get("note", ""),
+                    "author": ann.get("author", "local"),
+                    "tags": sorted(tags),
+                    "created_at_ms": ann.get("created_at_ms"),
+                },
+            }
+        )
+    return {
+        "name": name or file.stem,
+        "cases": cases,
+        "promoted": len(cases),
+        "skipped": skipped,
+    }

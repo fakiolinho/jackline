@@ -120,10 +120,56 @@ def _journal_entries(journal_path: str | Path | None, run_id: str) -> list[dict[
     return _journal.entries(run_id, journal=journal_path)
 
 
+def _eval_reports(evals: Any) -> list[dict[str, Any]]:
+    if not evals:
+        return []
+    raw_values = [evals] if isinstance(evals, (str, Path)) else list(evals)
+    files: list[Path] = []
+    for raw in raw_values:
+        path = Path(raw)
+        if path.is_dir():
+            files.extend(sorted(path.glob("*.json")))
+        elif path.is_file():
+            files.append(path)
+    reports: list[tuple[float, dict[str, Any]]] = []
+    for file in files:
+        try:
+            data = json.loads(file.read_text(encoding="utf-8"))
+            mtime = file.stat().st_mtime
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("cases"), list):
+            continue
+        cases = [c for c in data["cases"] if isinstance(c, dict)]
+        passed = data.get("passed")
+        failed = data.get("failed")
+        if not isinstance(passed, int):
+            passed = sum(1 for c in cases if c.get("passed"))
+        if not isinstance(failed, int):
+            failed = sum(1 for c in cases if not c.get("passed"))
+        reports.append(
+            (
+                mtime,
+                {
+                    "name": str(data.get("name") or file.stem),
+                    "path": str(file),
+                    "total": int(data.get("total", len(cases))) if isinstance(data.get("total"), int) else len(cases),
+                    "passed": passed,
+                    "failed": failed,
+                    "comparison": data.get("comparison"),
+                    "cases": cases,
+                },
+            )
+        )
+    reports.sort(key=lambda item: item[0], reverse=True)
+    return [report for _, report in reports]
+
+
 def _handler(
     journal_path: str | Path | None,
     traces_path: str | Path | None,
     annotations_path: str | Path | None = None,
+    evals: Any = None,
 ):
     class Handler(BaseHTTPRequestHandler):
         server_version = "JacklineDevtools/1"
@@ -219,8 +265,13 @@ def _handler(
                     span_id=query.get("span_id", [None])[0],
                     trace_id=query.get("trace_id", [None])[0],
                     label=query.get("label", [None])[0],
+                    author=query.get("author", [None])[0],
+                    tag=query.get("tag", [None])[0],
                 )
                 self._json({"annotations": rows})
+                return
+            if path == "/api/evals":
+                self._json({"reports": _eval_reports(evals)})
                 return
             if path == "/api/journal/runs":
                 self._json({"runs": _journal_runs(journal_path)})
@@ -248,11 +299,12 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8011,
     annotations: str | Path | None = None,
+    evals: Any = None,
 ) -> ThreadingHTTPServer:
     """Bind a local devtools server (use port=0 to pick an ephemeral port)."""
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("the Jackline devtools server only binds to loopback")
-    return _Server((host, port), _handler(journal, traces, annotations))
+    return _Server((host, port), _handler(journal, traces, annotations, evals))
 
 
 DEFAULT_PORT = 8011
@@ -428,6 +480,7 @@ def start_devtools_server(
     project: str | None = None,
     reuse: bool = True,
     annotations: str | Path | None = None,
+    evals: Any = None,
 ) -> tuple[ThreadingHTTPServer | None, dict[str, Any], bool]:
     """Start or reuse a devtools server and record it in the local registry.
 
@@ -439,6 +492,9 @@ def start_devtools_server(
     key_str = _key_string(key)
     host = "127.0.0.1" if host == "localhost" else host
     annotation_path = str(Path(annotations).resolve() if annotations else _annotations.default_path(journal).resolve())
+    eval_paths = [
+        str(Path(raw).resolve()) for raw in ([evals] if isinstance(evals, (str, Path)) else list(evals or []))
+    ]
     with _registry_lock():
         registry = _read_registry()
         active = _prune_servers(registry.get("servers", []))
@@ -448,6 +504,7 @@ def start_devtools_server(
                     entry.get("key") == key_str
                     and entry.get("host") == host
                     and entry.get("annotations", annotation_path) == annotation_path
+                    and entry.get("evals", []) == eval_paths
                     and (port is None or entry.get("port") == port)
                     and _healthy(str(entry.get("host")), int(entry.get("port")))
                 ):
@@ -465,6 +522,7 @@ def start_devtools_server(
             host=host,
             port=chosen,
             annotations=annotation_path,
+            evals=eval_paths,
         )
         entry = {
             "key": key_str,
@@ -475,6 +533,7 @@ def start_devtools_server(
             "journal": key[1],
             "traces": key[2],
             "annotations": annotation_path,
+            "evals": eval_paths,
             "url": f"http://{host}:{chosen}/",
             "started_at": int(time.time() * 1000),
         }
@@ -546,6 +605,7 @@ def serve(
     port: int | None = None,
     project: str | None = None,
     annotations: str | Path | None = None,
+    evals: Any = None,
 ) -> None:
     server, entry, reused = start_devtools_server(
         journal=journal,
@@ -554,6 +614,7 @@ def serve(
         port=port,
         project=project,
         annotations=annotations,
+        evals=evals,
     )
     if reused or server is None:
         print(f"Jackline devtools already running for {entry.get('project')}: {entry.get('url')}")
@@ -634,6 +695,7 @@ pre { margin:0; padding:10px; background:#0a0f1a; border-radius:6px; overflow:au
   <span class="badge" id="mode">traces</span>
   <button class="secondary" id="tabTraces">Traces</button>
   <button class="secondary" id="tabRuns">Journal runs</button>
+  <button class="secondary" id="tabEvals">Evals</button>
   <span style="flex:1"></span>
   <button id="refresh">Refresh</button>
 </header>
@@ -648,6 +710,8 @@ let traces = [];
 let selectedTrace = null;
 let selectedSpan = null;
 let runs = [];
+let evalReports = [];
+let selectedReport = null;
 
 async function getJSON(url) {
   const r = await fetch(url, {cache:"no-store"});
@@ -662,6 +726,17 @@ function fmtTime(ms) { return ms ? new Date(ms).toLocaleTimeString() : "—"; }
 function kindColor(kind) { return kind === "LLM" ? "#818cf8" : kind === "TOOL" ? "#34d399" : kind === "RETRIEVER" ? "#fbbf24" : "#60a5fa"; }
 
 async function refresh() {
+  if (tab === "evals") {
+    const data = await getJSON("/api/evals");
+    evalReports = data.reports || [];
+    $("mode").textContent = `${evalReports.length} report${evalReports.length === 1 ? "" : "s"}`;
+    if (selectedReport && !evalReports.find(r => r.path === selectedReport)) selectedReport = null;
+    if (!selectedReport && evalReports.length) selectedReport = evalReports[0].path;
+    renderSidebar();
+    if (selectedReport) renderEvalReport(evalReports.find(r => r.path === selectedReport));
+    else $("content").innerHTML = `<div class="empty">No eval reports. Run <code>jackline eval cases.json --out report.json</code> and start <code>jackline ui --eval-report report.json</code>.</div>`;
+    return;
+  }
   if (tab === "traces") {
     const data = await getJSON("/api/traces");
     traces = data.traces || [];
@@ -682,6 +757,15 @@ async function refresh() {
 
 function renderSidebar() {
   const el = $("sidebar");
+  if (tab === "evals") {
+    if (!evalReports.length) { el.innerHTML = `<div class="empty">No eval reports</div>`; return; }
+    el.innerHTML = evalReports.map(r => `<div class="item ${r.path===selectedReport?"active":""}" data-id="${esc(r.path)}">
+      <div class="title">${esc(r.name)}</div>
+      <div class="meta"><span class="${r.failed?"badge-bad":"badge-ok"}">${r.passed}/${r.total} passed</span><span>${r.failed} failed</span></div>
+    </div>`).join("");
+    el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedReport = node.dataset.id; renderSidebar(); renderEvalReport(evalReports.find(r => r.path === selectedReport)); });
+    return;
+  }
   if (tab === "traces") {
     if (!traces.length) { el.innerHTML = `<div class="empty">No traces</div>`; return; }
     el.innerHTML = traces.map(t => `<div class="item ${t.trace_id===selectedTrace?"active":""}" data-id="${esc(t.trace_id)}">
@@ -697,6 +781,34 @@ function renderSidebar() {
     </div>`).join("");
     el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedTrace = node.dataset.id; renderSidebar(); loadRun(selectedTrace); });
   }
+}
+
+function renderEvalReport(r) {
+  if (!r) { $("content").innerHTML = ""; return; }
+  const comp = r.comparison;
+  let compHtml = "";
+  if (comp) {
+    const regressions = (comp.regressions || []).map(x => esc(x.id || x)).join(", ");
+    const fixed = (comp.fixed || []).map(x => esc(x.id || x)).join(", ");
+    compHtml = `<div class="card"><div class="card-head"><span>Baseline comparison</span></div><div class="spans">
+      <div class="${regressions ? "error-text" : "badge-ok"}">Regressions: ${regressions || "none"}</div>
+      <div class="badge-ok" style="margin-top:4px">Fixed: ${fixed || "none"}</div>
+    </div></div>`;
+  }
+  const rows = (r.cases || []).map(c => {
+    const failedChecks = (c.checks || []).filter(x => !x.passed);
+    return `<div style="padding:7px 0;border-bottom:1px solid var(--line)">
+      <div style="display:grid;grid-template-columns:1fr 1fr 90px;gap:8px;align-items:center">
+        <div><span class="${c.passed?"badge-ok":"badge-bad"}">${c.passed?"PASS":"FAIL"}</span> ${esc(c.id)}</div>
+        <div class="kv">${esc(c.run_id)}</div>
+        <div class="kv">${esc(c.status || "")}</div>
+      </div>
+      ${failedChecks.map(x => `<div class="error-text" style="margin-top:3px">${esc(x.name)}: ${esc(x.detail || "failed")}</div>`).join("")}
+      ${(c.checks || []).filter(x => x.passed).length ? `<div class="kv" style="margin-top:3px">${(c.checks||[]).filter(x=>x.passed).map(x=>esc(x.name)).join(", ")}</div>` : ""}
+    </div>`;
+  }).join("");
+  $("content").innerHTML = `<div class="card"><div class="card-head"><span>${esc(r.name)}</span><span class="pill ${r.failed?"badge-bad":"badge-ok"}">${r.passed}/${r.total} passed</span></div>
+    <div class="spans">${rows || `<div class="empty">No cases</div>`}</div></div>${compHtml}`;
 }
 
 async function loadTrace(traceId) {
@@ -757,17 +869,19 @@ async function loadAnnotations(panelId, payload, query) {
   const inputStyle = "background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px 6px";
   box.innerHTML = `<div class="card"><div class="card-head"><span>Annotations (${(data.annotations||[]).length})</span></div>
     <div class="spans">
-      ${(data.annotations||[]).map(a => `<div style="padding:4px 0"><b>${esc(a.label)}</b> <span class="kv">${esc(a.author||"local")}</span> ${esc(a.note||"")}</div>`).join("")}
+      ${(data.annotations||[]).map(a => `<div style="padding:4px 0"><b>${esc(a.label)}</b> <span class="kv">${esc(a.author||"local")}</span>${(a.tags||[]).length?` <span class="pill">${esc((a.tags||[]).join(","))}</span>`:""} ${esc(a.note||"")}</div>`).join("")}
       <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
         <input id="${panelId}-label" placeholder="label (good/bad/unsafe)" style="${inputStyle};flex:1;min-width:140px">
         <input id="${panelId}-note" placeholder="note" style="${inputStyle};flex:2;min-width:160px">
+        <input id="${panelId}-tags" placeholder="tags (comma separated)" style="${inputStyle};flex:1;min-width:140px">
         <button id="${panelId}-add">Annotate</button>
       </div>
     </div></div>`;
   $(`${panelId}-add`).onclick = async () => {
     const label = $(`${panelId}-label`).value.trim();
     if (!label) return;
-    const body = {...payload, label, note: $(`${panelId}-note`).value.trim()};
+    const tags = $(`${panelId}-tags`).value.split(",").map(x => x.trim()).filter(Boolean);
+    const body = {...payload, label, note: $(`${panelId}-note`).value.trim(), tags};
     const r = await fetch("/api/annotations", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
     if (r.ok) await loadAnnotations(panelId, payload, query);
   };
@@ -784,6 +898,7 @@ async function loadRun(runId) {
 
 $("tabTraces").onclick = () => { tab = "traces"; selectedTrace = null; selectedSpan = null; refresh(); };
 $("tabRuns").onclick = () => { tab = "runs"; selectedTrace = null; refresh(); };
+$("tabEvals").onclick = () => { tab = "evals"; selectedReport = null; refresh(); };
 $("refresh").onclick = () => refresh();
 refresh();
 </script>

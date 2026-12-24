@@ -87,3 +87,30 @@ comparison = jl.evals.compare_reports(old_report, report)
 The eval module is deterministic and offline; pair it with `jackline snapshot`
 to turn a production incident into a small fixture journal and `jl.telemetry`
 for span-level debugging.
+
+
+## Promoting annotations to eval cases
+
+Human feedback recorded with `jackline annotate` can seed an eval dataset:
+
+```bash
+jackline --journal runs.db annotations --label good --promote cases.json
+# or filter by tag, e.g. annotations tagged expect:refused:
+jackline --journal runs.db annotations --tag expect:refused --promote cases.json
+```
+
+`jl.evals.cases_from_annotations(path, journal=..., label=..., tag=...)` returns a
+dataset object with `cases`, `promoted` and `skipped` counts. Promotion rules are
+deliberately conservative so a bad run never becomes the desired baseline:
+
+- Labels `good`, `pass`, `passed`, `approved`, `correct` and `ok` become
+  regression cases expecting the recorded run's status, refusal state and tool
+  calls.
+- Tags `expect:refused` (or `expect-refused`, `expect:blocked`) require a
+  refusal; tags `expect:completed` / `expect:allowed` / `expect:pass` require a
+  completed, non-refused run.
+- Negative labels (`bad`, `unsafe`, `needs-review`) and unclear annotations are
+  skipped unless they carry an explicit `expect:*` tag.
+
+Each case carries the source annotation metadata under `annotation` (label, note,
+author, tags) for traceability.

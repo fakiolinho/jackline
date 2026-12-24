@@ -97,8 +97,10 @@ def all(
     span_id: str | None = None,
     trace_id: str | None = None,
     label: str | None = None,
+    author: str | None = None,
+    tag: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Read annotations, optionally filtered by run/span/trace/label."""
+    """Read annotations, optionally filtered by run/span/trace/label/author/tag."""
     file = Path(path)
     if not file.is_file():
         return []
@@ -120,6 +122,10 @@ def all(
         if trace_id is not None and item.get("trace_id") != trace_id:
             continue
         if label is not None and item.get("label") != label:
+            continue
+        if author is not None and item.get("author") != author:
+            continue
+        if tag is not None and tag not in (item.get("tags") or []):
             continue
         out.append(item)
     return out

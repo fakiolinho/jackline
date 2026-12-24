@@ -339,7 +339,7 @@ The fixture can be replayed offline with [`jackline replay`](#jackline-replay) o
 ## `jackline ui`
 
 ```text
-jackline [--journal J] ui [--traces FILE] [--project NAME] [--port PORT] [--host 127.0.0.1] [--status|--stop]
+jackline [--journal J] ui [--traces FILE] [--project NAME] [--port PORT] [--host 127.0.0.1] [--annotations FILE] [--eval-report FILE|DIR]... [--status|--stop]
 ```
 
 Serves the local Jackline devtools UI on a loopback address: trace summaries and
@@ -347,8 +347,9 @@ span trees from the OpenInference JSONL file (or `JACKLINE_TRACE_FILE`), plus
 journal runs and entries. The server reuses the project's running instance and
 remembered port, or picks the next free port in `8011-8100` for parallel
 projects; `--status` lists active servers and `--stop` stops the matching one. It also serves `/embed.js`, which defines a
-`<jackline-devtools>` custom element for embedding the UI in a side panel. See
-[Local devtools UI](../guides/devtools.md).
+`<jackline-devtools>` custom element for embedding the UI in a side panel.
+`--eval-report` serves eval reports (or directories of reports) in the Evals tab.
+See [Local devtools UI](../guides/devtools.md).
 
 ## `jackline eval`
 
@@ -361,6 +362,13 @@ with `cases`; see [Evals and regression runs](../guides/evals.md) for the case
 format and judges. `--out` writes the JSON report, and `--baseline` compares it
 with a previous experiment, reporting regressions and exiting 1 on a failure or
 regression.
+
+### Promoting annotations
+
+`jackline annotations --promote OUT.json` writes matching positive/explicitly-tagged
+annotations as an eval dataset for `jackline eval`. Use `--label`, `--tag` and
+`--author` to filter. Negative or unclear annotations are skipped unless tagged
+`expect:refused` or `expect:completed`. See [Evals](../guides/evals.md).
 
 ## `jackline playground`
 
@@ -378,8 +386,8 @@ eval dataset with `--save-case`. See [Prompt playground](../guides/playground.md
 ## `jackline annotate` and `jackline annotations`
 
 ```text
-jackline [--journal J] annotate RUN --label LABEL [--note TEXT] [--author WHO] [--span ID] [--trace ID] [--annotations FILE]
-jackline [--json] annotations [--run ID] [--span ID] [--trace ID] [--label LABEL] [--annotations FILE]
+jackline [--journal J] annotate RUN --label LABEL [--note TEXT] [--author WHO] [--tag TAG]... [--span ID] [--trace ID] [--annotations FILE]
+jackline [--journal J] [--json] annotations [--run ID] [--span ID] [--trace ID] [--label LABEL] [--author WHO] [--tag TAG] [--promote OUT.json] [--annotations FILE]
 ```
 
 Adds and lists local quality feedback for runs and spans. Records are JSONL in
