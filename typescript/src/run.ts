@@ -905,6 +905,7 @@ export class Run {
         const handle = await this.effectInner(kind, target, args, execute, effectClass, o);
         const impl = handleImpl(handle);
         if (impl !== undefined) span.output = impl.resolve();
+        if (kind === "llm") telemetry.enrichLlm(span, span.output, target);
         return handle;
       } catch (err) {
         span.setStatus(

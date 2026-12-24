@@ -202,6 +202,7 @@ After a crash, `jl.resume` runs the agent again from the start: completed calls 
 
 ```ts
 jl.telemetry.configure("traces.jsonl"); // or JACKLINE_TRACE_FILE
+jl.telemetry.configure(undefined, { otlpEndpoint: "http://127.0.0.1:6006", otlpHeaders: { "x-project-name": "app" } });
 await jl.telemetry.span("retrieve", { kind: "RETRIEVER", input: { q: "x" } }, async (span) => {
   span.output = { docs: [] };
 });
@@ -209,8 +210,11 @@ jl.telemetry.disable();
 ```
 
 Runs emit `AGENT` root spans with nested `LLM` and `TOOL` spans, plus custom
-spans. `configure(path, { capturePayloads: false })` or
-`JACKLINE_TRACE_PAYLOADS=0` omits payloads. `recent()` returns in-memory spans.
+spans. Spans include `input.value`/`output.value` attributes; LLM spans include
+provider/model/token metadata. `otlpEndpoint` or `JACKLINE_TRACE_OTLP_ENDPOINT`
+also exports OTLP/HTTP protobuf; `flush()` waits for queued exports.
+`configure(path, { capturePayloads: false })` or `JACKLINE_TRACE_PAYLOADS=0`
+omits payloads. `recent()` returns in-memory spans.
 
 ## Journals
 

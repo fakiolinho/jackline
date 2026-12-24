@@ -40,8 +40,24 @@ await jl.start(async (run, query: string) => {
 ```
 
 Each run records an `AGENT` root span and nested `LLM` and `TOOL` spans, plus
-any custom `CHAIN`/`RETRIEVER` spans you open. Set `capturePayloads: false` or
-`JACKLINE_TRACE_PAYLOADS=0` to record span metadata without inputs/outputs.
+any custom `CHAIN`/`RETRIEVER` spans you open. Payloads carry
+`input.value`/`output.value`/mime-type attributes; LLM spans carry
+`llm.system`, `llm.model_name` and `llm.token_count.*` metadata. Set
+`capturePayloads: false` or `JACKLINE_TRACE_PAYLOADS=0` to record span metadata
+without inputs/outputs.
+
+**Export to Phoenix/OTLP.** Pass `otlp_endpoint` / `otlpEndpoint` (or set
+`JACKLINE_TRACE_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or
+`OTEL_EXPORTER_OTLP_ENDPOINT`) to also send each span as OTLP/HTTP protobuf;
+a collector base URL gets `/v1/traces` appended. `otlp_headers` or
+`OTEL_EXPORTER_OTLP_HEADERS` adds auth/project headers:
+
+```python
+jl.telemetry.configure(otlp_endpoint="http://127.0.0.1:6006", otlp_headers={"x-project-name": "my-agent"})
+```
+
+JSONL and OTLP export can be used together; export failures are swallowed and
+never break the agent. `jl.telemetry.flush()` waits for queued exports.
 
 ## Start the local UI
 

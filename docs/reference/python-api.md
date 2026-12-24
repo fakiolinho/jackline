@@ -410,14 +410,19 @@ Local OpenInference-shaped tracing. Tracing is off unless configured:
 
 ```python
 jl.telemetry.configure("traces.jsonl")      # or set JACKLINE_TRACE_FILE
+jl.telemetry.configure(otlp_endpoint="http://127.0.0.1:6006", otlp_headers={"x-project-name": "app"})
 with jl.telemetry.span("retrieve", kind="RETRIEVER", input={"q": "x"}) as span:
     span.output = {"docs": []}
 jl.telemetry.disable()
 ```
 
 A run records an `AGENT` root span, nested `LLM`/`TOOL` spans for effects, and
-your custom spans. `JACKLINE_TRACE_PAYLOADS=0` or `capture_payloads=False` omits
-inputs/outputs. `recent()` returns the in-memory spans; `reset()` clears state.
+your custom spans. Spans include `input.value`/`output.value`/mime-type
+attributes; LLM spans include `llm.system`, `llm.model_name` and
+`llm.token_count.*`. `otlp_endpoint=` or `JACKLINE_TRACE_OTLP_ENDPOINT` exports
+OTLP/HTTP protobuf as well; `flush()` waits for queued exports.
+`JACKLINE_TRACE_PAYLOADS=0` or `capture_payloads=False` omits inputs/outputs.
+`recent()` returns the in-memory spans; `reset()` clears state.
 
 ### `jl.evals`
 
