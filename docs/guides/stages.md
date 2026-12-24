@@ -38,7 +38,10 @@ jackline ui --journal dev.db --traces traces.jsonl
 
 Use the local side drawer (`/embed.js`, `<jackline-devtools-drawer>`) or the
 DevTools UI to inspect the waterfall, Dialogue tab, annotations and span
-details while you develop. Then iterate quickly:
+details while you develop. To iterate from the browser, start
+`jackline ui --agent myapp.agents:agent --model myapp.models:cheap` and use
+the Playground card on a recorded run (live tools, hard budget). Then iterate
+quickly:
 
 - `jackline playground RUN --agent ...` — edit prompt/system/model from a recorded run.
 - `jackline eval cases.json --judge-model ...` — replay cases, regression reports and LLM judging.

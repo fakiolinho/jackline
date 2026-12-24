@@ -367,6 +367,9 @@ def _handler(
     traces_path: str | Path | None,
     annotations_path: str | Path | None = None,
     evals: Any = None,
+    agent: Any = None,
+    model: Any = None,
+    playground_budget_usd: float | None = None,
 ):
     class Handler(BaseHTTPRequestHandler):
         server_version = "JacklineDevtools/1"
@@ -444,6 +447,64 @@ def _handler(
                     return
                 self._ingest_otlp(length)
                 return
+            if parsed.path == "/api/playground":
+                if not self._same_origin():
+                    self._json({"error": "cross-origin playground writes are not allowed"}, 403)
+                    return
+                if agent is None:
+                    self._json(
+                        {"error": "playground is disabled; start jackline ui with --agent module:function"},
+                        503,
+                    )
+                    return
+                try:
+                    length = int(self.headers.get("content-length") or 0)
+                except ValueError:
+                    length = 0
+                if length <= 0 or length > 256 * 1024:
+                    self._json({"error": "playground body is too large or empty"}, 400)
+                    return
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._json({"error": "playground body must be JSON"}, 400)
+                    return
+                if not isinstance(body, dict) or not isinstance(body.get("run_id"), str) or not body["run_id"].strip():
+                    self._json({"error": "playground body needs a run_id"}, 400)
+                    return
+                prompt = body.get("prompt")
+                system = body.get("system")
+                if prompt is not None and (not isinstance(prompt, str) or len(prompt) > 64 * 1024):
+                    self._json({"error": "prompt must be a string up to 64 KiB"}, 400)
+                    return
+                if system is not None and (not isinstance(system, str) or len(system) > 64 * 1024):
+                    self._json({"error": "system must be a string up to 64 KiB"}, 400)
+                    return
+                from . import playground as _playground
+                from ._run import Budget as _Budget
+                from .errors import JacklineError as _JacklineError
+
+                budget = _Budget(usd=playground_budget_usd if playground_budget_usd is not None else 0.25, minutes=2)
+                try:
+                    source = journal_path if journal_path is not None else _journal.memory()
+                    report = _playground.run(
+                        agent,
+                        body["run_id"].strip(),
+                        journal=source,
+                        prompt=prompt if prompt != "" else None,
+                        system=system if system != "" else None,
+                        model=model,
+                        budget=budget,
+                        out_journal=journal_path,
+                    )
+                except (_JacklineError, ValueError, TypeError) as exc:
+                    self._json({"error": f"{type(exc).__name__}: {exc}"}, 400)
+                    return
+                except Exception as exc:
+                    self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
+                    return
+                self._json(report, 200)
+                return
             if parsed.path != "/api/annotations":
                 self._json({"error": "not found"}, 404)
                 return
@@ -494,7 +555,7 @@ def _handler(
                 self._send(200, EMBED_JS.encode("utf-8"), "application/javascript; charset=utf-8")
                 return
             if path == "/api/health":
-                self._json({"ok": True})
+                self._json({"ok": True, "playground": agent is not None})
                 return
             if path == "/api/traces":
                 spans = _load_spans(traces_path)
@@ -597,11 +658,17 @@ def create_server(
     port: int = 8011,
     annotations: str | Path | None = None,
     evals: Any = None,
+    agent: Any = None,
+    model: Any = None,
+    playground_budget_usd: float | None = None,
 ) -> ThreadingHTTPServer:
     """Bind a local devtools server (use port=0 to pick an ephemeral port)."""
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("the Jackline devtools server only binds to loopback")
-    return _Server((host, port), _handler(journal, traces, annotations, evals))
+    return _Server(
+        (host, port),
+        _handler(journal, traces, annotations, evals, agent, model, playground_budget_usd),
+    )
 
 
 DEFAULT_PORT = 8011
@@ -778,6 +845,11 @@ def start_devtools_server(
     reuse: bool = True,
     annotations: str | Path | None = None,
     evals: Any = None,
+    agent: Any = None,
+    model: Any = None,
+    agent_spec: str | None = None,
+    model_spec: str | None = None,
+    playground_budget_usd: float | None = None,
 ) -> tuple[ThreadingHTTPServer | None, dict[str, Any], bool]:
     """Start or reuse a devtools server and record it in the local registry.
 
@@ -802,6 +874,9 @@ def start_devtools_server(
                     and entry.get("host") == host
                     and entry.get("annotations", annotation_path) == annotation_path
                     and entry.get("evals", []) == eval_paths
+                    and entry.get("agent") == agent_spec
+                    and entry.get("model") == model_spec
+                    and entry.get("playground_budget_usd") == playground_budget_usd
                     and (port is None or entry.get("port") == port)
                     and _healthy(str(entry.get("host")), int(entry.get("port")))
                 ):
@@ -820,6 +895,9 @@ def start_devtools_server(
             port=chosen,
             annotations=annotation_path,
             evals=eval_paths,
+            agent=agent,
+            model=model,
+            playground_budget_usd=playground_budget_usd,
         )
         entry = {
             "key": key_str,
@@ -831,6 +909,9 @@ def start_devtools_server(
             "traces": key[2],
             "annotations": annotation_path,
             "evals": eval_paths,
+            "agent": agent_spec,
+            "model": model_spec,
+            "playground_budget_usd": playground_budget_usd,
             "url": f"http://{host}:{chosen}/",
             "started_at": int(time.time() * 1000),
         }
@@ -903,6 +984,11 @@ def serve(
     project: str | None = None,
     annotations: str | Path | None = None,
     evals: Any = None,
+    agent: Any = None,
+    model: Any = None,
+    agent_spec: str | None = None,
+    model_spec: str | None = None,
+    playground_budget_usd: float | None = None,
 ) -> None:
     server, entry, reused = start_devtools_server(
         journal=journal,
@@ -912,6 +998,11 @@ def serve(
         project=project,
         annotations=annotations,
         evals=evals,
+        agent=agent,
+        model=model,
+        agent_spec=agent_spec,
+        model_spec=model_spec,
+        playground_budget_usd=playground_budget_usd,
     )
     if reused or server is None:
         print(f"Jackline devtools already running for {entry.get('project')}: {entry.get('url')}")
@@ -1558,9 +1649,49 @@ async function loadAnnotations(panelId, payload, query) {
 async function loadRun(runId) {
   const data = await getJSON(`/api/journal/runs/${encodeURIComponent(runId)}`);
   const entries = data.entries || [];
-  $("content").innerHTML = `<div id="postmortemPanel"></div><div class="card"><div class="card-head"><span>Journal run ${esc(runId)}</span><span class="pill">${entries.length} entries</span></div>
+  let health = {playground:false};
+  try { health = await getJSON("/api/health"); } catch (_) {}
+  const inputStyle = "width:100%;background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px;font:inherit;margin:5px 0";
+  $("content").innerHTML = `<div id="postmortemPanel"></div>
+    ${health.playground ? `<div class="card"><div class="card-head"><span>Playground</span><span class="pill">live agent · hard budget</span></div>
+      <div class="spans">
+        <div class="kv">Re-runs the recorded input args with this run's policy/grants. Tool calls are real; edits are for the first prompt/system. A hard budget caps spend.</div>
+        <textarea id="pgPrompt" placeholder="Optional replacement user prompt" style="${inputStyle};min-height:64px"></textarea>
+        <textarea id="pgSystem" placeholder="Optional replacement system prompt" style="${inputStyle};min-height:48px"></textarea>
+        <button id="pgRun">Run playground</button>
+        <div id="pgResult" style="margin-top:8px"></div>
+      </div></div>` : ""}
+    <div class="card"><div class="card-head"><span>Journal run ${esc(runId)}</span><span class="pill">${entries.length} entries</span></div>
     <div class="spans">${entries.map(e => `<div class="span-row" style="grid-template-columns:1fr 120px 80px"><div class="span-name"><span class="kind">${esc(e.kind)}</span>${esc((e.identity && (e.identity.task_path+"#"+e.identity.seq)) || e.target || "")}</div><div>${esc(e.effect_kind || "")}</div><div>${esc(e.status || "")}</div></div>`).join("")}</div></div>
     <div id="runAnnotationPanel"></div>`;
+  if (health.playground) {
+    $("pgRun").onclick = async () => {
+      const btn = $("pgRun");
+      const box = $("pgResult");
+      btn.disabled = true;
+      box.innerHTML = `<div class="kv">Running…</div>`;
+      try {
+        const r = await fetch("/api/playground", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({
+          run_id: runId,
+          prompt: $("pgPrompt").value || null,
+          system: $("pgSystem").value || null,
+        })});
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || "playground failed");
+        const fmt = (v) => typeof v === "string" ? v : JSON.stringify(v, null, 2);
+        const spent = d.spent && d.spent.usd != null ? `$${Number(d.spent.usd).toFixed(4)}` : (d.spent && d.spent.usd_micros != null ? `$${(d.spent.usd_micros / 1e6).toFixed(4)}` : "—");
+        box.innerHTML = `<div class="card"><div class="card-head"><span>${esc(d.new_run_id)}</span><span class="pill ${d.status === "completed" ? "badge-ok" : "badge-bad"}">${esc(d.status)}</span></div>
+          <div class="spans detail-grid">
+            <div><div class="kv">Before · ${esc(d.old && d.old.status)}</div><pre>${esc(fmt(d.old && d.old.output))}</pre></div>
+            <div><div class="kv">After · ${esc(d.status)} · ${esc(spent)}</div><pre>${esc(fmt(d.value))}</pre></div>
+          </div></div>`;
+      } catch (err) {
+        box.innerHTML = `<div class="error-text">${esc(err.message || err)}</div>`;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
   loadPostmortem(runId);
   loadAnnotations("runAnnotationPanel", {target:"run", target_id:runId, run_id:runId}, `run_id=${encodeURIComponent(runId)}`);
 }

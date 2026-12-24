@@ -390,3 +390,86 @@ def test_devtools_dialogue_tab_and_embed_drawer(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+async def test_devtools_playground_runs_budgeted_agent_and_guards(tmp_path):
+    from urllib.error import HTTPError
+    from urllib.request import Request
+
+    old_model = jl.mock.model(["old answer"], name="old")
+
+    async def agent(run, question: str):
+        handle = await run.llm(old_model, [jl.system("old sys"), jl.user(question)])
+        return run.reveal(handle)["text"]
+
+    db = tmp_path / "runs.db"
+    recorded = await jl.start(agent, "old q", run_id="p-src", journal=db)
+    assert recorded.status == "completed"
+
+    new_model = jl.mock.model(["new answer"], name="new")
+    server = create_server(journal=db, agent=agent, model=new_model, playground_budget_usd=0.05, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def post(path, body, headers=None):
+        req = Request(
+            f"{base}{path}",
+            data=json.dumps(body).encode(),
+            headers={"content-type": "application/json", **(headers or {})},
+            method="POST",
+        )
+        try:
+            with urlopen(req) as resp:
+                return resp.status, json.loads(resp.read())
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        html = urlopen(f"{base}/").read().decode()
+        assert "pgRun" in html and "/api/playground" in html
+        health = json.loads(urlopen(f"{base}/api/health").read())
+        assert health == {"ok": True, "playground": True}
+        status, report = post(
+            "/api/playground",
+            {"run_id": "p-src", "prompt": "new q", "system": "new sys"},
+        )
+        assert status == 200, report
+        assert report["status"] == "completed" and report["value"] == "new answer"
+        assert report["old"]["output"] == "old answer" and report["changed"]["output"] is True
+        assert report["new_run_id"] != "p-src"
+        assert new_model.calls[0]["messages"][0] == {"role": "system", "content": "new sys"}
+        assert new_model.calls[0]["messages"][-1] == {"role": "user", "content": "new q"}
+        # The new run was recorded in the same journal.
+        entries = jl.journal.entries(report["new_run_id"], journal=db)
+        assert entries[0]["kind"] == "run_started"
+        # Validation and cross-origin guards.
+        status, err = post("/api/playground", {"prompt": "no run"})
+        assert status == 400 and "run_id" in err["error"]
+        status, err = post("/api/playground", {"run_id": "p-src"}, headers={"origin": "http://evil.example"})
+        assert status == 403 and "cross-origin" in err["error"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Without --agent, playground is disabled and health says so.
+    plain = create_server(journal=db, port=0)
+    thread = threading.Thread(target=plain.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{plain.server_address[1]}"
+    try:
+        assert json.loads(urlopen(f"{base}/api/health").read())["playground"] is False
+        req = Request(
+            f"{base}/api/playground",
+            data=json.dumps({"run_id": "p-src"}).encode(),
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        try:
+            urlopen(req)
+            raise AssertionError("playground should be disabled without --agent")
+        except HTTPError as exc:
+            assert exc.code == 503
+    finally:
+        plain.shutdown()
+        plain.server_close()
