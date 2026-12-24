@@ -179,3 +179,38 @@ Adjacent agent observability and gateway tools exist and can be covered through 
 - **OpenTelemetry Collector, Grafana Alloy/Tempo/Loki, Jaeger, SigNoz, Honeycomb, Datadog, New Relic, Elastic**: use the generic preset.
 
 Presets other than Phoenix were built from the vendors' OTLP documentation as of 2026-12-20 and tested with a local fake OTLP collector; no live accounts were used. Confirm credentials, workspace/project routing and plan limits on your account. Use `jackline-gateway report --run RUN` for the local journal's full timeline and per-tool observed roundtrip latency.
+
+
+## Client and framework instrumentation
+
+`jl.integrations` records OpenInference spans for clients you already own. It
+does not monkeypatch globally, so instrument the specific client you pass in:
+
+```python
+from openai import AsyncOpenAI
+import jackline as jl
+
+client = AsyncOpenAI()
+jl.integrations.instrument_openai(client)   # or instrument_client(client)
+```
+
+- `instrument_openai(client)` wraps `chat.completions.create` and
+  `responses.create`, recording messages/model, output text, token usage and
+  errors as `LLM` spans.
+- `instrument_anthropic(client)` wraps `messages.create` (sync or async).
+- `instrument_mcp(session)` wraps `call_tool` as a `TOOL` span.
+- `instrument_vector_store(store)` wraps `query`, `similarity_search`, `search`
+  or `get_relevant_documents` as `RETRIEVER` spans.
+- `instrument_client(client)` auto-detects those shapes.
+- `langchain_handler()` returns a dependency-free LangChain/LangGraph callback
+  handler (`callbacks=[jl.integrations.langchain_handler()]`) that records
+  chain, chat/LLM, tool and retriever spans with parent/child trace links.
+- `@jl.integrations.traced("name", kind="CHAIN")` traces any sync or async
+  function.
+
+Spans attach to the active Jackline run/span context when called inside an
+agent, and export through the same JSONL/OTLP/Phoenix path as
+`jl.telemetry.span`. LLM spans include OpenInference `llm.system`,
+`llm.model_name` and token-count attributes. Instrumentation only observes
+calls; calls made directly through external SDKs bypass Jackline's policy,
+budget and journal checks unless they go through a Jackline model adapter/tool.

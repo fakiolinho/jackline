@@ -464,6 +464,23 @@ Promotes positive or explicitly `expect:*`-tagged annotations into eval cases;
 returns `{name, cases, promoted, skipped}`. Negative/unclear annotations are
 skipped unless they carry an explicit expectation tag.
 
+### `jl.integrations`
+
+Optional dependency-free instrumentation helpers:
+
+```python
+jl.integrations.instrument_client(openai_client)       # auto-detect
+jl.integrations.instrument_anthropic(anthropic_client) # messages.create
+jl.integrations.instrument_mcp(session)                # call_tool -> TOOL span
+jl.integrations.instrument_vector_store(store)         # search -> RETRIEVER span
+handler = jl.integrations.langchain_handler()          # callbacks=[handler]
+@jl.integrations.traced("step", kind="CHAIN")
+```
+
+All helpers record OpenInference spans into the active trace/OTLP pipeline and
+delegate to the original client call unchanged. They observe calls only; use
+Jackline model adapters/tools for policy, budget and journal enforcement.
+
 ### `jl.playground`
 
 Re-run a recorded run with edited prompt/model under budget:
