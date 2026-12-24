@@ -8,12 +8,23 @@ Applications can embed the UI in a side drawer with an iframe or the supplied
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
+import socket
+import time
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+from urllib.request import urlopen
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 from . import journal as _journal
 
@@ -188,21 +199,288 @@ def create_server(
     return _Server((host, port), _handler(journal, traces))
 
 
+DEFAULT_PORT = 8011
+PORT_SPAN = 90
+
+
+def _registry_path() -> Path:
+    value = os.environ.get("JACKLINE_DEVTOOLS_REGISTRY")
+    if value:
+        return Path(value)
+    return Path.home() / ".jackline" / "devtools.json"
+
+
+@contextlib.contextmanager
+def _registry_lock() -> Iterator[None]:
+    path = _registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(".lock")
+    fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fh.close()
+
+
+def _empty_registry() -> dict[str, Any]:
+    return {"servers": [], "last_ports": {}}
+
+
+def _read_registry() -> dict[str, Any]:
+    path = _registry_path()
+    if not path.is_file():
+        return _empty_registry()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return _empty_registry()
+    if not isinstance(data, dict):
+        return _empty_registry()
+    servers = data.get("servers")
+    last_ports = data.get("last_ports")
+    return {
+        "servers": servers if isinstance(servers, list) else [],
+        "last_ports": last_ports if isinstance(last_ports, dict) else {},
+    }
+
+
+def _write_registry(data: dict[str, Any]) -> None:
+    path = _registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _healthy(host: str, port: int) -> bool:
+    try:
+        with urlopen(f"http://{host}:{port}/api/health", timeout=0.4) as resp:
+            data = json.loads(resp.read().decode())
+            return bool(data.get("ok"))
+    except Exception:
+        return False
+
+
+def _prune_servers(entries: list[Any]) -> list[dict[str, Any]]:
+    active = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("pid")
+        host = entry.get("host") or "127.0.0.1"
+        port = entry.get("port")
+        if not isinstance(pid, int) or not isinstance(port, int):
+            continue
+        if _pid_alive(pid) and _healthy(str(host), port):
+            active.append(entry)
+    return active
+
+
+def _project_key(project: str | None, journal: str | Path | None, traces: str | Path | None) -> tuple[str, str, str]:
+    label = (project or Path.cwd().name or "default").strip()
+    j = str(Path(journal).resolve()) if journal is not None else ""
+    t = (
+        str(Path(traces).resolve())
+        if traces is not None
+        else str(Path(os.environ.get("JACKLINE_TRACE_FILE", "")).resolve())
+        if os.environ.get("JACKLINE_TRACE_FILE")
+        else ""
+    )
+    return label, j, t
+
+
+def _key_string(key: tuple[str, str, str]) -> str:
+    return "|".join(key)
+
+
+def _port_free(host: str, port: int) -> bool:
+    bind_host = "127.0.0.1" if host == "localhost" else host
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((bind_host, port))
+        except OSError:
+            return False
+    return True
+
+
+def _choose_port(
+    host: str,
+    explicit: int | None,
+    preferred: int,
+    active_ports: set[int],
+) -> int:
+    if explicit is not None:
+        if not _port_free(host, explicit):
+            raise OSError(f"port {explicit} is already in use on {host}")
+        return explicit
+    candidates = []
+    for offset in range(PORT_SPAN):
+        port = DEFAULT_PORT + ((preferred - DEFAULT_PORT + offset) % PORT_SPAN)
+        if port not in active_ports:
+            candidates.append(port)
+    # Also try the preferred port if it was stored outside the default span.
+    if preferred not in candidates and preferred not in active_ports:
+        candidates.insert(0, preferred)
+    for port in candidates:
+        if _port_free(host, port):
+            return port
+    raise OSError("no free loopback port for the Jackline devtools server")
+
+
+def start_devtools_server(
+    journal: str | Path | None = None,
+    traces: str | Path | None = None,
+    host: str = "127.0.0.1",
+    port: int | None = None,
+    project: str | None = None,
+    reuse: bool = True,
+) -> tuple[ThreadingHTTPServer | None, dict[str, Any], bool]:
+    """Start or reuse a devtools server and record it in the local registry.
+
+    Returns ``(server, entry, reused)``. If an active server for the same
+    project/journal/traces exists, ``server`` is ``None`` and ``entry`` is the
+    existing server's registry entry.
+    """
+    key = _project_key(project, journal, traces)
+    key_str = _key_string(key)
+    host = "127.0.0.1" if host == "localhost" else host
+    with _registry_lock():
+        registry = _read_registry()
+        active = _prune_servers(registry.get("servers", []))
+        if reuse:
+            for entry in active:
+                if (
+                    entry.get("key") == key_str
+                    and entry.get("host") == host
+                    and (port is None or entry.get("port") == port)
+                    and _healthy(str(entry.get("host")), int(entry.get("port")))
+                ):
+                    registry["servers"] = active
+                    _write_registry(registry)
+                    return None, entry, True
+        active_ports = {int(e["port"]) for e in active if isinstance(e.get("port"), int)}
+        preferred = registry.get("last_ports", {}).get(key_str, DEFAULT_PORT)
+        if not isinstance(preferred, int):
+            preferred = DEFAULT_PORT
+        chosen = _choose_port(host, port, preferred, active_ports)
+        server = create_server(journal=journal, traces=traces, host=host, port=chosen)
+        entry = {
+            "key": key_str,
+            "project": key[0],
+            "pid": os.getpid(),
+            "host": host,
+            "port": chosen,
+            "journal": key[1],
+            "traces": key[2],
+            "url": f"http://{host}:{chosen}/",
+            "started_at": int(time.time() * 1000),
+        }
+        active.append(entry)
+        registry["servers"] = active
+        registry.setdefault("last_ports", {})[key_str] = chosen
+        _write_registry(registry)
+        return server, entry, False
+
+
+def unregister_devtools_server(entry: dict[str, Any]) -> None:
+    with _registry_lock():
+        registry = _read_registry()
+        active = [
+            e
+            for e in _prune_servers(registry.get("servers", []))
+            if not (
+                e.get("pid") == entry.get("pid")
+                and e.get("port") == entry.get("port")
+                and e.get("key") == entry.get("key")
+            )
+        ]
+        registry["servers"] = active
+        _write_registry(registry)
+
+
+def list_devtools_servers() -> list[dict[str, Any]]:
+    with _registry_lock():
+        registry = _read_registry()
+        active = _prune_servers(registry.get("servers", []))
+        registry["servers"] = active
+        _write_registry(registry)
+        return active
+
+
+def stop_devtools_server(
+    project: str | None = None,
+    journal: str | Path | None = None,
+    traces: str | Path | None = None,
+    port: int | None = None,
+) -> list[dict[str, Any]]:
+    key_str = _key_string(_project_key(project, journal, traces))
+    stopped = []
+    with _registry_lock():
+        registry = _read_registry()
+        active = _prune_servers(registry.get("servers", []))
+        remaining = []
+        for entry in active:
+            match = entry.get("key") == key_str or (port is not None and entry.get("port") == port)
+            if not match:
+                remaining.append(entry)
+                continue
+            pid = entry.get("pid")
+            if isinstance(pid, int) and pid != os.getpid():
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            stopped.append(entry)
+        registry["servers"] = remaining
+        _write_registry(registry)
+    return stopped
+
+
 def serve(
     journal: str | Path | None = None,
     traces: str | Path | None = None,
     host: str = "127.0.0.1",
-    port: int = 8011,
+    port: int | None = None,
+    project: str | None = None,
 ) -> None:
-    server = create_server(journal=journal, traces=traces, host=host, port=port)
-    address = server.server_address
-    print(f"Jackline devtools: http://{address[0]}:{address[1]}/")
+    server, entry, reused = start_devtools_server(
+        journal=journal,
+        traces=traces,
+        host=host,
+        port=port,
+        project=project,
+    )
+    if reused or server is None:
+        print(f"Jackline devtools already running for {entry.get('project')}: {entry.get('url')}")
+        return
+    print(f"Jackline devtools for {entry.get('project')}: {entry.get('url')}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
+        unregister_devtools_server(entry)
 
 
 EMBED_JS = r"""

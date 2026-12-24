@@ -46,11 +46,24 @@ any custom `CHAIN`/`RETRIEVER` spans you open. Set `capturePayloads: false` or
 ## Start the local UI
 
 ```bash
-jackline --journal runs.db ui --traces /tmp/jackline-traces.jsonl --port 8011
+jackline --journal runs.db ui --traces /tmp/jackline-traces.jsonl --project epipla24
+jackline ui --status
+jackline ui --stop --project epipla24
 ```
 
-The server binds to `127.0.0.1` only. Open `http://127.0.0.1:8011/` to browse
-traces, span trees, timings, prompt/tool inputs and outputs, and journal runs.
+The server binds to `127.0.0.1` only. Open the printed URL to browse traces,
+span trees, timings, prompt/tool inputs and outputs, and journal runs.
+
+**Ports for parallel projects.** Jackline keeps a small loopback server
+registry in `~/.jackline/devtools.json` (override with
+`JACKLINE_DEVTOOLS_REGISTRY`). `jackline ui` reuses the running server for the
+same project/journal/traces instead of opening another port, remembers each
+project's port in `last_ports`, and automatically takes the next free port in
+`8011-8100` when several projects run side by side. Stale entries from dead
+processes are pruned. Use `--project NAME` to label a workspace, `jackline ui
+--status` to see active ports, and `jackline ui --stop` (optionally with
+`--project` or `--port`) to stop a server and release its port. Ports are never
+held while idle: the server unregisters on exit and `--stop` sends SIGTERM.
 
 ## Embed in your app
 

@@ -17,8 +17,9 @@ import secrets
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 __all__ = ["Span", "configure", "disable", "recent", "reset", "span"]
 
@@ -269,7 +270,9 @@ def effect_span(run: Any, effect_kind: str, target: str, args: Any, kwargs: dict
         attrs["llm.model_name"] = target
     if effect_kind == "tool":
         attrs["tool.name"] = target
-    with span(f"{effect_kind}:{target}", kind=kind, run_id=getattr(run, "run_id", None), input=args, attributes=attrs) as s:
+    with span(
+        f"{effect_kind}:{target}", kind=kind, run_id=getattr(run, "run_id", None), input=args, attributes=attrs
+    ) as s:
         try:
             yield s
         finally:

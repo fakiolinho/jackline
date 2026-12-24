@@ -335,12 +335,14 @@ The fixture can be replayed offline with [`jackline replay`](#jackline-replay) o
 ## `jackline ui`
 
 ```text
-jackline [--journal J] ui [--traces FILE] [--port 8011] [--host 127.0.0.1]
+jackline [--journal J] ui [--traces FILE] [--project NAME] [--port PORT] [--host 127.0.0.1] [--status|--stop]
 ```
 
 Serves the local Jackline devtools UI on a loopback address: trace summaries and
 span trees from the OpenInference JSONL file (or `JACKLINE_TRACE_FILE`), plus
-journal runs and entries. It also serves `/embed.js`, which defines a
+journal runs and entries. The server reuses the project's running instance and
+remembered port, or picks the next free port in `8011-8100` for parallel
+projects; `--status` lists active servers and `--stop` stops the matching one. It also serves `/embed.js`, which defines a
 `<jackline-devtools>` custom element for embedding the UI in a side panel. See
 [Local devtools UI](../guides/devtools.md).
 

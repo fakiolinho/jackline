@@ -56,3 +56,62 @@ async def test_devtools_serves_traces_journal_and_embed(tmp_path):
         server.shutdown()
         server.server_close()
         jl.telemetry.reset()
+
+
+def test_devtools_port_registry_reuses_and_allocates_ports(tmp_path, monkeypatch):
+    import socket
+
+    from jackline import devtools
+
+    monkeypatch.setenv("JACKLINE_DEVTOOLS_REGISTRY", str(tmp_path / "devtools.json"))
+    journal = tmp_path / "runs.db"
+    traces = tmp_path / "traces.jsonl"
+    traces.write_text("")
+
+    # Hold the preferred port: a new project should move to the next free port.
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    blocker.bind(("127.0.0.1", devtools.DEFAULT_PORT))
+    blocker.listen(1)
+    try:
+        server, entry, reused = devtools.start_devtools_server(
+            journal=journal, traces=traces, project="blocked-project"
+        )
+        assert not reused and server is not None
+        assert entry["port"] != devtools.DEFAULT_PORT
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # Asking again for the same project reuses the running server.
+            again_server, again_entry, again_reused = devtools.start_devtools_server(
+                journal=journal, traces=traces, project="blocked-project"
+            )
+            assert again_reused and again_server is None
+            assert again_entry["port"] == entry["port"]
+            assert any(s["port"] == entry["port"] for s in devtools.list_devtools_servers())
+        finally:
+            server.shutdown()
+            server.server_close()
+            devtools.unregister_devtools_server(entry)
+    finally:
+        blocker.close()
+
+    # The project remembers its last port and reuses it when free.
+    server, entry2, reused2 = devtools.start_devtools_server(journal=journal, traces=traces, project="blocked-project")
+    assert not reused2 and server is not None
+    assert entry2["port"] == entry["port"]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Explicit occupied port is an error instead of silently moving.
+        try:
+            devtools.start_devtools_server(journal=journal, traces=traces, project="other", port=entry2["port"])
+            raise AssertionError("occupied explicit port should fail")
+        except OSError:
+            pass
+        stopped = devtools.stop_devtools_server(project="blocked-project", journal=journal, traces=traces)
+        assert [s["port"] for s in stopped] == [entry2["port"]]
+    finally:
+        server.shutdown()
+        server.server_close()
+        devtools.unregister_devtools_server(entry2)

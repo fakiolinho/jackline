@@ -495,11 +495,46 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
 
 
 def cmd_ui(args: argparse.Namespace) -> int:
-    from .devtools import serve
+    from . import devtools
 
     journal = args.journal if Path(args.journal).is_file() else None
-    serve(journal=journal, traces=args.traces, host=args.host, port=args.port)
+    if args.status:
+        servers = devtools.list_devtools_servers()
+        _emit(servers, args.json, lambda rows: _render_devtools_servers(rows))
+        return 0
+    if args.stop:
+        stopped = devtools.stop_devtools_server(
+            project=args.project, journal=journal, traces=args.traces, port=args.port
+        )
+        _emit(stopped, args.json, lambda rows: _render_devtools_stopped(rows))
+        return 0 if stopped else 1
+    try:
+        devtools.serve(
+            journal=journal,
+            traces=args.traces,
+            host=args.host,
+            port=args.port,
+            project=args.project,
+        )
+    except OSError as exc:
+        raise _UsageError(str(exc)) from None
     return 0
+
+
+def _render_devtools_servers(rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        print("No active Jackline devtools servers.")
+        return
+    for row in rows:
+        print(f"{row.get('project', '?'):<20} {row.get('url', '?'):<28} pid={row.get('pid', '?')}")
+
+
+def _render_devtools_stopped(rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        print("No matching Jackline devtools server was running.")
+        return
+    for row in rows:
+        print(f"Stopped Jackline devtools for {row.get('project', '?')} at {row.get('url', '?')}")
 
 
 def cmd_policy_simulate(args: argparse.Namespace) -> int:
@@ -962,8 +997,11 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_snapshot)
     p = sub.add_parser("ui", help="local trace and journal devtools UI")
     p.add_argument("--host", default="127.0.0.1", help="bind address (loopback only; default: 127.0.0.1)")
-    p.add_argument("--port", type=int, default=8011, help="port (default: 8011)")
+    p.add_argument("--port", type=int, help="port (default: reuse the project port, or pick a free one in 8011-8100)")
     p.add_argument("--traces", help="JSONL span file (default: JACKLINE_TRACE_FILE)")
+    p.add_argument("--project", help="project label used to reuse/track ports (default: current directory name)")
+    p.add_argument("--status", action="store_true", help="list active Jackline devtools servers and exit")
+    p.add_argument("--stop", action="store_true", help="stop the matching project's devtools server and exit")
     p.set_defaults(fn=cmd_ui)
     p = sub.add_parser("policy", help="inspect and simulate policies")
     policy_sub = p.add_subparsers(dest="policy_command", required=True)
