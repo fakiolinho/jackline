@@ -356,8 +356,9 @@ class Span:
             self.attributes.setdefault("input.mime_type", "application/json")
         if self.output is not None:
             bounded_output = _bounded(self.output)
-            self.attributes.setdefault("output.value", json.dumps(bounded_output, ensure_ascii=False, default=str))
-            self.attributes.setdefault("output.mime_type", "application/json")
+            if bounded_output is not None:
+                self.attributes.setdefault("output.value", json.dumps(bounded_output, ensure_ascii=False, default=str))
+                self.attributes.setdefault("output.mime_type", "application/json")
         payload = {
             "trace_id": self.trace_id,
             "span_id": self.span_id,
