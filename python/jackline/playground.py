@@ -72,12 +72,14 @@ async def run_async(
     source_entries = _journal.entries(run_id, journal=journal)
     args = _input_args(source_entries)
     started = source_entries[0]
-    policy_data = started.get("policy") or {}
-    policy = (
-        Policy(list(policy_data.get("rules", [])))
-        if isinstance(policy_data, dict) and policy_data.get("rules")
-        else None
-    )
+    policy_data = started.get("policy")
+    if policy_data is None:
+        policy = None
+    elif isinstance(policy_data, dict) and isinstance(policy_data.get("rules", []), list):
+        rules = policy_data.get("rules", [])
+        policy = Policy(list(rules)) if rules else None
+    else:
+        raise ValueError("recorded run has a malformed policy snapshot; refusing to replay without it")
     grants = started.get("allowed_tools")
     new_id = new_run_id or f"{run_id}-playground-{uuid.uuid4().hex[:6]}"
     target_kernel = _runner._open(out_journal) if out_journal is not None else _jackline.Kernel.memory()

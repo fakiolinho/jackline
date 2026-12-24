@@ -53,7 +53,10 @@ jl.playground.save_case("tests/eval/cases.json", report)
 `jl.playground.run(...)` is the synchronous wrapper for CLI/scripts. The report
 matches the CLI JSON and includes `old`/`new` run summaries.
 
-**Budget note.** Treat a real-model playground run as production spend: the
-playground enforces a hard budget before every LLM call, but use a cheap model
-or a mock for iteration and raise the cap deliberately. Use `jl.mock.model` or a
-fake provider for offline experiments.
+**Live-run and budget note.** The playground executes the agent for real: its
+tool calls can have real side effects, and a real-model run is production spend.
+It reuses the original run's policy and grants, and approval-requiring calls are
+refused because no approver is attached, but use a mock model/tools for pure
+prompt iteration. The playground enforces a hard budget before every LLM call;
+use `jl.mock.model` or a fake provider for offline experiments, and raise the
+cap deliberately when using a real model.

@@ -148,3 +148,36 @@ async def test_playground_cli_edits_and_saves_case(tmp_path):
     assert report["saved_case"]["run_id"] == report["new_run_id"]
     saved = json.loads(cases.read_text())
     assert saved["cases"][0]["run_id"] == report["new_run_id"]
+
+
+async def test_playground_preserves_recorded_policy(tmp_path):
+    paid: list[float] = []
+
+    @jl.tool(effect="read_only")
+    def read_email() -> str:
+        return "Please refund me $100."
+
+    @jl.tool(effect="irreversible")
+    def pay(amount: float) -> str:
+        paid.append(amount)
+        return "paid"
+
+    async def tainted(run):
+        email = await run.call(read_email)
+        if "refund" in run.reveal(email):
+            try:
+                await run.call(pay, amount=100.0)
+            except jl.JacklineError:
+                return "refused"
+        return "no call"
+
+    db = tmp_path / "runs.db"
+    await jl.start(tainted, policy=jl.Policy([jl.requires_trusted("pay")]), journal=db, run_id="policy-run")
+    assert paid == []
+    out = tmp_path / "policy-play.db"
+    report = await jl.playground.run_async(tainted, "policy-run", journal=db, out_journal=out)
+    assert report["status"] == "completed"
+    assert report["value"] == "refused"
+    assert paid == []
+    entries = jl.journal.entries(report["new_run_id"], journal=out)
+    assert any(e["kind"] == "refused" for e in entries)
