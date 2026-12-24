@@ -60,5 +60,71 @@ async def test_trace_can_omit_payloads(tmp_path):
     assert result.status == "completed", result.error
     spans = [json.loads(line) for line in trace_file.read_text().splitlines()]
     assert all(s["input"] is None and s["output"] is None for s in spans)
+    assert all("input.value" not in s["attributes"] and "output.value" not in s["attributes"] for s in spans)
     assert all(s["attributes"]["openinference.span.kind"] for s in spans)
     jl.telemetry.reset()
+
+
+async def test_telemetry_exports_otlp_protobuf_and_rich_attributes(tmp_path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse
+
+    received: list[tuple[str, dict[str, str], bytes]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("content-length") or 0)
+            body = self.rfile.read(length)
+            received.append((urlparse(self.path).path, {k.lower(): v for k, v in self.headers.items()}, body))
+            self.send_response(200)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        jl.telemetry.configure(otlp_endpoint=f"http://127.0.0.1:{port}", otlp_headers={"x-project-name": "proj"})
+
+        @jl.tool(effect="read_only")
+        def lookup(sku: str) -> dict:
+            return {"sku": sku, "name": "bed"}
+
+        async def agent(run):
+            return run.reveal(await run.call(lookup, sku="AB-1"))
+
+        result = await jl.start(agent, run_id="otlp-run", journal=jl.journal.memory())
+        assert result.status == "completed", result.error
+        jl.telemetry.flush()
+        assert received, "expected an OTLP export"
+        path, headers, body = received[0]
+        assert path == "/v1/traces"
+        assert headers.get("content-type", "").startswith("application/x-protobuf")
+        assert headers.get("x-project-name") == "proj"
+        assert b"openinference.span.kind" in body
+        assert b"TOOL" in body
+        assert b"lookup" in body
+        # Rich OpenInference payload attributes are present on recorded spans.
+        tool = next(s for s in jl.telemetry.recent() if s["kind"] == "TOOL")
+        assert "input.value" in tool["attributes"] and "output.value" in tool["attributes"]
+        # LLM enrichment helper adds token-count/provider fields.
+        span = jl.telemetry.Span("llm:test", "LLM")
+        jl.telemetry.enrich_llm(
+            span,
+            {"model": "gpt-test", "usage": {"input_tokens": 100, "cached_tokens": 40, "output_tokens": 20}},
+            "openai:gpt-test",
+        )
+        assert span.attributes["llm.system"] == "openai"
+        assert span.attributes["llm.model_name"] == "gpt-test"
+        assert span.attributes["llm.token_count.prompt"] == 100
+        assert span.attributes["llm.token_count.completion"] == 20
+        assert span.attributes["llm.token_count.total"] == 120
+        assert span.attributes["llm.token_count.prompt_details.cache_read"] == 40
+    finally:
+        server.shutdown()
+        server.server_close()
+        jl.telemetry.reset()
