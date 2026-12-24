@@ -120,6 +120,7 @@ nav:
       - Jackline in CI: guides/ci.md
       - Coding agents: guides/coding-agents.md
       - Coding-agent guardrails: guides/coding-agent-guardrails.md
+      - Hardened sandbox runner: guides/sandbox.md
       - Gateway (preview): guides/gateway.md
       - Personal agents (Poppy): guides/poppy.md
       - Minimal harnesses: guides/minimal-harnesses.md
