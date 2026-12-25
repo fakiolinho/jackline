@@ -348,8 +348,8 @@ jackline dev [--config jackline.toml] [--gateway-bin PATH] [--ui-port PORT]
 
 One-command local stack: starts (or reuses) the gateway from the config and a
 loopback DevTools server for the same journal, prints URLs plus the
-`embed.js`/`<jackline-devtools-drawer>` snippet, and suggests the `[otel]`
-JSON snippet when traces aren't wired yet. See
+`embed.js`/`<jackline-devtools-drawer>` snippet, and automatically injects a
+temporary `[otel]` JSON trace config for DevTools when the config has none. See
 [Local devtools UI](../guides/devtools.md#one-command-local-stack-jackline-dev).
 
 ## `jackline ui`

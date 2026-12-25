@@ -12,6 +12,7 @@ import os
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -154,6 +155,8 @@ def run_dev(
     server = None
     entry: dict[str, Any] | None = None
     server_thread = None
+    temp_config: Path | None = None
+    effective_config = Path(settings["config"])
     if not no_ui:
         from . import devtools
 
@@ -181,11 +184,29 @@ def run_dev(
         print(f'  <script src="{ui_url}/embed.js"></script>')
         print(f'  <jackline-devtools-drawer port="{port}" side="right"></jackline-devtools-drawer>')
         if not settings["has_otel"]:
-            print("To show gateway traces in DevTools, add to jackline.toml:")
-            print("[otel]")
-            print(f'endpoint = "{ui_url}"')
-            print('format = "json"')
-            print("logs = false")
+            try:
+                fd, temp_name = tempfile.mkstemp(
+                    prefix=".jackline-dev-",
+                    suffix=".toml",
+                    dir=str(Path(settings["config"]).parent),
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(settings["raw"])
+                    if settings["raw"] and not settings["raw"].endswith("\n"):
+                        handle.write("\n")
+                    handle.write(f'\n[otel]\nendpoint = "{ui_url}"\nformat = "json"\nlogs = false\n')
+                temp_config = Path(temp_name)
+                effective_config = temp_config
+                print("Gateway traces: enabled for this dev run with a temporary [otel] config.")
+            except OSError as exc:
+                print("To show gateway traces in DevTools, add to jackline.toml:")
+                print("[otel]")
+                print(f'endpoint = "{ui_url}"')
+                print('format = "json"')
+                print("logs = false")
+                print(f"(couldn't write temporary config: {exc})")
+        else:
+            print("Gateway traces: using the configured [otel] section.")
     print(f"Jackline gateway: {gateway}")
     print(f"Journal: {journal}")
 
@@ -211,9 +232,9 @@ def run_dev(
                     "jackline-gateway binary not found: install it on PATH, set JACKLINE_GATEWAY, "
                     "pass --gateway-bin, or run from a source checkout with `cargo build -p jackline-gateway`"
                 )
-            print(f"Starting gateway: {binary} serve --config {settings['config']}")
+            print(f"Starting gateway: {binary} serve --config {effective_config}")
             proc = subprocess.Popen(
-                [binary, "serve", "--config", str(settings["config"])],
+                [binary, "serve", "--config", str(effective_config)],
                 env=os.environ.copy(),
             )
             if not _wait_healthy(gateway, proc, wait_seconds):
@@ -241,6 +262,11 @@ def run_dev(
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        if temp_config is not None:
+            try:
+                temp_config.unlink(missing_ok=True)
+            except OSError:
+                pass
         if not no_ui and entry is not None:
             from . import devtools
 

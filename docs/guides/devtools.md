@@ -99,10 +99,14 @@ starts (or reuses) the gateway and a loopback DevTools server pointed at the
 same journal, and prints the gateway URL, journal path and copy-paste embed
 snippet for the in-app drawer. If a gateway is already healthy at the listen
 address it is reused rather than started twice; DevTools reuses its registered
-server/port for the same project too. When `[otel]` is not yet in the config it
-prints the exact snippet to send gateway spans into the local DevTools UI as
-OTLP JSON. `--no-ui` runs only the gateway; Ctrl-C stops processes/UI it
-started (an already-running gateway is left alone).
+server/port for the same project too. When `[otel]` is not yet in the config,
+`jackline dev` writes a temporary same-directory config copy with the local
+`[otel] endpoint / format = "json"` section so gateway spans appear in DevTools
+automatically (cleaned up on exit); if the config already has `[otel]` it is
+used unchanged, and if a temporary file can't be written it prints the snippet
+to add. `--no-ui` runs only the gateway; Ctrl-C stops processes/UI it started
+(an already-running gateway is left alone).
+
 ## Scaffold a project with `jackline init`
 
 Create a working local starter in any directory:
@@ -128,6 +132,7 @@ jackline.toml`). Existing scaffold files are refused unless `--force` is
 passed; custom scopes use `--scope agents/team/app`. Use `--json` for a
 machine-readable summary (`directory`, `files`, `scope`, `framework`,
 `snippet`, `next`).
+
 
 ## Embed in your app
 
