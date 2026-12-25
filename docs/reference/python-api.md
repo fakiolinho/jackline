@@ -451,6 +451,14 @@ rows = jl.annotations.all(path, run_id="r1", label="good")
 `trace_id` and `label`. The same store backs the devtools annotations UI and
 `jackline annotate`.
 
+### `jl.annotations` workflow fields
+
+`jl.annotations.add(..., assignee="alice")` creates an `open` annotation.
+`jl.annotations.update(path, annotation_id, status="resolved", assignee="bob", note=..., actor="carol")`
+appends a workflow update; `jl.annotations.all(..., status=..., assignee=...)`
+materializes latest state and filters. Status values are `open`, `in_progress`
+and `resolved`.
+
 ### `jl.evals.llm_judge`
 
 ```python

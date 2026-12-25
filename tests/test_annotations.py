@@ -234,3 +234,118 @@ def test_devtools_eval_reports_api_and_ui(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_annotation_workflow_updates_filters_cli_and_devtools_api(tmp_path):
+    path = tmp_path / "notes.jsonl"
+    created = jl.annotations.add(path, target="run", target_id="r1", label="bad", note="review it", assignee="alice")
+    assert created["status"] == "open" and created["assignee"] == "alice"
+    updated = jl.annotations.update(path, created["id"], status="resolved", assignee="bob", actor="carol")
+    assert updated["status"] == "resolved" and updated["assignee"] == "bob"
+    assert updated["updated_by"] == "carol"
+    # Append-only: the file has a create and an update record; reads materialize latest state.
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(lines) == 2 and lines[1]["record"] == "annotation_update"
+    rows = jl.annotations.all(path)
+    assert len(rows) == 1 and rows[0]["status"] == "resolved" and rows[0]["assignee"] == "bob"
+    assert [r["id"] for r in jl.annotations.all(path, status="resolved", assignee="bob")] == [created["id"]]
+    assert jl.annotations.all(path, status="open") == []
+    try:
+        jl.annotations.update(path, created["id"], status="bogus")
+        raise AssertionError("invalid status should fail")
+    except ValueError:
+        pass
+    try:
+        jl.annotations.update(path, "ann-missing", status="resolved")
+        raise AssertionError("missing id should fail")
+    except ValueError:
+        pass
+
+    db = tmp_path / "runs.db"
+    notes = tmp_path / "cli-notes.jsonl"
+    add = _cli(
+        "--journal",
+        str(db),
+        "annotate",
+        "run-1",
+        "--annotations",
+        str(notes),
+        "--label",
+        "needs-review",
+        "--assignee",
+        "alice",
+        cwd=tmp_path,
+    )
+    assert add.returncode == 0, add.stderr
+    ann_id = json.loads(
+        _cli(
+            "--journal",
+            str(db),
+            "--json",
+            "annotate",
+            "run-1",
+            "--annotations",
+            str(notes),
+            "--label",
+            "ok",
+            cwd=tmp_path,
+        ).stdout
+    )["id"]
+    upd = _cli(
+        "--journal",
+        str(db),
+        "--json",
+        "annotations",
+        "--annotations",
+        str(notes),
+        "--update",
+        ann_id,
+        "--status",
+        "resolved",
+        "--assignee",
+        "bob",
+        "--actor",
+        "carol",
+        cwd=tmp_path,
+    )
+    assert upd.returncode == 0, upd.stderr
+    data = json.loads(upd.stdout)
+    assert data["status"] == "resolved" and data["assignee"] == "bob"
+    filtered = _cli(
+        "--journal",
+        str(db),
+        "--json",
+        "annotations",
+        "--annotations",
+        str(notes),
+        "--status",
+        "resolved",
+        "--assignee",
+        "bob",
+        cwd=tmp_path,
+    )
+    assert json.loads(filtered.stdout)[0]["id"] == ann_id
+
+    # DevTools API/UI workflow update.
+    traces = tmp_path / "traces.jsonl"
+    traces.write_text("")
+    server = create_server(journal=db, traces=traces, annotations=notes, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        req = Request(
+            f"{base}/api/annotations/{ann_id}",
+            data=json.dumps({"status": "in_progress", "assignee": "dana", "actor": "ui"}).encode(),
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        result = json.loads(urlopen(req).read())
+        assert result["status"] == "in_progress" and result["assignee"] == "dana"
+        got = json.loads(urlopen(f"{base}/api/annotations?status=in_progress&assignee=dana").read())
+        assert [a["id"] for a in got["annotations"]] == [ann_id]
+        html = urlopen(f"{base}/").read().decode()
+        assert "data-ann-status" in html and "data-ann-save" in html and "tabDatasets" in html
+    finally:
+        server.shutdown()
+        server.server_close()

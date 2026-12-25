@@ -17,7 +17,10 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-__all__ = ["add", "all", "default_path"]
+_STATUSES = {"open", "in_progress", "resolved"}
+_UNSET = object()
+
+__all__ = ["add", "all", "default_path", "update"]
 
 
 def default_path(journal: str | Path | None = None) -> Path:
@@ -52,6 +55,75 @@ def _clean(value: Any, name: str, max_len: int) -> str:
     return value
 
 
+def _clean_assignee(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("annotation assignee must be a string or null")
+    value = value.strip()
+    if not value:
+        return None
+    if len(value) > 128 or any(ord(c) < 32 for c in value):
+        raise ValueError("annotation assignee must be at most 128 printable characters")
+    return value
+
+
+def update(
+    path: str | Path,
+    annotation_id: str,
+    *,
+    status: Any = _UNSET,
+    assignee: Any = _UNSET,
+    note: Any = _UNSET,
+    actor: str = "local",
+) -> dict[str, Any]:
+    """Append a workflow update (status/assignee/note) to an existing annotation.
+
+    The store stays append-only: the update is a separate record and ``all``
+    returns each annotation's latest materialized state.
+    """
+    if status is not _UNSET and status not in _STATUSES:
+        raise ValueError(f"annotation status must be one of: {', '.join(sorted(_STATUSES))}")
+    if assignee is not _UNSET:
+        assignee = _clean_assignee(assignee)
+    if note is not _UNSET:
+        if not isinstance(note, str):
+            raise ValueError("annotation note must be a string")
+        note = note.strip()[:2000]
+    if status is _UNSET and assignee is _UNSET and note is _UNSET:
+        raise ValueError("annotation update needs a status, assignee or note")
+    current = {row["id"]: row for row in all(path)}
+    if annotation_id not in current:
+        raise ValueError(f"no annotation with id `{annotation_id}`")
+    update_record: dict[str, Any] = {
+        "record": "annotation_update",
+        "annotation_id": annotation_id,
+        "actor": (actor or "local").strip()[:128],
+        "updated_at_ms": int(time.time() * 1000),
+    }
+    if status is not _UNSET:
+        update_record["status"] = status
+    if assignee is not _UNSET:
+        update_record["assignee"] = assignee
+    if note is not _UNSET:
+        update_record["note"] = note
+    file = Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with _lock(file):
+        with file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(update_record, ensure_ascii=False) + "\n")
+    merged = dict(current[annotation_id])
+    if status is not _UNSET:
+        merged["status"] = status
+    if assignee is not _UNSET:
+        merged["assignee"] = assignee
+    if note is not _UNSET:
+        merged["note"] = note
+    merged["updated_at_ms"] = update_record["updated_at_ms"]
+    merged["updated_by"] = update_record["actor"]
+    return merged
+
+
 def add(
     path: str | Path,
     *,
@@ -64,6 +136,7 @@ def add(
     span_id: str | None = None,
     trace_id: str | None = None,
     tags: list[str] | None = None,
+    assignee: str | None = None,
 ) -> dict[str, Any]:
     """Create and persist one annotation record."""
     if target not in ("run", "span"):
@@ -79,6 +152,8 @@ def add(
         "span_id": span_id or (target_id if target == "span" else None),
         "trace_id": trace_id,
         "tags": [str(t)[:64] for t in (tags or []) if str(t).strip()],
+        "status": "open",
+        "assignee": _clean_assignee(assignee),
         "created_at_ms": int(time.time() * 1000),
         "pid": os.getpid(),
     }
@@ -99,12 +174,15 @@ def all(
     label: str | None = None,
     author: str | None = None,
     tag: str | None = None,
+    status: str | None = None,
+    assignee: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Read annotations, optionally filtered by run/span/trace/label/author/tag."""
+    """Read materialized annotations, optionally filtered by run/span/trace/label/author/tag/status/assignee."""
     file = Path(path)
     if not file.is_file():
         return []
-    out = []
+    order: list[str] = []
+    by_id: dict[str, dict[str, Any]] = {}
     for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line:
@@ -115,6 +193,26 @@ def all(
             continue
         if not isinstance(item, dict):
             continue
+        if item.get("record") == "annotation_update":
+            target = by_id.get(str(item.get("annotation_id") or ""))
+            if target is None:
+                continue
+            for key in ("status", "assignee", "note"):
+                if key in item:
+                    target[key] = item[key]
+            target["updated_at_ms"] = item.get("updated_at_ms")
+            target["updated_by"] = item.get("actor")
+            continue
+        if not item.get("id"):
+            continue
+        item = dict(item)
+        item.setdefault("status", "open")
+        item.setdefault("assignee", None)
+        by_id[str(item["id"])] = item
+        order.append(str(item["id"]))
+    out = []
+    for annotation_id in order:
+        item = by_id[annotation_id]
         if run_id is not None and item.get("run_id") != run_id:
             continue
         if span_id is not None and item.get("span_id") != span_id:
@@ -126,6 +224,10 @@ def all(
         if author is not None and item.get("author") != author:
             continue
         if tag is not None and tag not in (item.get("tags") or []):
+            continue
+        if status is not None and item.get("status") != status:
+            continue
+        if assignee is not None and item.get("assignee") != assignee:
             continue
         out.append(item)
     return out

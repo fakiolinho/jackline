@@ -429,7 +429,7 @@ async def test_devtools_playground_runs_budgeted_agent_and_guards(tmp_path):
         html = urlopen(f"{base}/").read().decode()
         assert "pgRun" in html and "/api/playground" in html
         health = json.loads(urlopen(f"{base}/api/health").read())
-        assert health == {"ok": True, "playground": True}
+        assert health == {"ok": True, "playground": True, "journal": True}
         status, report = post(
             "/api/playground",
             {"run_id": "p-src", "prompt": "new q", "system": "new sys"},
@@ -473,3 +473,79 @@ async def test_devtools_playground_runs_budgeted_agent_and_guards(tmp_path):
     finally:
         plain.shutdown()
         plain.server_close()
+
+
+async def test_devtools_datasets_api_and_eval_run(tmp_path):
+    from urllib.error import HTTPError
+    from urllib.request import Request
+
+    db = tmp_path / "runs.db"
+
+    @jl.tool(effect="read_only")
+    def lookup(q: str) -> str:
+        return f"result:{q}"
+
+    async def agent(run, q: str):
+        return run.reveal(await run.call(lookup, q=q))
+
+    await jl.start(agent, "ok", run_id="ds-good", journal=db)
+    cases = tmp_path / "cases.json"
+    cases.write_text(
+        json.dumps(
+            {
+                "name": "smoke-ds",
+                "cases": [
+                    {"id": "c1", "run_id": "ds-good", "expect": {"status": "completed", "tools_include": ["lookup"]}},
+                    {"id": "c2", "run_id": "ds-good", "expect": {"status": "failed"}},
+                ],
+            }
+        )
+    )
+    server = create_server(journal=db, datasets=[cases], port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def post(path, body, headers=None):
+        req = Request(
+            f"{base}{path}",
+            data=json.dumps(body).encode(),
+            headers={"content-type": "application/json", **(headers or {})},
+            method="POST",
+        )
+        try:
+            with urlopen(req) as resp:
+                return resp.status, json.loads(resp.read())
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        health = json.loads(urlopen(f"{base}/api/health").read())
+        assert health["journal"] is True
+        html = urlopen(f"{base}/").read().decode()
+        assert "tabDatasets" in html and "renderDataset" in html and "/api/datasets/run" in html
+        data = json.loads(urlopen(f"{base}/api/datasets").read())
+        assert len(data["datasets"]) == 1
+        ds = data["datasets"][0]
+        assert ds["name"] == "smoke-ds" and ds["total"] == 2 and len(ds["cases"]) == 2
+        status, report = post("/api/datasets/run", {"path": ds["path"]})
+        assert status == 200, report
+        assert report["name"] == "smoke-ds" and report["total"] == 2 and report["passed"] == 1 and report["failed"] == 1
+        # Only configured dataset paths are accepted, never arbitrary files.
+        status, err = post("/api/datasets/run", {"path": "/etc/passwd"})
+        assert status == 404 and "not configured" in err["error"]
+        status, err = post("/api/datasets/run", {"path": ds["path"]}, headers={"origin": "http://evil.example"})
+        assert status == 403 and "cross-origin" in err["error"]
+        # Without dataset config, the API is empty and invalid paths still reject.
+        plain = create_server(journal=db, port=0)
+        thread2 = threading.Thread(target=plain.serve_forever, daemon=True)
+        thread2.start()
+        base2 = f"http://127.0.0.1:{plain.server_address[1]}"
+        try:
+            assert json.loads(urlopen(f"{base2}/api/datasets").read())["datasets"] == []
+        finally:
+            plain.shutdown()
+            plain.server_close()
+    finally:
+        server.shutdown()
+        server.server_close()

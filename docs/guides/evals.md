@@ -150,3 +150,13 @@ jackline --journal runs.db eval cases.json \
 ```
 
 Use a cheap model and explicit rubric; the budget is enforced per judged case.
+
+
+## Datasets and workflow in DevTools
+
+Start `jackline ui --journal runs.db --dataset tests/eval/cases.json` to browse
+dataset cases and run them against the journal (`POST /api/datasets/run`, no
+agent/judge execution). Annotations now carry `status` (`open`/`in_progress`/
+`resolved`) and an optional `assignee` for review queues; filter with
+`jackline annotations --status open --assignee alice` or update with
+`--update ID --status resolved --assignee bob`.
