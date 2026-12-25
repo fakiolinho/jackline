@@ -143,9 +143,10 @@ Immediate slices, in order:
    SCIM provisioning and mTLS/workload identity for service accounts.
 3. **Policy lifecycle** (in progress): semantic policy versions, recorded
    journal history, `policy load` audit entries, `policy check` drift gates,
-   `policy diff` semantic review and Ed25519 signed policy bundles with
-   fail-closed `serve --policy-signature` verification are implemented. Still
-   next: approval workflow, promotion/rollback and pre-rollout simulation.
+   `policy diff` semantic review, Ed25519 signed policy bundles with fail-closed
+   `serve --policy-signature` verification, and a local bundle store with
+   promotion/rollback history are implemented. Still next: approval workflow
+   and pre-rollout simulation.
 4. **Approval queue and integrations** (in progress): journaled approval
    queue with admin API/CLI and RBAC guards, approvals audited, plus
    `approval_requested` alert webhooks for Slack/Teams/PagerDuty bridges are
