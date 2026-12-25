@@ -15,7 +15,7 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
-use crate::config::{AlertsConfig, ALERT_EVENTS};
+use crate::config::{AlertFormat, AlertsConfig, ALERT_EVENTS};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -23,6 +23,7 @@ pub struct AlertService {
     url: String,
     secret: Option<Vec<u8>>,
     events: BTreeSet<String>,
+    format: AlertFormat,
     client: reqwest::Client,
 }
 
@@ -83,6 +84,7 @@ impl AlertService {
             url: url.to_string(),
             secret,
             events,
+            format: config.format,
             client,
         })))
     }
@@ -195,7 +197,7 @@ impl AlertService {
     }
 
     fn spawn_delivery(&self, handle: tokio::runtime::Handle, payload: Value) {
-        let body = payload.to_string();
+        let body = format_alert_payload(self.format, &payload).to_string();
         let signature = self
             .secret
             .as_ref()
@@ -222,9 +224,91 @@ impl AlertService {
     }
 }
 
+/// Render a Jackline alert object into the configured webhook payload shape.
+/// Only compact metadata fields are rendered (never arguments, prompts or outputs).
+pub fn format_alert_payload(format: AlertFormat, payload: &Value) -> Value {
+    match format {
+        AlertFormat::Generic => payload.clone(),
+        AlertFormat::Slack => json!({"text": alert_text(payload)}),
+        AlertFormat::Teams => {
+            let event = payload["event"].as_str().unwrap_or("alert");
+            json!({
+                "@type": "MessageCard",
+                "@context": "https://schema.org/extensions",
+                "summary": format!("Jackline alert: {event}"),
+                "themeColor": if event.contains("refused") || event.contains("denied") { "D93025" } else { "1D4ED8" },
+                "title": format!("Jackline alert: {event}"),
+                "text": alert_text(payload),
+            })
+        }
+    }
+}
+
+fn alert_text(payload: &Value) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Jackline alert: {}",
+        payload["event"].as_str().unwrap_or("alert")
+    ));
+    for (key, label) in [
+        ("scope", "scope"),
+        ("run_id", "run"),
+        ("tool", "tool"),
+        ("verdict", "verdict"),
+        ("status", "status"),
+        ("tier", "tier"),
+        ("approval_id", "approval"),
+        ("reason", "reason"),
+        ("expires_at_ms", "expires_at_ms"),
+        ("note", "note"),
+    ] {
+        if let Some(value) = payload.get(key) {
+            if !value.is_null() && value.as_str() != Some("") {
+                let text = value
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| value.to_string());
+                lines.push(format!("{label}: {text}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 pub fn webhook_signature(secret: &[u8], body: &[u8]) -> String {
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(body);
     let bytes = mac.finalize().into_bytes();
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slack_and_teams_formats_keep_metadata_only() {
+        let payload = json!({
+            "type": "jackline.alert",
+            "event": "approval_requested",
+            "run_id": "run-1",
+            "scope": "agents/shop",
+            "tool": "refund_order",
+            "reason": "needs trusted context",
+            "approval_id": "abc",
+            "expires_at_ms": 12345,
+        });
+        let generic = format_alert_payload(AlertFormat::Generic, &payload);
+        assert_eq!(generic["run_id"], "run-1");
+        let slack = format_alert_payload(AlertFormat::Slack, &payload);
+        let text = slack["text"].as_str().unwrap();
+        assert!(text.contains("approval_requested"));
+        assert!(text.contains("run-1"));
+        assert!(text.contains("refund_order"));
+        assert!(!text.contains("input") && !text.contains("arguments"));
+        let teams = format_alert_payload(AlertFormat::Teams, &payload);
+        assert_eq!(teams["@type"], "MessageCard");
+        assert_eq!(teams["summary"], "Jackline alert: approval_requested");
+        assert!(teams["text"].as_str().unwrap().contains("agents/shop"));
+    }
 }

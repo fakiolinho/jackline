@@ -564,6 +564,7 @@ impl App {
                     webhook_secret_env: secret_env,
                     timeout_seconds: config.alerts.timeout_seconds.max(1),
                     events: vec!["approval_escalated".into()],
+                    format: config.alerts.format,
                 };
                 crate::alerts::AlertService::from_config(&cfg)?
             } else {
