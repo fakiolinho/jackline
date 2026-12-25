@@ -81,6 +81,29 @@ processes are pruned. Use `--project NAME` to label a workspace, `jackline ui
 `--project` or `--port`) to stop a server and release its port. Ports are never
 held while idle: the server unregisters on exit and `--stop` sends SIGTERM.
 
+## One-command local stack: `jackline dev`
+
+Instead of starting the gateway and DevTools separately, run both from the
+project's `jackline.toml`:
+
+```bash
+jackline dev --config jackline.toml
+# optional: --gateway-bin PATH, --ui-port 8011, --project myapp,
+#           --traces FILE, --dataset FILE, --eval-report FILE,
+#           --annotations FILE, --gateway-url URL, --admin-key-env ENV,
+#           --no-ui
+```
+
+`jackline dev` reads `journal`, `listen` and `admin.key_env` from the config,
+starts (or reuses) the gateway and a loopback DevTools server pointed at the
+same journal, and prints the gateway URL, journal path and copy-paste embed
+snippet for the in-app drawer. If a gateway is already healthy at the listen
+address it is reused rather than started twice; DevTools reuses its registered
+server/port for the same project too. When `[otel]` is not yet in the config it
+prints the exact snippet to send gateway spans into the local DevTools UI as
+OTLP JSON. `--no-ui` runs only the gateway; Ctrl-C stops processes/UI it
+started (an already-running gateway is left alone).
+
 ## Embed in your app
 
 Use an iframe:

@@ -338,6 +338,20 @@ snapshot r1 -> fixture.journal (4 entries, through root#0)
 
 The fixture can be replayed offline with [`jackline replay`](#jackline-replay) or `jl.replay` for its recorded prefix, and resumed with `jl.resume(agent, RUN, journal=OUT)` to replay the recorded calls and run the remaining calls live (cut-point replay). With `--json`, the result has `run_id`, `source`, `output`, `until` and `entries`. A missing journal, an unknown run or call, or an existing output is an error (exit code 2); it leaves no partial output file behind and never overwrites an existing one.
 
+## `jackline dev`
+
+```text
+jackline dev [--config jackline.toml] [--gateway-bin PATH] [--ui-port PORT]
+  [--project NAME] [--traces FILE] [--annotations FILE] [--dataset FILE|DIR]...
+  [--eval-report FILE|DIR]... [--gateway-url URL] [--admin-key-env ENV] [--no-ui]
+```
+
+One-command local stack: starts (or reuses) the gateway from the config and a
+loopback DevTools server for the same journal, prints URLs plus the
+`embed.js`/`<jackline-devtools-drawer>` snippet, and suggests the `[otel]`
+JSON snippet when traces aren't wired yet. See
+[Local devtools UI](../guides/devtools.md#one-command-local-stack-jackline-dev).
+
 ## `jackline ui`
 
 ```text
