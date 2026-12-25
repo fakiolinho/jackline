@@ -698,7 +698,37 @@ def _handler(
                 return
             path = annotations_path or _annotations.default_path(journal_path)
             if parsed.path.startswith("/api/annotations/"):
-                ann_id = unquote(parsed.path.removeprefix("/api/annotations/").strip("/"))
+                suffix = parsed.path.removeprefix("/api/annotations/").strip("/")
+                if suffix.endswith("/comment"):
+                    ann_id = unquote(suffix.removesuffix("/comment").strip("/"))
+                    try:
+                        record = _annotations.comment(
+                            path,
+                            ann_id,
+                            body.get("text") if "text" in body else body.get("body"),
+                            author=body.get("author") or "local",
+                        )
+                    except ValueError as exc:
+                        self._json({"error": str(exc)}, 400)
+                        return
+                    self._json(record, 201)
+                    return
+                if suffix.endswith("/adjudicate"):
+                    ann_id = unquote(suffix.removesuffix("/adjudicate").strip("/"))
+                    try:
+                        record = _annotations.adjudicate(
+                            path,
+                            ann_id,
+                            body.get("label", ""),
+                            note=body.get("note", ""),
+                            author=body.get("author") or "local",
+                        )
+                    except ValueError as exc:
+                        self._json({"error": str(exc)}, 400)
+                        return
+                    self._json(record)
+                    return
+                ann_id = unquote(suffix)
                 fields = {k: body[k] for k in ("status", "assignee", "note") if k in body}
                 if not fields:
                     self._json({"error": "update needs status, assignee or note"}, 400)
@@ -807,6 +837,9 @@ def _handler(
                 result["left_trace_id"] = left_id
                 result["right_trace_id"] = right_id
                 self._json(result)
+                return
+            if path == "/api/annotations/agreement":
+                self._json(_annotations.agreement(annotations_path or _annotations.default_path(journal_path)))
                 return
             if path == "/api/annotations":
                 query = parse_qs(parsed.query)

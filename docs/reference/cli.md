@@ -447,11 +447,18 @@ or an ancestor of home. See [Hardened sandbox](../guides/sandbox.md).
 jackline [--journal J] annotate RUN --label LABEL [--note TEXT] [--author WHO] [--tag TAG]... [--assignee WHO] [--span ID] [--trace ID] [--annotations FILE]
 jackline [--journal J] [--json] annotations [--run ID] [--span ID] [--trace ID] [--label LABEL] [--author WHO] [--tag TAG] [--status S] [--assignee WHO] [--promote OUT.json] [--annotations FILE]
 jackline [--journal J] [--json] annotations --update ID [--status open|in_progress|resolved] [--assignee WHO] [--note TEXT] [--actor WHO] [--annotations FILE]
+jackline [--journal J] [--json] annotations --bulk-update ID... --status S|--assignee WHO|--note TEXT [--actor WHO] [--annotations FILE]
+jackline [--journal J] [--json] annotations --comment ID --text TEXT [--actor WHO] [--annotations FILE]
+jackline [--journal J] [--json] annotations --adjudicate ID --label LABEL [--note TEXT] [--actor WHO] [--annotations FILE]
+jackline [--journal J] [--json] annotations --agreement [--annotations FILE]
 ```
 
 Adds and lists local quality feedback for runs and spans. Records are JSONL in
 `<journal>.annotations.jsonl` by default and are independent of safety approvals
-and endorsements. Annotations can be filtered and fed into eval cases. See
+and endorsements. Annotations can be filtered and fed into eval cases; `--update`/`--bulk-update`
+move queue status/assignee, `--comment` appends review comments,
+`--adjudicate` records a reviewer decision, and `--agreement` reports pairwise
+percent agreement and Cohen's kappa. See
 [Local devtools UI](../guides/devtools.md#annotations).
 
 ### Gateway TOML policies

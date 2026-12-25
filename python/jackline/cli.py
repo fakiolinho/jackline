@@ -832,6 +832,68 @@ def cmd_annotate(args: argparse.Namespace) -> int:
 def cmd_annotations(args: argparse.Namespace) -> int:
     from . import annotations
 
+    if args.agreement:
+        result = annotations.agreement(_annotations_file(args))
+
+        def render(o: dict[str, Any]) -> None:
+            print(f"{o['targets']} targets, {len(o['raters'])} raters")
+            for pair in o["pairwise"]:
+                kappa = "n/a" if pair["kappa"] is None else f"{pair['kappa']:.3f}"
+                print(
+                    f"  {pair['left']} vs {pair['right']}: {pair['targets']} targets, "
+                    f"agreement={pair['agreement']:.3f}, kappa={kappa}"
+                )
+
+        _emit(result, args.json, render)
+        return 0
+    if args.adjudicate:
+        try:
+            record = annotations.adjudicate(
+                _annotations_file(args),
+                args.adjudicate,
+                args.label or "",
+                note=args.note or "",
+                author=args.actor or "local",
+            )
+        except ValueError as exc:
+            raise _UsageError(str(exc)) from None
+        _emit(
+            record,
+            args.json,
+            lambda o: print(f"{o['id']} adjudicated: {o['adjudicated_label']} by {o['adjudicated_by']}"),
+        )
+        return 0
+    if args.comment:
+        if args.text is None:
+            raise _UsageError("--comment needs --text")
+        try:
+            record = annotations.comment(_annotations_file(args), args.comment, args.text, author=args.actor or "local")
+        except ValueError as exc:
+            raise _UsageError(str(exc)) from None
+        _emit(record, args.json, lambda o: print(f"{o['id']} on {o['annotation_id']}: {o['body']}"))
+        return 0
+    if args.bulk_update:
+        if args.update:
+            raise _UsageError("use either --update or --bulk-update, not both")
+        kwargs: dict[str, Any] = {}
+        if args.status is not None:
+            kwargs["status"] = args.status
+        if args.assignee is not None:
+            kwargs["assignee"] = args.assignee
+        if args.note is not None:
+            kwargs["note"] = args.note
+        try:
+            records = annotations.bulk_update(
+                _annotations_file(args), args.bulk_update, actor=args.actor or "local", **kwargs
+            )
+        except ValueError as exc:
+            raise _UsageError(str(exc)) from None
+        _emit(
+            records,
+            args.json,
+            lambda rows: [print(f"{o['id']} [{o['status']}] {o.get('assignee') or 'unassigned'}") for o in rows],
+        )
+        return 0
     if args.update:
         kwargs: dict[str, Any] = {}
         if args.status is not None:
@@ -1505,7 +1567,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--status", help="open, in_progress or resolved (filter, or new status with --update)")
     p.add_argument("--assignee", help="filter by assignee, or assign with --update")
     p.add_argument("--update", metavar="ID", help="append a workflow update to this annotation id")
-    p.add_argument("--actor", help="who performed --update (default: local)")
+    p.add_argument("--bulk-update", nargs="+", metavar="ID", help="append a workflow update to several annotation ids")
+    p.add_argument("--comment", metavar="ID", help="append a comment to this annotation id")
+    p.add_argument("--text", help="comment text for --comment")
+    p.add_argument(
+        "--adjudicate", metavar="ID", help="record a reviewer adjudication (with --label/--note) on this annotation"
+    )
+    p.add_argument("--agreement", action="store_true", help="compute inter-annotator agreement over binary labels")
+    p.add_argument("--actor", help="who performed --update/--bulk-update/--comment (default: local)")
     p.add_argument("--note", help="replace the note with --update")
     p.add_argument("--promote", metavar="OUT.json", help="write matching annotations as an eval dataset")
     p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")

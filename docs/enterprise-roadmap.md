@@ -183,8 +183,13 @@ Immediate slices, in order:
    `jl.evals.calibrate_judge`/`jackline eval --calibrate` reports confusion,
    agreement/kappa and disagreements against SME labels. Still next:
    canary/shadow/A-B rollout gates and turnkey CI/CD gates.
-8. **Team annotation/eval workflow**: shared queues, SME review, dataset and
-   experiment versioning, incident → eval → policy loop.
+8. **Team annotation/eval workflow** (in progress): append-only annotations
+   with status/assignee queues, review comments (`comment` + DevTools comment
+   API), bulk workflow updates, reviewer adjudication (`adjudicate`),
+   inter-annotator agreement (pairwise percent agreement + Cohen's kappa) and
+   annotation-to-eval promotion are implemented. Still next: shared multi-user
+   store, reviewer roles, dataset/experiment versioning and the incident →
+   eval → policy loop.
 9. **Safe context/RAG governance and quarantined extraction**.
 
 ### Phase 3 — Enterprise operations at scale
