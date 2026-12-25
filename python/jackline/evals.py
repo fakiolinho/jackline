@@ -20,11 +20,13 @@ __all__ = [
     "calibrate_judge",
     "cases_from_annotations",
     "compare_reports",
+    "compare_variants",
     "dataset_digest",
     "evaluate_case",
     "llm_judge",
     "load_cases",
     "load_dataset",
+    "rollout_gate",
     "run_eval",
     "save_dataset",
     "split_dataset",
@@ -544,6 +546,160 @@ def run_eval(
         "passed": sum(1 for r in results if r["passed"]),
         "failed": sum(1 for r in results if not r["passed"]),
         "cases": results,
+    }
+
+
+def _report_cases(report: dict[str, Any]) -> dict[str, bool]:
+    if not isinstance(report, dict) or not isinstance(report.get("cases"), list):
+        raise ValueError("eval report must be an object with a `cases` list")
+    out: dict[str, bool] = {}
+    for index, case in enumerate(report["cases"]):
+        if not isinstance(case, dict):
+            raise ValueError(f"case {index} must be an object")
+        case_id = str(case.get("id") or case.get("run_id") or "").strip()
+        if not case_id:
+            raise ValueError(f"case {index} needs an id")
+        if case_id in out:
+            raise ValueError(f"duplicate case id `{case_id}` in report")
+        out[case_id] = bool(case.get("passed"))
+    return out
+
+
+def _report_summary(report: dict[str, Any], cases: dict[str, bool]) -> dict[str, Any]:
+    total = len(cases)
+    passed = sum(1 for ok in cases.values() if ok)
+    summary: dict[str, Any] = {
+        "name": str(report.get("name") or ""),
+        "total": total,
+        "passed": passed,
+        "failed": total - passed,
+        "pass_rate": round(passed / total, 4) if total else 0.0,
+    }
+    if isinstance(report.get("dataset"), dict):
+        summary["dataset"] = report["dataset"]
+    if isinstance(report.get("judge"), dict):
+        summary["judge"] = report["judge"]
+    return summary
+
+
+def compare_variants(
+    baseline: dict[str, Any],
+    variants: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Compare a baseline eval report with one or more candidate reports by case id.
+
+    Each variant reports pass-rate delta, improvements (fail -> pass),
+    regressions (pass -> fail), missing baseline cases and a per-case matrix.
+    Case-level metrics only; reports may carry different dataset metadata and
+    are preserved for traceability.
+    """
+    if not isinstance(variants, dict) or not variants:
+        raise ValueError("compare_variants needs at least one candidate variant")
+    base_cases = _report_cases(baseline)
+    variant_cases: dict[str, dict[str, bool]] = {}
+    for name, report in variants.items():
+        label = str(name).strip()
+        if not label:
+            raise ValueError("variant name must not be empty")
+        if label in variant_cases:
+            raise ValueError(f"duplicate variant name `{label}`")
+        variant_cases[label] = _report_cases(report)
+    baseline_summary = _report_summary(baseline, base_cases)
+    summaries: dict[str, Any] = {}
+    for name, cases in variant_cases.items():
+        summary = _report_summary(variants[name], cases)
+        regressed = sorted(
+            case_id for case_id, base_ok in base_cases.items() if base_ok and cases.get(case_id) is False
+        )
+        improved = sorted(
+            case_id for case_id, base_ok in base_cases.items() if not base_ok and cases.get(case_id) is True
+        )
+        missing = sorted(case_id for case_id in base_cases if case_id not in cases)
+        extra = sorted(case_id for case_id in cases if case_id not in base_cases)
+        summary.update(
+            {
+                "delta_pass_rate": round(summary["pass_rate"] - baseline_summary["pass_rate"], 4),
+                "improved": improved,
+                "regressions": regressed,
+                "unchanged_passed": sorted(cid for cid, ok in base_cases.items() if ok and cases.get(cid) is True),
+                "unchanged_failed": sorted(cid for cid, ok in base_cases.items() if not ok and cases.get(cid) is False),
+                "missing": missing,
+                "extra": extra,
+            }
+        )
+        summaries[name] = summary
+    all_ids = sorted(set(base_cases) | {cid for cases in variant_cases.values() for cid in cases})
+    case_rows = [
+        {
+            "id": case_id,
+            "baseline": base_cases.get(case_id),
+            "variants": {name: cases.get(case_id) for name, cases in variant_cases.items()},
+        }
+        for case_id in all_ids
+    ]
+    return {
+        "type": "jackline-variant-comparison/1",
+        "baseline": baseline_summary,
+        "variants": summaries,
+        "cases": case_rows,
+    }
+
+
+def rollout_gate(
+    control: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    max_regressions: int = 0,
+    min_pass_rate_delta: float = 0.0,
+    min_cases: int = 1,
+    label: str = "candidate",
+) -> dict[str, Any]:
+    """Gate a candidate eval report against a control report before rollout.
+
+    Checks complete-case coverage, a regression budget and a minimum pass-rate
+    delta. Returns a structured ``jackline-rollout-gate/1`` report; ``ok`` is
+    true only when every check passes.
+    """
+    if max_regressions < 0:
+        raise ValueError("max_regressions must be non-negative")
+    if min_cases < 1:
+        raise ValueError("min_cases must be at least 1")
+    if not -1.0 <= float(min_pass_rate_delta) <= 1.0:
+        raise ValueError("min_pass_rate_delta must be between -1 and 1")
+    name = str(label).strip() or "candidate"
+    comparison = compare_variants(control, {name: candidate})
+    variant = comparison["variants"][name]
+    base = comparison["baseline"]
+    checks = [
+        {
+            "name": "cases",
+            "ok": base["total"] >= min_cases and variant["total"] >= min_cases and not variant["missing"],
+            "control_cases": base["total"],
+            "candidate_cases": variant["total"],
+            "min_cases": min_cases,
+            "missing": variant["missing"],
+        },
+        {
+            "name": "regressions",
+            "ok": len(variant["regressions"]) <= max_regressions,
+            "regressions": variant["regressions"],
+            "max_regressions": max_regressions,
+        },
+        {
+            "name": "pass_rate",
+            "ok": variant["delta_pass_rate"] >= float(min_pass_rate_delta),
+            "control_pass_rate": base["pass_rate"],
+            "candidate_pass_rate": variant["pass_rate"],
+            "delta": variant["delta_pass_rate"],
+            "min_delta": float(min_pass_rate_delta),
+        },
+    ]
+    return {
+        "type": "jackline-rollout-gate/1",
+        "ok": all(check["ok"] for check in checks),
+        "label": name,
+        "checks": checks,
+        "comparison": comparison,
     }
 
 

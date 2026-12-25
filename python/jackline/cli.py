@@ -905,6 +905,56 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_rollout_gate(args: argparse.Namespace) -> int:
+    from . import evals
+
+    def load(path: str) -> dict[str, Any]:
+        try:
+            value = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise _UsageError(f"can't read eval report `{path}`: {exc}") from None
+        if not isinstance(value, dict):
+            raise _UsageError(f"eval report `{path}` must be a JSON object")
+        return value
+
+    try:
+        report = evals.rollout_gate(
+            load(args.control),
+            load(args.candidate),
+            max_regressions=args.max_regressions,
+            min_pass_rate_delta=args.min_delta,
+            min_cases=args.min_cases,
+            label=args.label,
+        )
+    except ValueError as exc:
+        raise _UsageError(str(exc)) from None
+    if args.out:
+        Path(args.out).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def render(o: dict[str, Any]) -> None:
+        for check in o["checks"]:
+            mark = _OK if check["ok"] else _FAIL
+            if check["name"] == "cases":
+                print(
+                    f"{mark} cases: control={check['control_cases']} candidate={check['candidate_cases']} min={check['min_cases']}"
+                )
+                if check["missing"]:
+                    print(f"    missing: {', '.join(check['missing'])}")
+            elif check["name"] == "regressions":
+                print(f"{mark} regressions: {len(check['regressions'])} (max {check['max_regressions']})")
+                if check["regressions"]:
+                    print(f"    regressed: {', '.join(check['regressions'])}")
+            elif check["name"] == "pass_rate":
+                print(
+                    f"{mark} pass rate: {check['control_pass_rate']:.3f} -> {check['candidate_pass_rate']:.3f} "
+                    f"(delta {check['delta']:+.3f}, min {check['min_delta']:+.3f})"
+                )
+        print("rollout gate: " + ("PASS" if o["ok"] else "FAIL"))
+
+    _emit(report, args.json, render)
+    return 0 if report["ok"] else 1
+
+
 def _cli_secret(name: str) -> str | None:
     value = os.environ.get(name)
     if value and value.strip():
@@ -1717,6 +1767,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-blocked-runs", type=int, default=0, help="allowed candidate-blocked runs (default: 0)")
     p.add_argument("--out", help="write the JSON gate report to this file")
     p.set_defaults(fn=cmd_gate)
+    p = sub.add_parser("rollout-gate", help="gate a candidate eval report against a control report")
+    p.add_argument("control", help="control/baseline eval report JSON")
+    p.add_argument("candidate", help="candidate eval report JSON")
+    p.add_argument("--max-regressions", type=int, default=0, help="allowed pass->fail regressions (default: 0)")
+    p.add_argument("--min-delta", type=float, default=0.0, help="minimum pass-rate delta (default: 0)")
+    p.add_argument("--min-cases", type=int, default=1, help="minimum cases required in both reports (default: 1)")
+    p.add_argument("--label", default="candidate", help="variant label in the comparison (default: candidate)")
+    p.add_argument("--out", help="write the JSON rollout gate report to this file")
+    p.set_defaults(fn=cmd_rollout_gate)
     p = sub.add_parser("online-evals", help="watch a journal and run sampled online eval guardrails")
     p.add_argument("--rules", required=True, help="online-eval rules JSON file")
     p.add_argument("--out", help="JSONL result store (default: <journal>.online-evals.jsonl)")
@@ -1813,7 +1872,7 @@ def main(argv: list[str] | None = None) -> int:
             source, _ = _snapshot_inputs(args)
             if not Path(source).is_file():
                 raise _UsageError(f"no journal at {source} (pass --journal PATH before the command)")
-        elif args.command not in ("check", "dev", "init", "ui", "annotate", "annotations", "sandbox"):
+        elif args.command not in ("check", "dev", "init", "rollout-gate", "ui", "annotate", "annotations", "sandbox"):
             for journal in dict.fromkeys([args.journal, getattr(args, "journal_b", None)]):
                 if journal and not Path(journal).is_file():
                     raise _UsageError(f"no journal at {journal} (pass --journal PATH before the command)")

@@ -414,6 +414,19 @@ gateway project, prints the framework-specific client snippet and next
 commands, and refuses to overwrite existing scaffold files unless `--force`.
 See [Scaffold a project](../guides/devtools.md#scaffold-a-project-with-jackline-init).
 
+## `jackline rollout-gate`
+
+```text
+jackline [--json] rollout-gate CONTROL.json CANDIDATE.json
+  [--max-regressions N] [--min-delta F] [--min-cases N]
+  [--label NAME] [--out REPORT.json]
+```
+
+Compares two `jackline eval --out` reports by case id and gates the candidate:
+complete coverage, minimum case count, regression budget and pass-rate delta.
+Exits 0 only if all checks pass; writes `jackline-rollout-gate/1` JSON. See
+[A/B variant comparison and rollout gates](../guides/evals.md#ab-variant-comparison-and-rollout-gates).
+
 ## `jackline online-evals`
 
 ```text
