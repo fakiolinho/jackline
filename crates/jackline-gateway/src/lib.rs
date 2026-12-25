@@ -2,6 +2,8 @@
 //! front of model providers, so any agent can use them by changing a base URL.
 //! See `docs/spec/gateway.md`.
 
+#![forbid(unsafe_code)]
+
 use axum::body::Body;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};

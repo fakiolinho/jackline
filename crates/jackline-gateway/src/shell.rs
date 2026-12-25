@@ -194,13 +194,13 @@ fn lex(s: &str) -> Result<Lexed, &'static str> {
             tokens.push(Token::Word(w));
         }
     }
-    let cur = |word: &mut Option<Word>| -> *mut Word {
+    fn cur(word: &mut Option<Word>) -> &mut Word {
         word.get_or_insert_with(|| Word {
             text: String::new(),
             expands: false,
             quoted: false,
-        }) as *mut Word
-    };
+        })
+    }
 
     while i < chars.len() {
         let c = chars[i];
@@ -270,16 +270,13 @@ fn lex(s: &str) -> Result<Lexed, &'static str> {
                     .iter()
                     .position(|&c| c == '\'')
                     .ok_or("a single quote isn't closed")?;
-                // SAFETY: `w` points into `word`, which lives through this arm.
-                unsafe {
-                    (*w).text.extend(&chars[i + 1..i + 1 + end]);
-                    (*w).quoted = true;
-                }
+                w.text.extend(&chars[i + 1..i + 1 + end]);
+                w.quoted = true;
                 i += end + 2;
             }
             '"' => {
                 let w = cur(&mut word);
-                unsafe { (*w).quoted = true };
+                w.quoted = true;
                 i += 1;
                 loop {
                     let Some(&c) = chars.get(i) else {
@@ -293,27 +290,23 @@ fn lex(s: &str) -> Result<Lexed, &'static str> {
                         '\\' => {
                             if let Some(&n) = chars.get(i + 1) {
                                 if matches!(n, '"' | '\\' | '$' | '`') {
-                                    unsafe { (*w).text.push(n) };
+                                    w.text.push(n);
                                 } else if n != '\n' {
-                                    unsafe {
-                                        (*w).text.push('\\');
-                                        (*w).text.push(n);
-                                    }
+                                    w.text.push('\\');
+                                    w.text.push(n);
                                 }
                             }
                             i += 2;
                         }
                         '$' | '`' => {
                             let (len, sub) = expansion(&chars, i)?;
-                            unsafe {
-                                (*w).expands = true;
-                                (*w).text.extend(&chars[i..i + len]);
-                            }
+                            w.expands = true;
+                            w.text.extend(&chars[i..i + len]);
                             subs.extend(sub);
                             i += len;
                         }
                         _ => {
-                            unsafe { (*w).text.push(c) };
+                            w.text.push(c);
                             i += 1;
                         }
                     }
@@ -323,10 +316,10 @@ fn lex(s: &str) -> Result<Lexed, &'static str> {
                 let w = cur(&mut word);
                 match chars.get(i + 1) {
                     Some('\n') => {}
-                    Some(&n) => unsafe {
-                        (*w).text.push(n);
-                        (*w).quoted = true;
-                    },
+                    Some(&n) => {
+                        w.text.push(n);
+                        w.quoted = true;
+                    }
                     None => {}
                 }
                 i += 2;
@@ -334,10 +327,8 @@ fn lex(s: &str) -> Result<Lexed, &'static str> {
             '$' | '`' => {
                 let (len, sub) = expansion(&chars, i)?;
                 let w = cur(&mut word);
-                unsafe {
-                    (*w).expands = true;
-                    (*w).text.extend(&chars[i..i + len]);
-                }
+                w.expands = true;
+                w.text.extend(&chars[i..i + len]);
                 subs.extend(sub);
                 i += len;
             }
@@ -346,10 +337,8 @@ fn lex(s: &str) -> Result<Lexed, &'static str> {
                 let (len, inner) = balanced(&chars, i + 1)?;
                 subs.push(inner);
                 let w = cur(&mut word);
-                unsafe {
-                    (*w).expands = true;
-                    (*w).text.push_str("<(...)");
-                }
+                w.expands = true;
+                w.text.push_str("<(...)");
                 i += 1 + len;
             }
             '<' | '>' => {
@@ -419,7 +408,7 @@ fn lex(s: &str) -> Result<Lexed, &'static str> {
             }
             _ => {
                 let w = cur(&mut word);
-                unsafe { (*w).text.push(c) };
+                w.text.push(c);
                 i += 1;
             }
         }

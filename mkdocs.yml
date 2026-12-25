@@ -94,6 +94,7 @@ nav:
       - Tutorial: getting-started/tutorial.md
   - Concepts:
       - How Jackline works: concepts/overview.md
+      - Architecture: concepts/architecture.md
       - Journal and replay: concepts/journal-and-replay.md
       - Budgets: concepts/budgets.md
       - Capabilities: concepts/capabilities.md

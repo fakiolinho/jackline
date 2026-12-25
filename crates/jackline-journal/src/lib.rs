@@ -14,6 +14,8 @@
 //!   kept in `heads`, written with the entries, and signed when a journal key
 //!   is set (see `jackline_core::seal`).
 
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 use std::sync::Mutex;
 

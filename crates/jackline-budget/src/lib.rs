@@ -13,6 +13,8 @@
 //! **Invariant**, checked by property tests after every operation: for every
 //! account and every dimension it limits, `spent + reserved <= limit`.
 
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 
 /// Amounts in each budget dimension. Money is in micro-dollars.
