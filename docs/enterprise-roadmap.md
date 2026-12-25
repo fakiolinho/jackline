@@ -193,7 +193,6 @@ Immediate slices, in order:
    `split_dataset`, eval report dataset metadata) are implemented. Still next:
    shared multi-user store, reviewer roles and the incident → eval → policy
    loop.
-9. **Safe context/RAG governance and quarantined extraction**.
 9. **Safe context/RAG governance and quarantined extraction** (in progress):
    quarantined extraction (W6) is implemented across the Python/TypeScript
    libraries and gateway (`run.extract`, `POST /jackline/v1/extract`, schema-

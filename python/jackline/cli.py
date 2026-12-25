@@ -9,6 +9,7 @@
     jackline policy simulate         re-evaluate a candidate policy over recorded calls
     jackline online-evals            watch a journal and run sampled online eval guardrails
     jackline gate                    turnkey CI gate: evals, judge calibration and policy simulation
+    jackline dev                     start the gateway and local DevTools together
     jackline playground RUN --agent module:function
                                       re-run with edited prompt/model under budget
     jackline sandbox init DIR         generate a hardened gateway + agent compose sandbox
@@ -855,6 +856,27 @@ def cmd_gate(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+def cmd_dev(args: argparse.Namespace) -> int:
+    from . import dev
+
+    try:
+        return dev.run_dev(
+            args.config,
+            gateway_bin=args.gateway_bin,
+            ui_port=args.ui_port,
+            project=args.project,
+            traces=args.traces,
+            annotations=args.annotations,
+            datasets=args.dataset,
+            evals=args.eval_report,
+            gateway_url=args.gateway_url,
+            admin_key_env=args.admin_key_env,
+            no_ui=args.no_ui,
+        )
+    except ValueError as exc:
+        raise _UsageError(str(exc)) from None
+
+
 def _cli_secret(name: str) -> str | None:
     value = os.environ.get(name)
     if value and value.strip():
@@ -1683,6 +1705,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--interval", type=float, default=5.0, help="seconds between journal scans (default: 5)")
     p.add_argument("--once", action="store_true", help="evaluate current runs once and exit (1 if any failed)")
     p.set_defaults(fn=cmd_online_evals)
+    p = sub.add_parser("dev", help="start the local gateway and DevTools together")
+    p.add_argument("--config", default="jackline.toml", help="gateway TOML config (default: jackline.toml)")
+    p.add_argument("--gateway-bin", help="path to jackline-gateway (default: JACKLINE_GATEWAY, PATH, or target/)")
+    p.add_argument("--ui-port", type=int, help="DevTools loopback port (default: reuse/free port in 8011-8100)")
+    p.add_argument("--project", help="DevTools project label (default: current directory name)")
+    p.add_argument("--traces", help="trace JSONL file for DevTools")
+    p.add_argument("--annotations", help="annotation JSONL file for DevTools")
+    p.add_argument("--dataset", action="append", help="eval dataset file/directory for DevTools")
+    p.add_argument("--eval-report", action="append", help="eval report file/directory for DevTools")
+    p.add_argument("--gateway-url", help="gateway base URL to use/proxy (default: config listen address)")
+    p.add_argument("--admin-key-env", help="admin key env var for DevTools approvals proxy")
+    p.add_argument("--no-ui", action="store_true", help="start only the gateway (no DevTools server)")
+    p.set_defaults(fn=cmd_dev)
     p = sub.add_parser("annotate", help="add quality feedback to a run or trace span")
     p.add_argument("run", help="run id")
     p.add_argument("--label", required=True, help="short label such as good, bad, unsafe, needs-review")
@@ -1742,7 +1777,7 @@ def main(argv: list[str] | None = None) -> int:
             source, _ = _snapshot_inputs(args)
             if not Path(source).is_file():
                 raise _UsageError(f"no journal at {source} (pass --journal PATH before the command)")
-        elif args.command not in ("check", "ui", "annotate", "annotations", "sandbox"):
+        elif args.command not in ("check", "dev", "ui", "annotate", "annotations", "sandbox"):
             for journal in dict.fromkeys([args.journal, getattr(args, "journal_b", None)]):
                 if journal and not Path(journal).is_file():
                     raise _UsageError(f"no journal at {journal} (pass --journal PATH before the command)")
