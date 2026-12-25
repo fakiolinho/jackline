@@ -159,7 +159,11 @@ Immediate slices, in order:
    [compliance control maps](compliance/control-maps.md) are implemented.
    Still next: live OTel/SIEM audit streams, S3/WORM archive integration,
    retention/legal hold and third-party certification/audit.
-6. **Dynamic secret managers and cross-host delegation ledger**.
+6. **Dynamic secret managers and cross-host delegation ledger** (cross-host
+   ledger implemented): `[budget_store]` Redis/PostgreSQL now also stores
+   delegation sub-budget/step/completion/parent-hold state with atomic
+   updates across hosts. Dynamic secret-manager clients/dynamic credentials
+   beyond mounted `*_FILE` are still next.
 
 ### Phase 2 — Quality and knowledge moat
 
