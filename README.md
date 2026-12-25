@@ -189,11 +189,12 @@ cd typescript && npm ci && npm run build && npm run lint && npm run typecheck &&
 - **Policy written in Python first,** exportable to a reviewable policy file later.
 - **Strict by default,** with a clear explanation for every refusal.
 - **Name: Jackline,** replacing the working name "Kedge", which other AI agent projects already use.
+- **MIT core, open-source first.** Everything shipped in this repository is MIT-licensed and stays complete for an individual developer or solo operator on one project/gateway: runtime safety, policy lifecycle, approvals, local DevTools, evals/annotations, online guardrails, W6 extraction and framework recipes. A future commercial product is for teams/organisations: a separate additive control plane (multi-team tenancy, SCIM/org roles, fleet governance, shared review/eval services, long-lived compliance/WORM and enterprise integrations), consuming the same open formats rather than gating the library.
 - **MIT licence.**
 
 ## Open questions
 
-- Target customers and business model.
+- Target design partners and packaging for the future control plane.
 - How Jackline relates to BAML and Nudge.
 
 ## Contributing
