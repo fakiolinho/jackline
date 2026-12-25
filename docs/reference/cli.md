@@ -402,6 +402,18 @@ simulation over recorded runs. Exits 0 only when all checks pass; writes a
 `jackline-ci-gate/1` report. See
 [Turnkey CI/CD gate](../guides/evals.md#turnkey-cicd-gate).
 
+## `jackline init`
+
+```text
+jackline init [DIRECTORY] [--framework generic|langgraph|strands|...]
+  [--scope agents/NAME] [--force] [--json]
+```
+
+Scaffolds `jackline.toml`, `.env.example` and `devtools.html` for a local
+gateway project, prints the framework-specific client snippet and next
+commands, and refuses to overwrite existing scaffold files unless `--force`.
+See [Scaffold a project](../guides/devtools.md#scaffold-a-project-with-jackline-init).
+
 ## `jackline online-evals`
 
 ```text
