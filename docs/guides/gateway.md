@@ -437,7 +437,31 @@ curl -s "http://127.0.0.1:8080/jackline/v1/admin/audit?limit=20" \
   -H "Authorization: Bearer $JACKLINE_VIEWER_KEY"
 ```
 
-The legacy admin key and all existing admin commands keep working unchanged. See the [enterprise roadmap](../enterprise-roadmap.md) for SSO/OIDC, policy lifecycle and compliance evidence work.
+The legacy admin key and all existing admin commands keep working unchanged. See the [enterprise roadmap](../enterprise-roadmap.md) for policy lifecycle and compliance evidence work.
+
+### SSO with OIDC
+
+The admin API also accepts OIDC ID/access tokens as `Authorization: Bearer <jwt>` tokens (not in `x-jackline-admin-key`). Tokens are verified locally against the provider's JWKS and mapped to a Jackline admin role:
+
+```toml
+[admin.oidc]
+issuer = "https://idp.example.com"       # exact iss claim; discovery base URL
+audience = "jackline-admin"              # required aud claim
+# jwks_url = "https://idp.example.com/.well-known/jwks.json"  # optional; skips discovery
+groups_claim = "groups"                  # optional claim name (default "groups")
+cache_seconds = 300                      # JWKS cache before refresh (default 300)
+role_map = { "jackline-admins" = "admin", "jackline-operators" = "operator", "jackline-approvers" = "approver", "jackline-viewers" = "viewer" }
+```
+
+When `jwks_url` is omitted the gateway fetches `{issuer}/.well-known/openid-configuration` and its `jwks_uri`. Supported JWT algorithms are `RS256`, `RS384`, `RS512`, `ES256` and `ES384`; `alg = "none"` and unsupported algorithms are refused. Verification requires the exact `iss`, `aud` (string or array), a future `exp` and a valid signature (60 seconds of clock skew are allowed for `exp`/`nbf`). The actor is the first of `email`, `preferred_username` or `sub`; the token's `groups_claim` value (string or array) is intersected with `role_map`, and if several groups map to roles the strongest wins (`admin` > `operator` > `approver` > `viewer`). A valid token with no mapped group is denied with **403** `admin_forbidden`.
+
+Signing keys are fetched and validated at startup (startup fails if the provider is unreachable or returns no usable keys), cached, and refreshed when the cache expires or an unknown `kid` arrives; if a refresh fails while a cached key still matches, the cached key is used and a warning is logged. Configured `[[admin.keys]]`/`key_env` static keys and OIDC can coexist. OIDC-authenticated actors are recorded in the audit log and cannot spoof `by` on approval decisions, like named static admin keys.
+
+```bash
+TOKEN=$(curl -s -X POST "$IDP_TOKEN_URL" -d grant_type=client_credentials ...)
+curl -s http://127.0.0.1:8080/jackline/v1/admin/status \
+  -H "Authorization: Bearer $TOKEN"
+```
 
 ```bash
 export JACKLINE_ADMIN_KEY=admin-secret

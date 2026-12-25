@@ -289,6 +289,9 @@ pub struct AdminConfig {
     /// Named admin keys with least-privilege roles.
     #[serde(default)]
     pub keys: Vec<AdminKeyConfig>,
+    /// Optional OIDC bearer-token authentication (SSO).
+    #[serde(default)]
+    pub oidc: Option<OidcConfig>,
 }
 
 impl Default for AdminConfig {
@@ -296,12 +299,47 @@ impl Default for AdminConfig {
         AdminConfig {
             key_env: default_admin_key_env(),
             keys: Vec::new(),
+            oidc: None,
         }
     }
 }
 
 fn default_admin_key_env() -> String {
     "JACKLINE_ADMIN_KEY".into()
+}
+
+fn default_oidc_groups_claim() -> String {
+    "groups".into()
+}
+
+fn default_oidc_cache_seconds() -> u64 {
+    300
+}
+
+/// The `[admin.oidc]` section: accept OIDC ID/access tokens as admin bearer
+/// tokens and map claims to roles. The issuer, audience and signature are
+/// verified against the provider's JWKS before a role is assigned.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcConfig {
+    /// Expected exact `iss` claim and discovery base URL. If `jwks_url` is
+    /// unset, `{issuer}/.well-known/openid-configuration` is fetched.
+    pub issuer: String,
+    /// Expected `aud` claim (a string or one of an array of strings).
+    pub audience: String,
+    /// Direct JWKS URL; skips discovery when set.
+    #[serde(default)]
+    pub jwks_url: Option<String>,
+    /// Claim containing group names (string or array of strings).
+    #[serde(default = "default_oidc_groups_claim")]
+    pub groups_claim: String,
+    /// How long fetched signing keys are cached before refresh (default 300).
+    #[serde(default = "default_oidc_cache_seconds")]
+    pub cache_seconds: u64,
+    /// Map IdP group/role values to Jackline admin roles. A token with no
+    /// mapped value is authenticated but forbidden.
+    #[serde(default)]
+    pub role_map: BTreeMap<String, AdminRole>,
 }
 
 /// The `[tripwires]` section: inline limits that suspend a key.
@@ -1012,6 +1050,34 @@ impl Config {
                 }
             }
         }
+        if let Some(oidc) = &raw.admin.oidc {
+            if !oidc.issuer.starts_with("http://") && !oidc.issuer.starts_with("https://") {
+                bail!("admin.oidc.issuer must start with http:// or https://");
+            }
+            if oidc.audience.trim().is_empty() {
+                bail!("admin.oidc.audience must not be empty");
+            }
+            if let Some(url) = &oidc.jwks_url {
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    bail!("admin.oidc.jwks_url must start with http:// or https://");
+                }
+            }
+            if oidc.groups_claim.trim().is_empty()
+                || oidc.groups_claim.len() > 128
+                || oidc.groups_claim.chars().any(char::is_control)
+            {
+                bail!("admin.oidc.groups_claim must be 1-128 printable characters");
+            }
+            if oidc.cache_seconds == 0 {
+                bail!("admin.oidc.cache_seconds must be at least 1");
+            }
+            if oidc.role_map.is_empty() {
+                bail!("admin.oidc.role_map must map at least one group to a role");
+            }
+            if oidc.role_map.keys().any(|k| k.trim().is_empty()) {
+                bail!("admin.oidc.role_map keys must not be empty");
+            }
+        }
         let burn_rate_micros_per_minute = raw
             .tripwires
             .burn_rate_usd_per_minute
@@ -1367,6 +1433,38 @@ mod tests {
         .is_err());
         assert!(Config::parse(&format!(
             "{EXAMPLE}\n[admin]\n[[admin.keys]]\nenv = \"K1\"\nrole = \"viewer\"\nname = \"same\"\n[[admin.keys]]\nenv = \"K2\"\nrole = \"operator\"\nname = \"same\"\n"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn parses_oidc_admin_roles_and_rejects_bad_config() {
+        let c = Config::parse(&format!(
+            "{EXAMPLE}\n[admin.oidc]\nissuer = \"https://idp.example.com\"\naudience = \"jackline\"\njwks_url = \"https://idp.example.com/jwks\"\nrole_map = {{ \"admins\" = \"admin\", \"viewers\" = \"viewer\" }}\n"
+        ))
+        .unwrap();
+        let oidc = c.admin.oidc.unwrap();
+        assert_eq!(oidc.issuer, "https://idp.example.com");
+        assert_eq!(oidc.audience, "jackline");
+        assert_eq!(oidc.groups_claim, "groups");
+        assert_eq!(oidc.cache_seconds, 300);
+        assert_eq!(oidc.role_map.get("admins"), Some(&AdminRole::Admin));
+        assert_eq!(oidc.role_map.get("viewers"), Some(&AdminRole::Viewer));
+
+        assert!(Config::parse(&format!(
+            "{EXAMPLE}\n[admin.oidc]\nissuer = \"ftp://idp\"\naudience = \"a\"\nrole_map = {{ \"g\" = \"viewer\" }}\n"
+        ))
+        .is_err());
+        assert!(Config::parse(&format!(
+            "{EXAMPLE}\n[admin.oidc]\nissuer = \"https://idp\"\naudience = \"\"\nrole_map = {{ \"g\" = \"viewer\" }}\n"
+        ))
+        .is_err());
+        assert!(Config::parse(&format!(
+            "{EXAMPLE}\n[admin.oidc]\nissuer = \"https://idp\"\naudience = \"a\"\nrole_map = {{}}\n"
+        ))
+        .is_err());
+        assert!(Config::parse(&format!(
+            "{EXAMPLE}\n[admin.oidc]\nissuer = \"https://idp\"\naudience = \"a\"\nrole_map = {{ \"g\" = \"root\" }}\n"
         ))
         .is_err());
     }
