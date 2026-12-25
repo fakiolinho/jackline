@@ -75,11 +75,7 @@ impl AlertService {
         if events.is_empty() {
             events.extend(ALERT_EVENTS.iter().map(|e| (*e).to_string()));
         }
-        let secret = std::env::var(&config.webhook_secret_env)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(String::into_bytes);
+        let secret = crate::secrets::value(&config.webhook_secret_env)?.map(String::into_bytes);
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(config.timeout_seconds))
             .build()?;

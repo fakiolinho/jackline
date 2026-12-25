@@ -1082,3 +1082,40 @@ jackline-gateway keys --url http://127.0.0.1:8080 revoke KEY_ID
 Admin status (`/jackline/v1/admin/status`) lists active issued keys under
 `issued_keys` with metadata only (never the secret), and issued keys can be
 suspended/resumed with the existing kill-switch routes by `key_id`.
+
+
+## File-backed secrets (Vault Agent, Kubernetes, Docker secrets)
+
+Every secret environment variable can instead be supplied as a mounted file:
+if `NAME` is unset or empty, the gateway reads `NAME_FILE` and trims the file
+contents. An explicit non-empty `NAME` takes precedence over `NAME_FILE`.
+
+Supported secret lookups include the provider keys (`api_key_env`,
+`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, Bedrock AWS keys/session token),
+gateway keys (`auth.keys_env`, `[[auth.keys]] env`), the admin key,
+`delegation.secret_env`, approval/alert webhook signing secrets and upstream
+brake admin keys. For example, with Vault Agent templates or Kubernetes
+secrets:
+
+```toml
+[upstream]
+api_key_env = "OPENAI_API_KEY"        # reads OPENAI_API_KEY_FILE if unset
+
+[auth]
+keys_env = "JACKLINE_GATEWAY_KEYS"
+
+[delegation]
+secret_env = "JACKLINE_DELEGATION_SECRET"
+```
+
+```bash
+export OPENAI_API_KEY_FILE=/run/secrets/openai_api_key
+export JACKLINE_GATEWAY_KEYS_FILE=/run/secrets/gateway_keys
+export JACKLINE_DELEGATION_SECRET_FILE=/run/secrets/delegation_secret
+```
+
+Missing/empty files and unreadable paths are startup errors with the variable
+name in the message; no secret is written into the config or journal. Secrets
+are read only at startup (or when an external control/key is used), so rotate
+by updating the mounted file and restarting the gateway (or use short-lived
+issued task keys for per-task credentials).

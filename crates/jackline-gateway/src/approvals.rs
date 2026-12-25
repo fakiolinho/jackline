@@ -425,10 +425,7 @@ pub fn service_from_config(
     if config.timeout_seconds == 0 {
         anyhow::bail!("approvals.timeout_seconds must be at least 1");
     }
-    let secret = std::env::var(&config.webhook_secret_env)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let secret = crate::secrets::value(&config.webhook_secret_env)?;
     let timeout = Duration::from_secs(config.timeout_seconds);
     let broker = url.map(|url| {
         Arc::new(ApprovalBroker::new(

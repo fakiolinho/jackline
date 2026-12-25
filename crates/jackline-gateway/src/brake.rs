@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -263,15 +263,8 @@ impl UpstreamBrakes {
         }
         let openai = match &config.openai {
             Some(o) => {
-                let admin_key = std::env::var(&o.admin_key_env)
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "the OpenAI brake key isn't set: export {}",
-                            o.admin_key_env
-                        )
-                    })?
-                    .trim()
-                    .to_string();
+                let admin_key = crate::secrets::required(&o.admin_key_env)
+                    .with_context(|| "the OpenAI brake key isn't set")?;
                 if admin_key.is_empty() {
                     anyhow::bail!("the OpenAI brake key is empty: export {}", o.admin_key_env);
                 }
@@ -289,15 +282,8 @@ impl UpstreamBrakes {
         };
         let anthropic = match &config.anthropic {
             Some(a) => {
-                let admin_key = std::env::var(&a.admin_key_env)
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "the Anthropic brake key isn't set: export {}",
-                            a.admin_key_env
-                        )
-                    })?
-                    .trim()
-                    .to_string();
+                let admin_key = crate::secrets::required(&a.admin_key_env)
+                    .with_context(|| "the Anthropic brake key isn't set")?;
                 if admin_key.is_empty() {
                     anyhow::bail!(
                         "the Anthropic brake key is empty: export {}",

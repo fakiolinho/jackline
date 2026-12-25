@@ -49,6 +49,7 @@ pub mod refusal;
 pub mod replay;
 pub mod report;
 pub mod scope;
+pub mod secrets;
 pub mod server;
 pub mod shell;
 pub mod sigv4;
