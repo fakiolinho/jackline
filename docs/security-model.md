@@ -120,7 +120,7 @@ The MCP adapter (`jl.mcp`) has been tested against fake sessions with the same i
 
 ### Journal integrity
 
-The hash chain detects edits, reordering and removal of entries in the middle of a run. Reading a run also detects fields added to an entry, a changed `kind` column, and the removal of a run's last entries, which each run's recorded head shows. It does **not** detect:
+Tool-result labels inherit the full label of the call's arguments (readers, tags, sources and integrity) unless a tool is explicitly declared `independent_of_args`. A policy rule that names arguments fails closed when an argument is missing or the tool call has non-object arguments. The hash chain detects edits, reordering and removal of entries in the middle of a run. Reading a run also detects fields added to an entry, a changed `kind` column, and the removal of a run's last entries, which each run's recorded head shows. It does **not** detect:
 
 - deletion of a whole run, head included;
 - without a journal key, a run cut short (or its chain rewritten) by someone who also updates its head; set `JACKLINE_JOURNAL_KEY` so heads are signed and this needs the key.

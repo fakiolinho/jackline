@@ -224,6 +224,14 @@ impl ValueLabels {
         }
     }
 
+    /// Join a label into every part: least trusted, fewest readers, all tags
+    /// and sources (used so a tool result inherits taint from its arguments).
+    pub fn join_label(mut self, cap: &Label) -> Self {
+        self.base = self.base.join(cap);
+        self.fields.values_mut().for_each(|l| *l = l.join(cap));
+        self
+    }
+
     /// Lower the integrity of every part to at most `cap`, keeping readers and tags.
     pub fn cap_integrity(mut self, cap: &Label) -> Self {
         let lower = |l: &mut Label| {

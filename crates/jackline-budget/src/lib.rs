@@ -194,7 +194,7 @@ impl Ledger {
         let a = &self.accounts[id as usize];
         a.limits
             .get(dim)
-            .map(|lim| lim.saturating_sub(a.spent.get(dim) + a.reserved.get(dim)))
+            .map(|lim| lim.saturating_sub(a.spent.get(dim).saturating_add(a.reserved.get(dim))))
     }
 
     fn check(
@@ -240,7 +240,8 @@ impl Ledger {
         self.check(&paths, &amount, force)?;
         for (dim, path) in paths.iter().enumerate() {
             for &acc in path {
-                *self.accounts[acc as usize].reserved.get_mut(dim) += amount.get(dim);
+                let r = self.accounts[acc as usize].reserved.get_mut(dim);
+                *r = r.saturating_add(amount.get(dim));
             }
         }
         let rid = self.next_reservation;
@@ -264,7 +265,8 @@ impl Ledger {
             for &acc in path {
                 let a = &mut self.accounts[acc as usize];
                 *a.reserved.get_mut(dim) -= res.amount.get(dim);
-                *a.spent.get_mut(dim) += actual.get(dim);
+                let spent = a.spent.get_mut(dim);
+                *spent = spent.saturating_add(actual.get(dim));
             }
         }
         Ok(Settlement {
@@ -286,7 +288,8 @@ impl Ledger {
         self.check(&paths, &carve, force)?;
         for (dim, path) in paths.iter().enumerate() {
             for &acc in path {
-                *self.accounts[acc as usize].reserved.get_mut(dim) += carve.get(dim);
+                let r = self.accounts[acc as usize].reserved.get_mut(dim);
+                *r = r.saturating_add(carve.get(dim));
             }
         }
         self.accounts.push(Account {
@@ -297,6 +300,36 @@ impl Ledger {
             closed: false,
         });
         Ok((self.accounts.len() - 1) as AccountId)
+    }
+
+    /// Roll back a freshly opened child whose journal append failed: release
+    /// the carved reservations without charging anything and remove it.
+    pub fn discard_child(&mut self, id: AccountId) -> Result<(), LedgerError> {
+        let acc = self.open(id)?.clone();
+        let parent = acc.parent.ok_or(LedgerError::UnknownAccount(id))?;
+        if acc.spent != CostVector::default() || acc.reserved != CostVector::default() {
+            return Err(LedgerError::UnknownAccount(id));
+        }
+        if self
+            .reservations
+            .values()
+            .any(|r| r.paths.iter().any(|p| p.contains(&id)))
+        {
+            return Err(LedgerError::UnknownAccount(id));
+        }
+        if id as usize + 1 != self.accounts.len() {
+            return Err(LedgerError::UnknownAccount(id));
+        }
+        for dim in 0..4 {
+            if let Some(limit) = acc.limits.get(dim) {
+                for anc in self.path(parent, dim) {
+                    let a = &mut self.accounts[anc as usize];
+                    *a.reserved.get_mut(dim) -= limit;
+                }
+            }
+        }
+        self.accounts.pop();
+        Ok(())
     }
 
     /// Close a sub-account: its carved reservations become its actual spend,
@@ -331,7 +364,8 @@ impl Ledger {
                 for anc in self.path(parent, dim) {
                     let a = &mut self.accounts[anc as usize];
                     *a.reserved.get_mut(dim) -= limit;
-                    *a.spent.get_mut(dim) += acc.spent.get(dim);
+                    let spent = a.spent.get_mut(dim);
+                    *spent = spent.saturating_add(acc.spent.get(dim));
                 }
             }
         }

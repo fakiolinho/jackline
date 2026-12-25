@@ -417,8 +417,10 @@ fn extract_calls(endpoint: &str, text: &str) -> Vec<ExtractedCall> {
         }
     }
     // SSE responses can repeat the completed output after output_item.done.
-    let mut seen = BTreeSet::new();
-    out.retain(|c| seen.insert((c.id.clone(), c.name.clone(), c.arguments.clone())));
+    // Deduplicate only by non-empty call id, so two distinct calls with the
+    // same name/arguments are never collapsed into one.
+    let mut seen_ids = BTreeSet::new();
+    out.retain(|c| c.id.is_empty() || seen_ids.insert(c.id.clone()));
     out
 }
 
@@ -560,14 +562,18 @@ pub fn simulate(
                     matched_index = Some(i);
                 }
             }
-            if matched_index.is_none() {
-                if let Some((i, call)) = payload_calls
+            if matched_index.is_none() && finding_id.is_empty() {
+                // Only fall back to a same-named call when it is unambiguous;
+                // attaching another call's arguments could misclassify a rule.
+                let mut candidates = payload_calls
                     .iter()
                     .enumerate()
-                    .find(|(i, c)| !used[*i] && (c.id == tool || c.name == tool))
-                {
-                    args = Some(call.arguments.clone());
-                    matched_index = Some(i);
+                    .filter(|(i, c)| !used[*i] && c.name == tool);
+                if let Some((i, call)) = candidates.next() {
+                    if candidates.next().is_none() {
+                        args = Some(call.arguments.clone());
+                        matched_index = Some(i);
+                    }
                 }
             }
             if let Some(i) = matched_index {

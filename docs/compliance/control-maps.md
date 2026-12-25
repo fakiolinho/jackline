@@ -47,9 +47,10 @@ organization's responsibility.
 
 - **Minimization:** `payload_mode = "hashed" | "none"`, redaction before
   persistence, configurable retention (`payload_ttl_days`, `entry_ttl_days`).
-- **Erasure:** `jackline-gateway erase` removes payloads/calls and records the
-  erasure in a hash-chained log; verification distinguishes erasure from
-  tampering.
+- **Erasure:** `jackline-gateway erase` removes payloads/calls plus approval,
+  endorsement and label rows for the exact scope/run, is refused during a
+  legal hold, and records the erasure in a hash-chained log; verification
+  distinguishes erasure from tampering.
 - **Access boundaries:** per-scope keys and budgets, data-flow labels and
   `no_flow` rules, egress host allow-lists, configurable readers on labels.
 - **Residency/deployment:** gateway, journal and control plane can run

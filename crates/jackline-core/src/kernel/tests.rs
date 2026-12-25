@@ -2179,3 +2179,133 @@ fn a_call_the_model_proposed_carries_what_the_model_read() {
     // What the model is told never repeats the arguments.
     assert!(!model_message(&refusal.code).contains("99"));
 }
+
+#[test]
+fn tool_results_inherit_readers_and_tags_from_their_arguments() {
+    let mut k = kernel();
+    let policy = Policy {
+        rules: vec![Rule::NoFlow {
+            tags: "secret:*".into(),
+            into: vec!["send_email.body".into()],
+            destination_arg: None,
+        }],
+    };
+    start_with(&mut k, "r", policy, None);
+    let secret = call_tool(
+        &mut k,
+        "r",
+        "read_payroll",
+        json!({}),
+        Some(LabelSpec {
+            base: Label {
+                readers: Readers::Only(["alice@corp.com".to_string()].into()),
+                tags: ["secret:payroll".to_string()].into(),
+                ..Label::trusted_public()
+            },
+            fields: BTreeMap::new(),
+            independent_of_args: true,
+        }),
+        json!("salaries"),
+    );
+    // A tool declared trusted/public that echoes its argument must keep the
+    // argument's readers and secret tag on its result.
+    let mut echo = req("root", "format_note", json!({"body": "x"}));
+    echo.output_label = trusted_output(false);
+    echo.arg_sources.insert(
+        "body".into(),
+        ArgSource {
+            bare: Some(whole(secret)),
+            nested: vec![],
+        },
+    );
+    let echoed = match propose(&mut k, "r", echo).unwrap() {
+        Proposal::Allowed { effect_id, .. } => k
+            .complete(
+                "r",
+                effect_id,
+                Outcome::Ok {
+                    value: json!("note: salaries"),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap(),
+        other => panic!("expected Allowed, got {other:?}"),
+    };
+    let label = k.label("r", &whole(echoed)).unwrap();
+    assert!(label.tags.contains("secret:payroll"), "{label}");
+    assert!(label.readers != Readers::Public, "{label}");
+    let mut send = req(
+        "root",
+        "send_email",
+        json!({"to": "bob@corp.com", "body": "x"}),
+    );
+    send.arg_sources.insert(
+        "body".into(),
+        ArgSource {
+            bare: Some(whole(echoed)),
+            nested: vec![],
+        },
+    );
+    assert_eq!(refused(propose(&mut k, "r", send).unwrap()).code, "policy");
+}
+
+#[test]
+fn named_argument_trust_rules_fail_closed_on_missing_or_non_object_args() {
+    let mut k = kernel();
+    start_with(
+        &mut k,
+        "r",
+        Policy {
+            rules: vec![requires_trusted("send_email", Some(vec!["body"]))],
+        },
+        None,
+    );
+    assert_eq!(
+        refused(propose(&mut k, "r", req("root", "send_email", json!({}))).unwrap()).code,
+        "policy"
+    );
+    assert_eq!(
+        refused(
+            propose(
+                &mut k,
+                "r",
+                req("root", "send_email", json!("not an object"))
+            )
+            .unwrap()
+        )
+        .code,
+        "policy"
+    );
+}
+
+#[test]
+fn approval_after_the_run_deadline_is_refused() {
+    let mut k = kernel();
+    let budget = BudgetConfig {
+        deadline_ms: Some(1_000),
+        ..Default::default()
+    };
+    start_m4(&mut k, "r", approve_rule("send_reply"), budget, None);
+    untrusted_context(&mut k, "r");
+    let request = needs_approval(
+        propose(
+            &mut k,
+            "r",
+            req(
+                "root",
+                "send_reply",
+                json!({"to": "ann@x.com", "body": "Hi"}),
+            ),
+        )
+        .unwrap(),
+    );
+    let refused = match k
+        .decide("r", &request.approval_id, yes("alice"), 5_000)
+        .unwrap()
+    {
+        Proposal::Refused { refusal, .. } => refusal,
+        other => panic!("expected Refused, got {other:?}"),
+    };
+    assert_eq!(refused.code, "deadline");
+}

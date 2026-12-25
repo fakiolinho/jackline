@@ -7,7 +7,7 @@
 //! This module is shared by the gateway's `/jackline/v1/extract` route and the
 //! library's `extract` effect so both classify and validate the same way.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -17,6 +17,8 @@ use crate::label::Integrity;
 const MAX_DEPTH: usize = 16;
 const MAX_FIELDS: usize = 100;
 const MAX_SCHEMA_NODES: usize = 2000;
+const MAX_PATTERN_LEN: usize = 256;
+const MAX_VALIDATION_STEPS: usize = 50_000;
 
 /// The string form of an integrity, for JSON and gateway labels.
 pub fn integrity_name(integrity: Integrity) -> &'static str {
@@ -143,7 +145,17 @@ impl ExtractionSchema {
         if let Some(extra) = obj.keys().find(|k| !properties.contains_key(*k)) {
             return Err(format!("unexpected field `{extra}`"));
         }
-        validate_value(&self.schema, value, &self.schema, "$", 0)?;
+        let mut steps = 0usize;
+        let mut regexes = HashMap::new();
+        validate_value(
+            &self.schema,
+            value,
+            &self.schema,
+            "$",
+            0,
+            &mut steps,
+            &mut regexes,
+        )?;
         let mut fields = Map::new();
         for name in properties.keys() {
             if let Some(v) = obj.get(name) {
@@ -264,7 +276,17 @@ fn field_integrity(prop: &Value, root: &Value, depth: usize) -> Integrity {
                     .or_else(|| obj.get("exclusiveMaximum"))
                     .and_then(Value::as_f64)
                     .is_some();
-                if low && high {
+                let finite = obj
+                    .get("minimum")
+                    .or_else(|| obj.get("exclusiveMinimum"))
+                    .and_then(Value::as_f64)
+                    .is_none_or(f64::is_finite)
+                    && obj
+                        .get("maximum")
+                        .or_else(|| obj.get("exclusiveMaximum"))
+                        .and_then(Value::as_f64)
+                        .is_none_or(f64::is_finite);
+                if low && high && finite {
                     return Integrity::UntrustedTyped;
                 }
             }
@@ -272,7 +294,7 @@ fn field_integrity(prop: &Value, root: &Value, depth: usize) -> Integrity {
                 if obj
                     .get("pattern")
                     .and_then(Value::as_str)
-                    .is_some_and(|p| !p.is_empty()) =>
+                    .is_some_and(pattern_constrains) =>
             {
                 return Integrity::UntrustedTyped;
             }
@@ -286,6 +308,20 @@ fn full_match_regex(pattern: &str) -> Result<Regex, regex::Error> {
     Regex::new(&format!(r"\A(?:{pattern})\z"))
 }
 
+/// Patterns that match arbitrary free text don't constrain a field enough to
+/// be `untrusted_typed`.
+fn pattern_constrains(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PATTERN_LEN {
+        return false;
+    }
+    let body = trimmed.trim_start_matches('^').trim_end_matches('$').trim();
+    !matches!(
+        body,
+        "" | ".*" | ".+" | r"[\s\S]*" | r"[\s\S]+" | "[^]*" | "[^]+"
+    )
+}
+
 fn check_schema(node: &Value, root: &Value, depth: usize, nodes: &mut usize) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err("schema is nested too deeply".into());
@@ -297,6 +333,18 @@ fn check_schema(node: &Value, root: &Value, depth: usize, nodes: &mut usize) -> 
     let Some(obj) = node.as_object() else {
         return Err("each schema node must be an object".into());
     };
+    if depth == 0 {
+        for key in ["$defs", "definitions"] {
+            if let Some(defs) = obj.get(key) {
+                let Some(defs) = defs.as_object() else {
+                    return Err(format!("schema `{key}` must be an object"));
+                };
+                for def in defs.values() {
+                    check_schema(def, root, depth + 1, nodes)?;
+                }
+            }
+        }
+    }
     if let Some(r) = obj.get("$ref") {
         let Some(r) = r.as_str() else {
             return Err("schema `$ref` must be a string".into());
@@ -320,6 +368,11 @@ fn check_schema(node: &Value, root: &Value, depth: usize, nodes: &mut usize) -> 
         let Some(p) = pattern.as_str() else {
             return Err("schema `pattern` must be a string".into());
         };
+        if p.len() > MAX_PATTERN_LEN {
+            return Err(format!(
+                "schema pattern is longer than {MAX_PATTERN_LEN} characters"
+            ));
+        }
         full_match_regex(p).map_err(|e| format!("invalid schema pattern `{p}`: {e}"))?;
     }
     if let Some(enum_values) = obj.get("enum") {
@@ -380,12 +433,15 @@ fn allowed_type(s: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_object(
     schema: &Map<String, Value>,
     value: &Value,
     root: &Value,
     path: &str,
     depth: usize,
+    steps: &mut usize,
+    regexes: &mut HashMap<String, Regex>,
 ) -> Result<(), String> {
     let Some(value_obj) = value.as_object() else {
         return Err(format!("`{path}` must be an object"));
@@ -405,7 +461,7 @@ fn validate_object(
                 } else {
                     format!("{path}.{name}")
                 };
-                validate_value(prop_schema, v, root, &child, depth + 1)?;
+                validate_value(prop_schema, v, root, &child, depth + 1, steps, regexes)?;
             }
         }
         let additional = schema.get("additionalProperties");
@@ -424,7 +480,7 @@ fn validate_object(
                 }
                 Some(Value::Bool(true)) => {}
                 Some(extra_schema @ Value::Object(_)) => {
-                    validate_value(extra_schema, v, root, &child, depth + 1)?;
+                    validate_value(extra_schema, v, root, &child, depth + 1, steps, regexes)?;
                 }
                 _ => {}
             }
@@ -433,15 +489,22 @@ fn validate_object(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_value(
     node: &Value,
     value: &Value,
     root: &Value,
     path: &str,
     depth: usize,
+    steps: &mut usize,
+    regexes: &mut HashMap<String, Regex>,
 ) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err("value is nested too deeply".into());
+    }
+    *steps += 1;
+    if *steps > MAX_VALIDATION_STEPS {
+        return Err("schema validation is too complex for this value".into());
     }
     let resolved = resolve_ref(node, root, 0).ok_or("schema `$ref` doesn't resolve")?;
     let Some(obj) = resolved.as_object() else {
@@ -460,7 +523,7 @@ fn validate_value(
     if let Some(branches) = obj.get("anyOf").and_then(Value::as_array) {
         if !branches
             .iter()
-            .any(|b| validate_value(b, value, root, path, depth + 1).is_ok())
+            .any(|b| validate_value(b, value, root, path, depth + 1, steps, regexes).is_ok())
         {
             return Err(format!("`{path}` doesn't match any allowed shape"));
         }
@@ -468,7 +531,7 @@ fn validate_value(
     if let Some(branches) = obj.get("oneOf").and_then(Value::as_array) {
         let count = branches
             .iter()
-            .filter(|b| validate_value(b, value, root, path, depth + 1).is_ok())
+            .filter(|b| validate_value(b, value, root, path, depth + 1, steps, regexes).is_ok())
             .count();
         if count != 1 {
             return Err(format!("`{path}` must match exactly one allowed shape"));
@@ -476,7 +539,7 @@ fn validate_value(
     }
     if let Some(branches) = obj.get("allOf").and_then(Value::as_array) {
         for branch in branches {
-            validate_value(branch, value, root, path, depth + 1)?;
+            validate_value(branch, value, root, path, depth + 1, steps, regexes)?;
         }
     }
     if let Some(ty) = obj.get("type") {
@@ -527,8 +590,14 @@ fn validate_value(
             }
         }
         if let Some(pattern) = obj.get("pattern").and_then(Value::as_str) {
-            let re = full_match_regex(pattern).map_err(|e| format!("invalid pattern: {e}"))?;
-            if !re.is_match(s) {
+            if pattern.len() > MAX_PATTERN_LEN {
+                return Err(format!("`{path}` pattern is too long"));
+            }
+            if !regexes.contains_key(pattern) {
+                let re = full_match_regex(pattern).map_err(|e| format!("invalid pattern: {e}"))?;
+                regexes.insert(pattern.to_string(), re);
+            }
+            if !regexes[pattern].is_match(s) {
                 return Err(format!("`{path}` doesn't match the required pattern"));
             }
         }
@@ -546,12 +615,20 @@ fn validate_value(
         }
         if let Some(items) = obj.get("items") {
             for (i, item) in arr.iter().enumerate() {
-                validate_value(items, item, root, &format!("{path}[{i}]"), depth + 1)?;
+                validate_value(
+                    items,
+                    item,
+                    root,
+                    &format!("{path}[{i}]"),
+                    depth + 1,
+                    steps,
+                    regexes,
+                )?;
             }
         }
     }
     if value.is_object() {
-        validate_object(obj, value, root, path, depth)?;
+        validate_object(obj, value, root, path, depth, steps, regexes)?;
     }
     Ok(())
 }
@@ -663,6 +740,36 @@ mod tests {
         assert_eq!(s.labels().get("note"), Some(&Integrity::Untrusted));
         assert!(s.validate(&json!({"status": "open", "note": null})).is_ok());
         assert!(s.validate(&json!({"status": "maybe"})).is_err());
+    }
+
+    #[test]
+    fn trivial_patterns_are_not_typed_and_validation_is_bounded() {
+        let s = ExtractionSchema::new(&json!({
+            "type": "object",
+            "properties": {
+                "anything": {"type": "string", "pattern": ".*"},
+                "identifier": {"type": "string", "pattern": "[A-Z]{2}-[0-9]{3}"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(s.labels().get("anything"), Some(&Integrity::Untrusted));
+        assert_eq!(
+            s.labels().get("identifier"),
+            Some(&Integrity::UntrustedTyped)
+        );
+
+        // Recursive branching refs would expand exponentially without a step budget.
+        let bomb = ExtractionSchema::new(&json!({
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/loop"}},
+            "$defs": {
+                "loop": {"anyOf": [{"$ref": "#/$defs/loop"}, {"$ref": "#/$defs/loop"}]}
+            }
+        }))
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert!(bomb.validate(&json!({"x": "anything"})).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

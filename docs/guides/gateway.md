@@ -999,7 +999,7 @@ jackline-gateway erase --scope platform/org:12
 jackline-gateway erase --run conv-77:3 --entries
 ```
 
-`--entries` also deletes the calls themselves, as whole runs. Every erasure, and every retention pass, is recorded in a hash-chained log, and `verify` reports them as erasures, not tampering.
+`--entries` also deletes the calls themselves, as whole runs. Scope erasure matches whole path segments exactly (no SQL wildcard/case folding), and erasure also removes approval rows, endorsements and sticky run labels for the erased scope/runs. `erase` is refused while a legal hold is active. Every erasure, and every retention pass, is recorded in a hash-chained log, and `verify` reports them as erasures, not tampering.
 
 Set `JACKLINE_JOURNAL_KEY` (in the gateway's environment, and wherever you run `verify`) to sign each run's head, so removing a run's last calls, or rewriting them, needs the key. See the [journal format](../reference/journal-format.md#signing-run-heads-with-a-journal-key). The gateway applies retention every hour; `jackline-gateway prune` applies it now.
 
@@ -1011,7 +1011,7 @@ jackline-gateway hold status --config jackline.toml --json
 jackline-gateway hold clear --config jackline.toml --by alice
 ```
 
-The hold is stored in the journal itself, so every process and restart sees it; `prune` and the hourly retention task do nothing while it is active. The admin API also supports `GET /jackline/v1/admin/hold`, `POST /jackline/v1/admin/hold` (`{"reason": "..."}`, operator or admin) and `POST /jackline/v1/admin/hold/clear`; setting and clearing are recorded as `hold.set`/`hold.clear` admin audit entries and `GET /jackline/v1/admin/status` includes `legal_hold`. Explicit `erase` still requires its own request (holds are not a substitute for access control or WORM storage).
+The hold is stored in the journal itself, so every process and restart sees it; `prune`, the hourly retention task and explicit `erase` are refused while it is active. The admin API also supports `GET /jackline/v1/admin/hold`, `POST /jackline/v1/admin/hold` (`{"reason": "..."}`, operator or admin) and `POST /jackline/v1/admin/hold/clear`; setting and clearing are recorded as `hold.set`/`hold.clear` admin audit entries and `GET /jackline/v1/admin/status` includes `legal_hold`. Holds are not a substitute for access control or WORM storage.
 
 The gateway writes the shared Jackline run journal format (format 1): each gateway call is a kernel `run_started`/`intent`/`result` entry with `effect_kind = "gateway_call"`. That means `jackline --journal gateway.db runs`, `show RUN` and `saves` (which counts gateway refusals and blocked tool findings) and the Python/TypeScript journal readers can inspect gateway runs; `policy simulate` skips gateway runs and reports how many it skipped. `jackline-gateway verify` checks the same chains, heads and signatures. Gateway-only tables (payloads, erasures, labels, approvals, controls) share the same SQLite file.
 
@@ -1218,7 +1218,7 @@ Set `preset = "phoenix" | "langfuse" | "langsmith" | "opik" | "braintrust" | "we
 
 Each checked tool call is also:
 - a first-class OpenInference `TOOL` child span (parent = the model span) named after the tool, with `openinference.span.kind = "TOOL"`, `tool.name`, `tool.id`, `output.value` (the refusal reason when blocked, or "released to the framework client") and the `jackline.tool_*` attributes; blocked, denied or timed-out tools have OTel error status;
-- a span event (`tool.call` or `tool.call.checked`) with `jackline.tool`, `jackline.tool_call_id`, `jackline.tool_rule`, `jackline.tool_blocked`, `jackline.tool_message`, and `jackline.approval_status`, `jackline.approval_by`, `jackline.approval_reason` when an approval was involved;
+- a span event (`tool.call` or `tool.call.checked`) with `jackline.tool`, `jackline.tool_call_id`, `jackline.tool_rule`, `jackline.tool_blocked`, a sanitized `jackline.tool_message` naming only the rule, and `jackline.approval_status`/`jackline.approval_by` when an approval was involved (raw arguments, shell commands and approval reasons are not exported to OTel);
 - a structured log record (unless `logs = false`) sent to `/v1/logs` alongside the model-call log, with the same trace and span IDs and fields.
 
 With `audit = true` (or by default when `logs = true`), every journaled admin audit action and `policy.load` change is also sent to `/v1/logs` as its own OTLP log record with `jackline.audit.kind = "admin_action"`, `jackline.audit.actor`, `jackline.audit.role`, `jackline.audit.action`, `jackline.audit.at_ms`, and optional `jackline.audit.target` / `jackline.audit.detail` attributes for live SIEM/compliance streaming. Set `audit = false` to keep only model/tool logs, or `audit = true` with `logs = false` to stream audit events without per-call log records.

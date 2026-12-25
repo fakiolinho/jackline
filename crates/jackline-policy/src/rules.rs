@@ -13,15 +13,32 @@ use crate::label::{Integrity, Label};
 
 /// `*` matches any run of characters; everything else matches literally.
 pub fn glob(pattern: &str, text: &str) -> bool {
-    fn go(p: &[u8], t: &[u8]) -> bool {
-        match (p.first(), t.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => go(&p[1..], t) || (!t.is_empty() && go(p, &t[1..])),
-            (Some(a), Some(b)) if a == b => go(&p[1..], &t[1..]),
-            _ => false,
+    // Iterative wildcard matching with single-star backtracking: linear in the
+    // common case and O(pattern * text) worst case, never exponential.
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(s) = star {
+            star_ti += 1;
+            ti = star_ti;
+            pi = s + 1;
+        } else {
+            return false;
         }
     }
-    go(pattern.as_bytes(), text.as_bytes())
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn any_glob(patterns: &[String], text: &str) -> bool {
@@ -198,15 +215,19 @@ impl Policy {
                         None => vec![],
                         Some(names) => names
                             .iter()
-                            .filter_map(|n| call.args.get(n).map(|(_, l)| (n, l)))
-                            .filter(|(_, l)| !accepted(l))
-                            .map(|(n, l)| {
-                                let what = if l.integrity == Integrity::UntrustedTyped {
-                                    "untrusted_typed"
-                                } else {
-                                    "untrusted"
-                                };
-                                format!("argument `{n}` is {what} ({l})")
+                            .filter_map(|n| match call.args.get(n) {
+                                Some((_, l)) if accepted(l) => None,
+                                Some((_, l)) => {
+                                    let what = if l.integrity == Integrity::UntrustedTyped {
+                                        "untrusted_typed"
+                                    } else {
+                                        "untrusted"
+                                    };
+                                    Some(format!("argument `{n}` is {what} ({l})"))
+                                }
+                                None => Some(format!(
+                                    "argument `{n}` is missing, so its trust can't be checked"
+                                )),
                             })
                             .collect(),
                     };

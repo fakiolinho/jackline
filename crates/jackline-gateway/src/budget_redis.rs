@@ -58,9 +58,13 @@ return {exceeded, would}
 "#;
 
 const SETTLE: &str = r#"
+local reserved = tonumber(ARGV[1])
+local actual = tonumber(ARGV[2])
 for k = 1, #KEYS do
-  redis.call("HINCRBY", KEYS[k], "reserved", -tonumber(ARGV[1]))
-  redis.call("HINCRBY", KEYS[k], "spent", tonumber(ARGV[2]))
+  local current = tonumber(redis.call("HGET", KEYS[k], "reserved")) or 0
+  local take = math.min(current, reserved)
+  if take > 0 then redis.call("HINCRBY", KEYS[k], "reserved", -take) end
+  if actual > 0 then redis.call("HINCRBY", KEYS[k], "spent", actual) end
 end
 return 1
 "#;

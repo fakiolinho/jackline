@@ -1157,14 +1157,33 @@ impl Journal {
     pub fn erase(&self, filter: &Erase, entries: bool, now_ms: u64) -> Result<(u64, u64)> {
         let mut conn = self.conn.lock().expect("journal lock");
         let tx = conn.transaction()?;
+        let held: Option<i64> = tx
+            .query_row("SELECT 1 FROM meta WHERE key = 'legal_hold'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if held.is_some() {
+            anyhow::bail!("legal hold active: erasure refused");
+        }
+        // Exact, case-sensitive prefix match on scope segments. `LIKE` would
+        // treat `_`/`%` as wildcards and fold ASCII case, so erasing one scope
+        // could delete another scope's data.
         let (clause, arg): (&str, String) = match filter {
-            Erase::Scope(s) => ("scope = ?1 OR scope LIKE ?1 || '/%'", s.clone()),
+            Erase::Scope(s) => (
+                "(scope = ?1 OR substr(scope, 1, length(?1) + 1) = ?1 || '/')",
+                s.clone(),
+            ),
             Erase::Run(r) => ("run_id = ?1", r.clone()),
         };
         let mut payloads = tx.execute(
             &format!("DELETE FROM payloads WHERE call_id IN (SELECT id FROM calls WHERE {clause})"),
             params![arg],
         )? as u64;
+        // Approval rows carry raw arguments/reasons; remove them with the data.
+        tx.execute(
+            &format!("DELETE FROM approvals WHERE {clause}"),
+            params![arg],
+        )?;
         let mut calls = 0;
         if entries {
             let runs: Vec<String> = {
@@ -1183,6 +1202,7 @@ impl Journal {
                     params![&run],
                     |r| r.get::<_, i64>(0),
                 )? as u64;
+                delete_run_dependents(&tx, &run)?;
                 tx.execute("DELETE FROM entries WHERE run_id = ?1", params![&run])?;
                 tx.execute("DELETE FROM heads WHERE run_id = ?1", params![&run])?;
             }
@@ -1299,6 +1319,7 @@ impl Journal {
                         params![&run],
                         |r| r.get::<_, i64>(0),
                     )? as u64;
+                    delete_run_dependents(&tx, &run)?;
                     tx.execute("DELETE FROM entries WHERE run_id = ?1", params![&run])?;
                     tx.execute("DELETE FROM heads WHERE run_id = ?1", params![&run])?;
                 }
@@ -2200,6 +2221,18 @@ fn erasure_hash(
         h.update(part.as_bytes());
     }
     h.finalize().to_hex().to_string()
+}
+
+/// Delete rows keyed by run id outside the hash-chained entries: approval
+/// arguments, endorsements and sticky labels must not outlive an erased run.
+fn delete_run_dependents(tx: &rusqlite::Transaction<'_>, run_id: &str) -> Result<()> {
+    tx.execute("DELETE FROM approvals WHERE run_id = ?1", params![run_id])?;
+    tx.execute(
+        "DELETE FROM endorsements WHERE run_id = ?1",
+        params![run_id],
+    )?;
+    tx.execute("DELETE FROM run_labels WHERE run_id = ?1", params![run_id])?;
+    Ok(())
 }
 
 fn record_erasure(
@@ -3472,5 +3505,101 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(j.verify().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn erase_respects_legal_hold_scope_boundaries_and_dependent_tables() {
+        let dir = std::env::temp_dir().join(format!(
+            "jlgw-test-erase-hardening-{}-{}",
+            std::process::id(),
+            crate::server::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let j = Journal::open(&dir.join("j.db")).unwrap();
+        for (run, scope) in [
+            ("r1", "p/s:r_1"),
+            ("r2", "p/s:rA1"),
+            ("r3", "p/S:r_1"),
+            ("r4", "p/s:r_1/child"),
+        ] {
+            let mut st = start(run);
+            st.scope = scope.into();
+            let id = j.start(&st).unwrap();
+            j.store_payload(id, "request", b"secret", 0, 1).unwrap();
+            j.finish(
+                id,
+                &Finish {
+                    finished_ms: 2,
+                    status: 200,
+                    ..Finish::default()
+                },
+            )
+            .unwrap();
+            let request = crate::approvals::ApprovalRequest {
+                id: format!("apr-{run}"),
+                digest: format!("digest-{run}"),
+                run_id: run.into(),
+                scope: scope.into(),
+                tool: "send_email".into(),
+                arguments: serde_json::json!({"body": "secret"}),
+                reason: "needs approval".into(),
+                labels: vec![],
+                requested_at_ms: 1,
+                expires_at_ms: 1_000_000,
+            };
+            j.create_approval(&request).unwrap();
+            j.endorse(run, &["call-1".into()], 1).unwrap();
+            j.record_labels(run, &[("read".into(), "untrusted".into())])
+                .unwrap();
+        }
+        j.set_legal_hold("matter-1", "alice", 5).unwrap();
+        let err = j
+            .erase(&Erase::Scope("p/s:r_1".into()), true, 10)
+            .unwrap_err();
+        assert!(err.to_string().contains("legal hold"), "{err}");
+        assert_eq!(j.rows_since(0).unwrap().len(), 4);
+        j.clear_legal_hold().unwrap();
+        // Erasing the scope removes r1 and its child r4, but not rA1 or p/S:r_1.
+        let (payloads, calls) = j.erase(&Erase::Scope("p/s:r_1".into()), true, 20).unwrap();
+        assert_eq!(payloads, 2);
+        assert_eq!(calls, 2);
+        let remaining: Vec<String> = j
+            .rows_since(0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.run_id)
+            .collect();
+        assert_eq!(remaining, vec!["r2".to_string(), "r3".to_string()]);
+        let conn = j.conn.lock().unwrap();
+        let approvals: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM approvals WHERE run_id IN ('r1','r4')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let kept_approvals: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM approvals WHERE run_id IN ('r2','r3')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((approvals, kept_approvals), (0, 2));
+        let endorsements: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM endorsements WHERE run_id IN ('r1','r4')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let labels: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM run_labels WHERE run_id IN ('r1','r4')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((endorsements, labels), (0, 0));
     }
 }

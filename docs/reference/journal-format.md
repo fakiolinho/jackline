@@ -258,7 +258,8 @@ Gateway-specific tables live in the same SQLite file but aren't part of the
 kernel format: `payloads`, `erasures` (its own hash-chained log),
 `endorsements`, `run_labels`, `suspensions`, `gateway_controls`,
 `upstream_brakes`, `approvals`, plus a `calls` view that exposes gateway entries
-in the gateway's row shape. Old gateway-only journals (format
+in the gateway's row shape. Erasure and retention remove approval, endorsement
+and sticky-label rows for erased runs alongside payloads and entries. Old gateway-only journals (format
 `jackline-gateway-2`, with a `calls` table and a different row chain) are
 refused; `jackline-gateway migrate --journal old.db --out new.db` verifies the
 old calls, heads and erasure log, then writes them in the shared format (call
