@@ -103,6 +103,31 @@ server/port for the same project too. When `[otel]` is not yet in the config it
 prints the exact snippet to send gateway spans into the local DevTools UI as
 OTLP JSON. `--no-ui` runs only the gateway; Ctrl-C stops processes/UI it
 started (an already-running gateway is left alone).
+## Scaffold a project with `jackline init`
+
+Create a working local starter in any directory:
+
+```bash
+jackline init my-agent --framework langgraph
+# or: --framework strands|openai-agents|pydantic-ai|crewai|llamaindex|
+#     vercel-ai|mastra|langgraph-js|openai-agents-js|laravel|
+#     claude-agent-sdk|google-adk|microsoft-agent-framework|smolagents|generic
+```
+
+It writes:
+
+- `jackline.toml` with a gateway key env/scope (`agents/<directory>`), a
+  starter tool policy (`search_documents` untrusted, `refund_order` requires a
+  trusted context), budgets/prices and approval comments;
+- `.env.example` (`OPENAI_API_KEY`, `GATEWAY_KEY`, `JACKLINE_ADMIN_KEY`);
+- `devtools.html` with the `<jackline-devtools-drawer>` embed snippet.
+
+It prints the framework-specific client snippet and next commands (`cp
+.env.example .env`, fill the provider key, `jackline dev --config
+jackline.toml`). Existing scaffold files are refused unless `--force` is
+passed; custom scopes use `--scope agents/team/app`. Use `--json` for a
+machine-readable summary (`directory`, `files`, `scope`, `framework`,
+`snippet`, `next`).
 
 ## Embed in your app
 

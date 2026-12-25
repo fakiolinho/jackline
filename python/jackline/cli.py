@@ -10,6 +10,7 @@
     jackline online-evals            watch a journal and run sampled online eval guardrails
     jackline gate                    turnkey CI gate: evals, judge calibration and policy simulation
     jackline dev                     start the gateway and local DevTools together
+    jackline init                    scaffold jackline.toml, .env.example and a DevTools page
     jackline playground RUN --agent module:function
                                       re-run with edited prompt/model under budget
     jackline sandbox init DIR         generate a hardened gateway + agent compose sandbox
@@ -877,6 +878,33 @@ def cmd_dev(args: argparse.Namespace) -> int:
         raise _UsageError(str(exc)) from None
 
 
+def cmd_init(args: argparse.Namespace) -> int:
+    from . import init
+
+    try:
+        result = init.scaffold(
+            args.directory,
+            framework=args.framework,
+            scope=args.scope,
+            force=args.force,
+        )
+    except ValueError as exc:
+        raise _UsageError(str(exc)) from None
+
+    def render(o: dict[str, Any]) -> None:
+        print(f"Created {', '.join(Path(p).name for p in o['files'])} in {o['directory']}")
+        print(f"Scope: {o['scope']}")
+        print(f"Snippet for {o['framework']}:")
+        for line in o["snippet"].splitlines():
+            print(f"  {line}")
+        print("Next:")
+        for command in o["next"]:
+            print(f"  {command}")
+
+    _emit(result, args.json, render)
+    return 0
+
+
 def _cli_secret(name: str) -> str | None:
     value = os.environ.get(name)
     if value and value.strip():
@@ -1718,6 +1746,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--admin-key-env", help="admin key env var for DevTools approvals proxy")
     p.add_argument("--no-ui", action="store_true", help="start only the gateway (no DevTools server)")
     p.set_defaults(fn=cmd_dev)
+    p = sub.add_parser("init", help="scaffold a gateway config, env example and DevTools drawer page")
+    p.add_argument("directory", nargs="?", default=".", help="project directory to scaffold (default: .)")
+    p.add_argument(
+        "--framework", default="generic", help="framework snippet to print (generic, langgraph, strands, ...)"
+    )
+    p.add_argument("--scope", help="gateway scope (default: agents/<directory name>)")
+    p.add_argument("--force", action="store_true", help="overwrite existing scaffold files")
+    p.set_defaults(fn=cmd_init)
     p = sub.add_parser("annotate", help="add quality feedback to a run or trace span")
     p.add_argument("run", help="run id")
     p.add_argument("--label", required=True, help="short label such as good, bad, unsafe, needs-review")
@@ -1777,7 +1813,7 @@ def main(argv: list[str] | None = None) -> int:
             source, _ = _snapshot_inputs(args)
             if not Path(source).is_file():
                 raise _UsageError(f"no journal at {source} (pass --journal PATH before the command)")
-        elif args.command not in ("check", "dev", "ui", "annotate", "annotations", "sandbox"):
+        elif args.command not in ("check", "dev", "init", "ui", "annotate", "annotations", "sandbox"):
             for journal in dict.fromkeys([args.journal, getattr(args, "journal_b", None)]):
                 if journal and not Path(journal).is_file():
                     raise _UsageError(f"no journal at {journal} (pass --journal PATH before the command)")
