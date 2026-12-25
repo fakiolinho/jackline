@@ -230,6 +230,22 @@ Annotations list endpoints also accept `author` and `tag` query filters, and
 the annotation form supports comma-separated tags.
 
 
+## Online eval results in DevTools
+
+Serve online guardrail JSONL files produced by `jackline online-evals --out
+online.jsonl` (individual files or directories of `*.jsonl`):
+
+```bash
+jackline ui --journal runs.db --online-eval online.jsonl
+```
+
+The **Online evals** tab reads `/api/online-evals` and summarizes each
+rule set/rule with pass count, failure count, pass rate and latest run, plus
+recent per-run results and failed check details. Files are reread on each
+request/refresh, so new results appear live; the panel is read-only and the
+local API exposes `GET /api/online-evals` and `online_evals` in
+`/api/health`.
+
 ## Trace debugging depth
 
 - **Search** — the header search box filters traces (name, run id, trace id,

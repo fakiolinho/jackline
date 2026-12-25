@@ -429,7 +429,7 @@ async def test_devtools_playground_runs_budgeted_agent_and_guards(tmp_path):
         html = urlopen(f"{base}/").read().decode()
         assert "pgRun" in html and "/api/playground" in html
         health = json.loads(urlopen(f"{base}/api/health").read())
-        assert health == {"ok": True, "playground": True, "journal": True, "approvals": False}
+        assert health == {"ok": True, "playground": True, "journal": True, "approvals": False, "online_evals": False}
         status, report = post(
             "/api/playground",
             {"run_id": "p-src", "prompt": "new q", "system": "new sys"},

@@ -296,3 +296,69 @@ def test_online_eval_rules_validation(tmp_path):
 def _write(path: Path, value) -> Path:
     path.write_text(json.dumps(value))
     return path
+
+
+def test_devtools_online_eval_api_and_ui(tmp_path):
+    import threading
+    from urllib.request import urlopen
+
+    from jackline.devtools import create_server
+
+    online = tmp_path / "online.jsonl"
+    online.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "jackline.online_eval/1",
+                        "rule_set": "support",
+                        "rule_id": "quality",
+                        "run_id": "r1",
+                        "passed": True,
+                        "checks": [],
+                        "at_ms": 1000,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "jackline.online_eval/1",
+                        "rule_set": "support",
+                        "rule_id": "quality",
+                        "run_id": "r2",
+                        "passed": False,
+                        "checks": [{"name": "status", "passed": False, "detail": "failed"}],
+                        "at_ms": 2000,
+                    }
+                ),
+                json.dumps({"type": "something-else"}),
+            ]
+        )
+        + "\n"
+    )
+    server = create_server(journal=tmp_path / "runs.db", traces=tmp_path / "traces.jsonl", online_evals=online, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        html = urlopen(f"{base}/").read().decode()
+        assert "tabOnlineEvals" in html and "/api/online-evals" in html and "renderOnlineEvals" in html
+        data = json.loads(urlopen(f"{base}/api/online-evals").read())
+        assert data["total"] == 2 and data["files"] == [str(online)]
+        assert data["rules"] == [
+            {
+                "rule_set": "support",
+                "rule_id": "quality",
+                "total": 2,
+                "passed": 1,
+                "failed": 1,
+                "last_at_ms": 2000,
+                "last_run_id": "r2",
+                "pass_rate": 0.5,
+            }
+        ]
+        assert [r["run_id"] for r in data["records"]] == ["r2", "r1"]
+        health = json.loads(urlopen(f"{base}/api/health").read())
+        assert health["online_evals"] is True
+    finally:
+        server.shutdown()
+        server.server_close()

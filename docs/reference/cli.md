@@ -355,7 +355,7 @@ temporary `[otel]` JSON trace config for DevTools when the config has none. See
 ## `jackline ui`
 
 ```text
-jackline [--journal J] ui [--traces FILE] [--project NAME] [--port PORT] [--host 127.0.0.1] [--annotations FILE] [--eval-report FILE|DIR]... [--dataset FILE|DIR]... [--gateway-url URL] [--admin-key-env ENV] [--agent MODULE:FN] [--model MODULE:ATTR] [--playground-budget-usd N] [--status|--stop]
+jackline [--journal J] ui [--traces FILE] [--project NAME] [--port PORT] [--host 127.0.0.1] [--annotations FILE] [--eval-report FILE|DIR]... [--online-eval FILE|DIR]... [--dataset FILE|DIR]... [--gateway-url URL] [--admin-key-env ENV] [--agent MODULE:FN] [--model MODULE:ATTR] [--playground-budget-usd N] [--status|--stop]
 ```
 
 Serves the local Jackline devtools UI on a loopback address: trace summaries and
@@ -365,6 +365,7 @@ remembered port, or picks the next free port in `8011-8100` for parallel
 projects; `--status` lists active servers and `--stop` stops the matching one. It also serves `/embed.js`, which defines a
 `<jackline-devtools>` custom element for embedding the UI in a side panel.
 `--eval-report` serves eval reports (or directories of reports) in the Evals tab;
+`--online-eval` serves `jackline online-evals` JSONL results in the Online evals tab (summaries + recent failures);
 `--dataset` serves eval datasets in the Datasets tab with a journal-backed Run eval action; `--gateway-url`/`--admin-key-env` enable the server-side-proxied Approvals tab.
 `--agent` (optional `--model`, `--playground-budget-usd`) enables the live
 Playground card on journal runs; it executes tools/model calls under a hard cap.

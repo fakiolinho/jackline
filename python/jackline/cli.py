@@ -639,6 +639,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
             project=args.project,
             annotations=args.annotations,
             evals=args.eval_report,
+            online_evals=args.online_eval,
             agent=agent,
             model=model,
             agent_spec=args.agent,
@@ -1716,6 +1717,11 @@ def main(argv: list[str] | None = None) -> int:
         "--eval-report",
         action="append",
         help="JSON eval report (or directory of reports) to show in the Evals tab (repeatable)",
+    )
+    p.add_argument(
+        "--online-eval",
+        action="append",
+        help="online eval JSONL result file (or directory) to show in the Online evals tab (repeatable)",
     )
     p.add_argument("--agent", help="module:function agent for the local Playground panel (runs live under budget)")
     p.add_argument("--model", help="module:attribute Model override for the Playground panel")
