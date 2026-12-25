@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::Context;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -28,6 +29,7 @@ use crate::journal::{Finish, Frozen, Journal, Start, Suspension};
 use crate::metrics::Metrics;
 use crate::redact::Redactor;
 use crate::scope::Scope;
+use crate::secrets;
 
 /// The client builder for upstream (provider) calls. Its TLS offers hybrid
 /// post-quantum key exchange (X25519MLKEM768) first: the crate enables
@@ -456,17 +458,12 @@ impl App {
     /// Open the journal, rebuild the budget counters from it, and read keys
     /// from the environment.
     pub async fn new(config: Config) -> anyhow::Result<Arc<Self>> {
-        let upstream_key = std::env::var(&config.upstream.api_key_env).map_err(|_| {
-            anyhow::anyhow!(
-                "the provider key isn't set: export {}",
-                config.upstream.api_key_env
-            )
-        })?;
+        let upstream_key = secrets::required(&config.upstream.api_key_env)?;
         let gateway_keys = if config.auth.disabled {
             HashMap::new()
         } else {
             let mut keys = HashMap::new();
-            for k in std::env::var(&config.auth.keys_env)
+            for k in secrets::value(&config.auth.keys_env)?
                 .unwrap_or_default()
                 .split(',')
                 .map(str::trim)
@@ -482,13 +479,8 @@ impl App {
                 );
             }
             for sk in &config.auth.keys {
-                let key = std::env::var(&sk.env).map_err(|_| {
-                    anyhow::anyhow!(
-                        "the gateway key for {} isn't set: export {}",
-                        sk.scope,
-                        sk.env
-                    )
-                })?;
+                let key = secrets::required(&sk.env)
+                    .with_context(|| format!("the gateway key for {}", sk.scope))?;
                 let hash = blake3::hash(key.trim().as_bytes());
                 keys.insert(
                     hash,
@@ -509,16 +501,12 @@ impl App {
             keys
         };
         let anthropic_key = match &config.anthropic {
-            Some(a) => Some(std::env::var(&a.api_key_env).map_err(|_| {
-                anyhow::anyhow!("the Anthropic key isn't set: export {}", a.api_key_env)
-            })?),
+            Some(a) => Some(
+                secrets::required(&a.api_key_env).with_context(|| "the Anthropic key isn't set")?,
+            ),
             None => None,
         };
-        let admin_key = std::env::var(&config.admin.key_env)
-            .ok()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            .map(|k| blake3::hash(k.as_bytes()));
+        let admin_key = secrets::value(&config.admin.key_env)?.map(|k| blake3::hash(k.as_bytes()));
         Self::build(
             config,
             upstream_key,
@@ -609,24 +597,20 @@ impl App {
             let _ = tiktoken_rs::cl100k_base_singleton();
         });
         let gemini_key = match &config.gemini {
-            Some(g) => Some(std::env::var(&g.api_key_env).map_err(|_| {
-                anyhow::anyhow!("the Gemini key isn't set: export {}", g.api_key_env)
-            })?),
+            Some(g) => Some(
+                secrets::required(&g.api_key_env).with_context(|| "the Gemini key isn't set")?,
+            ),
             None => None,
         };
         let bedrock = match &config.bedrock {
             Some(b) => Some(BedrockAuth {
                 region: b.region.clone(),
                 base_url: b.resolved_base_url(),
-                access_key: std::env::var(&b.access_key_env).map_err(|_| {
-                    anyhow::anyhow!("the AWS access key isn't set: export {}", b.access_key_env)
-                })?,
-                secret_key: std::env::var(&b.secret_key_env).map_err(|_| {
-                    anyhow::anyhow!("the AWS secret key isn't set: export {}", b.secret_key_env)
-                })?,
-                session_token: std::env::var(&b.session_token_env)
-                    .ok()
-                    .filter(|v| !v.trim().is_empty()),
+                access_key: secrets::required(&b.access_key_env)
+                    .with_context(|| "the AWS access key isn't set")?,
+                secret_key: secrets::required(&b.secret_key_env)
+                    .with_context(|| "the AWS secret key isn't set")?,
+                session_token: secrets::value(&b.session_token_env)?,
             }),
             None => None,
         };
@@ -746,9 +730,8 @@ impl App {
             Some(d) => {
                 let secret = match delegation_secret {
                     Some(s) => s,
-                    None => std::env::var(&d.secret_env).map_err(|_| {
-                        anyhow::anyhow!("delegation is configured, but {} isn't set", d.secret_env)
-                    })?,
+                    None => secrets::required(&d.secret_env)
+                        .with_context(|| "delegation is configured, but its secret isn't set")?,
                 };
                 if secret.is_empty() {
                     anyhow::bail!("delegation secret is empty");

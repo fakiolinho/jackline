@@ -240,8 +240,7 @@ fn admin_call(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> Result<()> {
-    let key = std::env::var(admin_key_env)
-        .map_err(|_| anyhow::anyhow!("the admin key isn't set: export {admin_key_env}"))?;
+    let key = jackline_gateway::secrets::required(admin_key_env)?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let client = reqwest::Client::new();
