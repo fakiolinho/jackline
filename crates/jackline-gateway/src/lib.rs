@@ -40,6 +40,7 @@ pub mod evidence;
 pub mod federation;
 pub mod journal;
 pub mod metrics;
+pub mod oidc;
 pub mod otel;
 pub mod otlp_proto;
 pub mod policy;

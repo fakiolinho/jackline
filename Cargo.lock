@@ -1329,6 +1329,7 @@ dependencies = [
  "redis",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-platform-verifier",
