@@ -239,6 +239,15 @@ enum PolicyCommand {
         #[arg(long, default_value = "JACKLINE_POLICY_PUBLIC_KEY")]
         public_key_env: String,
     },
+    /// Compare the safety-relevant policy fields of two configs.
+    Diff {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the semantic policy version of a config file.
     Version {
         #[arg(long, default_value = "jackline.toml")]
@@ -746,6 +755,19 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Policy { command } => match command {
+            PolicyCommand::Diff { from, to, json } => {
+                let from_text = std::fs::read_to_string(&from)
+                    .with_context(|| format!("can't read {}", from.display()))?;
+                let to_text = std::fs::read_to_string(&to)
+                    .with_context(|| format!("can't read {}", to.display()))?;
+                let d = jackline_gateway::policy_diff::diff(&from_text, &to_text)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&d)?);
+                } else {
+                    print!("{}", jackline_gateway::policy_diff::render_text(&d));
+                }
+                Ok(())
+            }
             PolicyCommand::Keygen { json } => {
                 let (private, public) = jackline_gateway::policy_bundle::generate_keypair()?;
                 if json {
