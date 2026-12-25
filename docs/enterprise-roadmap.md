@@ -161,8 +161,9 @@ Immediate slices, in order:
    `anchor export|verify` for deleted-run/head detection and
    [compliance control maps](compliance/control-maps.md) are implemented,
    and `[otel] audit = true` streams admin audit and `policy.load` events to
-   OTLP `/v1/logs` for live SIEM/collector ingestion. Still next: S3/WORM
-   archive integration, retention/legal hold and third-party
+   OTLP `/v1/logs` for live SIEM/collector ingestion, and journal legal holds
+   (`hold set|clear|status`, admin API, audit entries) pause retention
+   pruning. Still next: S3/WORM archive integration and third-party
    certification/audit.
 6. **Dynamic secret managers and cross-host delegation ledger** (cross-host
    ledger implemented): `[budget_store]` Redis/PostgreSQL now also stores

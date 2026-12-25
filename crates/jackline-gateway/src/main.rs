@@ -160,6 +160,15 @@ enum Command {
         #[arg(long, default_value = "jackline.toml")]
         config: PathBuf,
     },
+    /// Set, clear or inspect a journal legal hold (retention pauses while held).
+    Hold {
+        #[command(subcommand)]
+        command: HoldCommand,
+        #[arg(long, global = true, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long, global = true)]
+        journal: Option<PathBuf>,
+    },
     /// Review and decide tool-call approvals held by the gateway.
     Approvals {
         #[command(subcommand)]
@@ -220,6 +229,31 @@ enum AnchorCommand {
         anchor: PathBuf,
         #[arg(long, default_value = "JACKLINE_ANCHOR_KEY")]
         key_env: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HoldCommand {
+    /// Place a legal hold on the journal; retention pruning is suspended.
+    Set {
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value = "local")]
+        by: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the journal legal hold.
+    Clear {
+        #[arg(long, default_value = "local")]
+        by: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the current legal hold.
+    Status {
         #[arg(long)]
         json: bool,
     },
@@ -700,12 +734,99 @@ fn main() -> Result<()> {
         Command::Prune { config } => {
             let config = Config::load(&config)?;
             let journal = Journal::open(&config.journal)?;
+            if journal.legal_hold()?.is_some() {
+                println!("legal hold active: retention pruning skipped");
+                return Ok(());
+            }
             let (payloads, calls) = journal.prune(server::now_ms(), |scope| {
                 let s = jackline_gateway::scope::Scope::parse(scope)
                     .unwrap_or_else(|_| jackline_gateway::scope::Scope::default_scope());
                 config.payload_policy(&s)
             })?;
             println!("pruned {payloads} payloads and {calls} calls");
+            Ok(())
+        }
+        Command::Hold {
+            command,
+            config,
+            journal,
+        } => {
+            let path = journal_path(journal, &config)?;
+            let journal = Journal::open(&path)?;
+            let now = server::now_ms();
+            match command {
+                HoldCommand::Set { reason, by, json } => {
+                    let reason = reason.trim();
+                    if reason.is_empty() || reason.len() > 512 {
+                        anyhow::bail!("legal hold reason must be 1-512 characters");
+                    }
+                    let by = by.trim();
+                    if by.is_empty() || by.len() > 256 {
+                        anyhow::bail!("legal hold actor must be 1-256 characters");
+                    }
+                    let hold = journal.set_legal_hold(reason, by, now)?;
+                    journal.record_admin_audit(
+                        now,
+                        by,
+                        "admin",
+                        "hold.set",
+                        Some("journal"),
+                        Some(reason),
+                    )?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&hold)?);
+                    } else {
+                        println!("legal hold active: {reason} (by {by})");
+                    }
+                }
+                HoldCommand::Clear { by, json } => {
+                    let cleared = journal.clear_legal_hold()?;
+                    let by = by.trim();
+                    if by.is_empty() || by.len() > 256 {
+                        anyhow::bail!("legal hold actor must be 1-256 characters");
+                    }
+                    journal.record_admin_audit(
+                        now,
+                        by,
+                        "admin",
+                        "hold.clear",
+                        Some("journal"),
+                        None,
+                    )?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "cleared": cleared, "legal_hold": null
+                            }))?
+                        );
+                    } else if cleared {
+                        println!("legal hold cleared by {by}");
+                    } else {
+                        println!("no legal hold was active");
+                    }
+                }
+                HoldCommand::Status { json } => {
+                    let hold = journal.legal_hold()?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "legal_hold": hold
+                            }))?
+                        );
+                    } else if let Some(h) = hold {
+                        println!(
+                            "legal hold active: {} (by {}, at_ms {})",
+                            h["reason"].as_str().unwrap_or("?"),
+                            h["by"].as_str().unwrap_or("?"),
+                            h["at_ms"].as_u64().unwrap_or(0)
+                        );
+                    } else {
+                        println!("no legal hold");
+                    }
+                }
+            }
             Ok(())
         }
         Command::Approvals {

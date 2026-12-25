@@ -1084,6 +1084,10 @@ impl App {
                 .unwrap_or("")
                 .cmp(b["key_id"].as_str().unwrap_or(""))
         });
+        let legal_hold = self.journal.legal_hold().unwrap_or_else(|e| {
+            tracing::error!(error = %e, "reading the legal hold state failed");
+            None
+        });
         json!({
             "policy_version": self.config.policy_version,
             "frozen": frozen.is_some(),
@@ -1093,6 +1097,7 @@ impl App {
             "keys": keys,
             "issued_keys": issued,
             "brakes": brake_state,
+            "legal_hold": legal_hold,
         })
     }
 
@@ -1328,6 +1333,14 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/jackline/v1/admin/status", get(admin_status))
         .route("/jackline/v1/admin/audit", get(admin_audit))
         .route("/jackline/v1/admin/policy", get(admin_policy))
+        .route(
+            "/jackline/v1/admin/hold",
+            get(admin_hold_status).post(admin_hold_set),
+        )
+        .route(
+            "/jackline/v1/admin/hold/clear",
+            axum::routing::post(admin_hold_clear),
+        )
         .route(
             "/jackline/v1/admin/freeze",
             axum::routing::post(admin_freeze),
@@ -1721,6 +1734,88 @@ async fn admin_policy(
             "history": history,
         }))
         .into_response(),
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_hold_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = app.admin_authorized(&headers, AdminCapability::View).await {
+        return resp;
+    }
+    match app.journal.legal_hold() {
+        Ok(hold) => crate::json_response(json!({"legal_hold": hold})).into_response(),
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_hold_set(State(app): State<Arc<App>>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let identity = match app
+        .admin_authorized(&headers, AdminCapability::Operate)
+        .await
+    {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
+    let reason = match admin_reason(req, "").await {
+        Ok(r) if !r.is_empty() => r,
+        Ok(_) => {
+            return api_error(
+                Endpoint::Other,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_reason",
+                "Jackline gateway: send a non-empty legal hold reason.",
+                Value::Null,
+            )
+        }
+        Err(resp) => return resp,
+    };
+    let now = now_ms();
+    match app.journal.set_legal_hold(&reason, &identity.actor, now) {
+        Ok(hold) => {
+            app.record_admin_audit(&identity, "hold.set", Some("journal"), Some(&reason), now);
+            crate::json_response(json!({"legal_hold": hold})).into_response()
+        }
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_hold_clear(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let identity = match app
+        .admin_authorized(&headers, AdminCapability::Operate)
+        .await
+    {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
+    let now = now_ms();
+    match app.journal.clear_legal_hold() {
+        Ok(cleared) => {
+            app.record_admin_audit(&identity, "hold.clear", Some("journal"), None, now);
+            crate::json_response(json!({"cleared": cleared, "legal_hold": null})).into_response()
+        }
         Err(e) => api_error(
             Endpoint::Other,
             StatusCode::SERVICE_UNAVAILABLE,

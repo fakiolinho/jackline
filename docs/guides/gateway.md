@@ -925,6 +925,16 @@ jackline-gateway erase --run conv-77:3 --entries
 
 Set `JACKLINE_JOURNAL_KEY` (in the gateway's environment, and wherever you run `verify`) to sign each run's head, so removing a run's last calls, or rewriting them, needs the key. See the [journal format](../reference/journal-format.md#signing-run-heads-with-a-journal-key). The gateway applies retention every hour; `jackline-gateway prune` applies it now.
 
+**Legal hold.** Place a hold to suspend retention pruning (payload expiry and whole-run expiry) while an investigation or audit is open:
+
+```bash
+jackline-gateway hold set --config jackline.toml --reason "matter-42" --by alice
+jackline-gateway hold status --config jackline.toml --json
+jackline-gateway hold clear --config jackline.toml --by alice
+```
+
+The hold is stored in the journal itself, so every process and restart sees it; `prune` and the hourly retention task do nothing while it is active. The admin API also supports `GET /jackline/v1/admin/hold`, `POST /jackline/v1/admin/hold` (`{"reason": "..."}`, operator or admin) and `POST /jackline/v1/admin/hold/clear`; setting and clearing are recorded as `hold.set`/`hold.clear` admin audit entries and `GET /jackline/v1/admin/status` includes `legal_hold`. Explicit `erase` still requires its own request (holds are not a substitute for access control or WORM storage).
+
 The gateway writes the shared Jackline run journal format (format 1): each gateway call is a kernel `run_started`/`intent`/`result` entry with `effect_kind = "gateway_call"`. That means `jackline --journal gateway.db runs`, `show RUN` and `saves` (which counts gateway refusals and blocked tool findings) and the Python/TypeScript journal readers can inspect gateway runs; `policy simulate` skips gateway runs and reports how many it skipped. `jackline-gateway verify` checks the same chains, heads and signatures. Gateway-only tables (payloads, erasures, labels, approvals, controls) share the same SQLite file.
 
 Old `jackline-gateway-2` journals are refused by `serve` and `verify`. Move one to the shared format in a new file, without changing the original:
