@@ -287,6 +287,40 @@ reports the loaded dataset's `name`, `version` and `content_sha256` under
 rubric + judge experiment. Annotation promotion from `jackline annotations
 --promote` now emits the same versioned dataset envelope.
 
+## A/B variant comparison and rollout gates
+
+Compare eval reports from two prompt, model or policy variants and gate a
+candidate before rollout:
+
+```bash
+# control.json and candidate.json are `jackline eval --out` reports
+jackline --json rollout-gate control.json candidate.json \
+  --max-regressions 0 --min-delta 0.0 --min-cases 1 \
+  --label candidate-v2 --out rollout-report.json
+```
+
+```python
+comparison = jl.evals.compare_variants(control_report, {"candidate-v2": candidate_report})
+gate = jl.evals.rollout_gate(
+    control_report, candidate_report,
+    max_regressions=0, min_pass_rate_delta=0.0, min_cases=1, label="candidate-v2",
+)
+```
+
+`compare_variants` aligns cases by `id` and reports per-variant totals/pass
+rate, `delta_pass_rate`, improved (fail -> pass), regressions (pass -> fail),
+unchanged pass/fail, missing baseline cases, extra cases, per-case matrix and
+preserved dataset/judge metadata (`jackline-variant-comparison/1`). It is pure
+eval comparison: use `jackline playground`/`run.extract`/policy variants to
+create candidate runs, export reports, then compare.
+
+`rollout_gate` (`jackline-rollout-gate/1`) checks complete candidate coverage
+over the control cases and minimum case count, the regression budget
+(`--max-regressions`, default 0) and minimum pass-rate delta (`--min-delta`,
+default 0); it exits 0 only if all checks pass. Use `--out` to persist the JSON
+report for review. Missing cases fail the gate rather than silently shrinking
+the denominator.
+
 ## Turnkey CI/CD gate
 
 `jackline gate` combines the eval regression gate, optional judge calibration

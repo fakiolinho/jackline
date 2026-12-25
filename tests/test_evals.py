@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 import jackline as jl
 
 
@@ -562,3 +564,121 @@ async def test_ci_gate_combines_eval_calibration_and_policy_simulation(tmp_path)
         cwd=tmp_path,
     )
     assert res.returncode == 2 and "--min-kappa needs --calibrate" in res.stderr
+
+
+def test_variant_comparison_and_rollout_gate(tmp_path):
+    control = {
+        "name": "control-v1",
+        "dataset": {"name": "support", "version": "1", "content_sha256": "abc"},
+        "cases": [
+            {"id": "a", "run_id": "ra", "passed": True},
+            {"id": "b", "run_id": "rb", "passed": True},
+            {"id": "c", "run_id": "rc", "passed": False},
+            {"id": "d", "run_id": "rd", "passed": False},
+        ],
+    }
+    candidate = {
+        "name": "treatment-v2",
+        "dataset": {"name": "support", "version": "2", "content_sha256": "def"},
+        "cases": [
+            {"id": "a", "run_id": "ra2", "passed": True},
+            {"id": "b", "run_id": "rb2", "passed": False},
+            {"id": "c", "run_id": "rc2", "passed": True},
+            {"id": "d", "run_id": "rd2", "passed": False},
+        ],
+    }
+    partial = {
+        "name": "partial",
+        "cases": [
+            {"id": "a", "run_id": "ra3", "passed": False},
+            {"id": "b", "run_id": "rb3", "passed": True},
+            {"id": "e", "run_id": "re3", "passed": True},
+        ],
+    }
+    comparison = jl.evals.compare_variants(control, {"treatment": candidate, "partial": partial})
+    assert comparison["type"] == "jackline-variant-comparison/1"
+    assert comparison["baseline"]["passed"] == 2 and comparison["baseline"]["pass_rate"] == 0.5
+    treatment = comparison["variants"]["treatment"]
+    assert treatment["passed"] == 2 and treatment["pass_rate"] == 0.5 and treatment["delta_pass_rate"] == 0.0
+    assert treatment["improved"] == ["c"] and treatment["regressions"] == ["b"]
+    assert treatment["unchanged_passed"] == ["a"] and treatment["unchanged_failed"] == ["d"]
+    assert treatment["missing"] == [] and treatment["extra"] == []
+    assert treatment["dataset"]["version"] == "2"
+    part = comparison["variants"]["partial"]
+    assert part["missing"] == ["c", "d"] and part["extra"] == ["e"]
+    assert part["regressions"] == ["a"] and part["improved"] == []
+    by_id = {row["id"]: row for row in comparison["cases"]}
+    assert by_id["b"] == {"id": "b", "baseline": True, "variants": {"treatment": False, "partial": True}}
+    assert by_id["e"]["baseline"] is None
+
+    gate = jl.evals.rollout_gate(control, candidate)
+    assert gate["type"] == "jackline-rollout-gate/1" and gate["ok"] is False
+    checks = {c["name"]: c for c in gate["checks"]}
+    assert checks["cases"]["ok"] is True and checks["cases"]["control_cases"] == 4
+    assert checks["regressions"]["ok"] is False and checks["regressions"]["regressions"] == ["b"]
+    assert checks["pass_rate"]["ok"] is True and checks["pass_rate"]["delta"] == 0.0
+    allowed = jl.evals.rollout_gate(control, candidate, max_regressions=1, min_cases=4)
+    assert allowed["ok"] is True
+    strict = jl.evals.rollout_gate(control, candidate, max_regressions=1, min_pass_rate_delta=0.1)
+    assert strict["ok"] is False
+    assert next(c for c in strict["checks"] if c["name"] == "pass_rate")["ok"] is False
+    missing = jl.evals.rollout_gate(control, partial, max_regressions=1)
+    assert missing["ok"] is False
+    assert next(c for c in missing["checks"] if c["name"] == "cases")["missing"] == ["c", "d"]
+    with pytest.raises(ValueError):
+        jl.evals.rollout_gate(control, candidate, max_regressions=-1)
+    with pytest.raises(ValueError):
+        jl.evals.rollout_gate(control, candidate, min_cases=0)
+    with pytest.raises(ValueError):
+        jl.evals.compare_variants(control, {})
+
+    control_path = tmp_path / "control.json"
+    candidate_path = tmp_path / "candidate.json"
+    control_path.write_text(json.dumps(control))
+    candidate_path.write_text(json.dumps(candidate))
+    out = tmp_path / "gate.json"
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "jackline.cli",
+            "--json",
+            "rollout-gate",
+            str(control_path),
+            str(candidate_path),
+            "--label",
+            "v2",
+            "--max-regressions",
+            "0",
+            "--out",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 1, res.stdout + res.stderr
+    report = json.loads(res.stdout)
+    assert report["ok"] is False and report["label"] == "v2"
+    assert report["comparison"]["variants"]["v2"]["regressions"] == ["b"]
+    assert json.loads(out.read_text())["type"] == "jackline-rollout-gate/1"
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "jackline.cli",
+            "--json",
+            "rollout-gate",
+            str(control_path),
+            str(candidate_path),
+            "--max-regressions",
+            "1",
+            "--min-delta",
+            "0",
+            "--min-cases",
+            "4",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads(res.stdout)["ok"] is True

@@ -564,6 +564,24 @@ Override label vocabularies with `positive_labels=` / `negative_labels=`.
 CLI: `jackline eval ... --calibrate ANNOTATIONS.jsonl`. See
 [Judge calibration](../guides/evals.md#judge-calibration-against-sme-labels).
 
+### `jl.evals.compare_variants` / `rollout_gate`
+
+```python
+comparison = jl.evals.compare_variants(control, {"v2": candidate, "v3": other})
+gate = jl.evals.rollout_gate(
+    control, candidate, max_regressions=0, min_pass_rate_delta=0.0,
+    min_cases=1, label="v2",
+)
+```
+
+Aligns eval reports by case id and reports pass-rate deltas, improved/regressed
+cases, missing/extra cases and a per-case matrix
+(`jackline-variant-comparison/1`). `rollout_gate` adds coverage, regression-budget
+and pass-rate-delta checks (`jackline-rollout-gate/1`, `ok` boolean). CLI:
+`jackline rollout-gate CONTROL.json CANDIDATE.json [--max-regressions N]
+[--min-delta F] [--min-cases N] [--out REPORT.json]`. See
+[A/B variant comparison and rollout gates](../guides/evals.md#ab-variant-comparison-and-rollout-gates).
+
 ### `jl.integrations`
 
 Optional dependency-free instrumentation helpers:
