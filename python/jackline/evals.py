@@ -383,9 +383,15 @@ def llm_judge(
 
 def _call_judge(judge: Callable[..., Any], ctx: dict[str, Any]) -> tuple[bool, str]:
     try:
-        result = judge(ctx)
-    except TypeError:
-        result = judge(ctx["case"], ctx["result"])
+        try:
+            result = judge(ctx)
+        except TypeError as first:
+            # Support two-argument (case, result) judges; if that call also
+            # fails with TypeError, report the failure instead of crashing the eval.
+            try:
+                result = judge(ctx["case"], ctx["result"])
+            except TypeError:
+                raise first from None
     except Exception as exc:  # a broken judge fails the case with its error
         return False, f"{type(exc).__name__}: {exc}"
     if isinstance(result, tuple) and len(result) == 2:

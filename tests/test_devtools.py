@@ -697,3 +697,39 @@ def test_devtools_approvals_proxy_is_server_side_and_same_origin(tmp_path):
     finally:
         plain.shutdown()
         plain.server_close()
+
+
+def test_devtools_rejects_non_loopback_host_headers_and_cleartext_gateway_urls(tmp_path):
+    import socket
+
+    import pytest
+
+    from jackline.devtools import create_server
+
+    with pytest.raises(ValueError):
+        create_server(port=0, gateway_url="http://gateway.internal:8080")
+    server = create_server(journal=tmp_path / "runs.db", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+
+        def raw(host):
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+                request = f"GET /api/health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+                sock.sendall(request.encode())
+                chunks = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+            return b"".join(chunks)
+
+        # A DNS-rebinding page sends its own hostname as Host.
+        assert b"403" in raw("evil.example").split(b"\r\n", 1)[0]
+        assert b"403" in raw("localhost:1").split(b"\r\n", 1)[0]
+        assert b"200" in raw(f"127.0.0.1:{port}").split(b"\r\n", 1)[0]
+    finally:
+        server.shutdown()
+        server.server_close()

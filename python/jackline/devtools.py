@@ -8,29 +8,23 @@ Applications can embed the UI in a side drawer with an iframe or the supplied
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import signal
 import socket
 import threading
 import time
-from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, quote, unquote, urlparse
-from urllib.request import Request, urlopen
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None  # type: ignore[assignment]
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from . import annotations as _annotations
 from . import journal as _journal
 from . import postmortem as _postmortem
+from ._filelock import file_lock
 
 __all__ = ["create_server", "serve"]
 
@@ -57,9 +51,25 @@ def _normalize_gateway_url(gateway_url: str | None) -> str | None:
     value = gateway_url.strip().rstrip("/")
     if not value:
         return None
-    if not value.startswith(("http://", "https://")):
+    if any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError("--gateway-url must not contain whitespace or control characters")
+    parsed = urlsplit(value)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("--gateway-url must start with http:// or https://")
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise ValueError("--gateway-url must be a base URL without credentials, query or fragment")
+    if parsed.scheme == "http" and parsed.hostname.lower() not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(
+            "--gateway-url must use https:// for non-loopback hosts (the admin key is sent as a Bearer token)"
+        )
     return value
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Refuse redirects so the admin key is never forwarded to another origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
 
 
 def _load_spans(path: str | Path | None) -> list[dict[str, Any]]:
@@ -508,9 +518,53 @@ def _handler(
 ):
     class Handler(BaseHTTPRequestHandler):
         server_version = "JacklineDevtools/1"
+        # Bound idle/slow clients so a local straggler can't pin a thread forever.
+        timeout = 30
 
         def log_message(self, format: str, *args: Any) -> None:
             return
+
+        def _host_allowed(self) -> bool:
+            """Refuse requests whose Host isn't a loopback name on this server.
+
+            Binding to loopback alone doesn't stop DNS rebinding: a web page can
+            resolve its own hostname to 127.0.0.1 and send requests with that
+            Host. Requiring the Host the server was started under closes it.
+            """
+            raw = (self.headers.get("host") or "").strip().lower()
+            if not raw:
+                return False
+            if raw.startswith("["):
+                end = raw.find("]")
+                if end == -1:
+                    return False
+                name = raw[1:end]
+                rest = raw[end + 1 :]
+                if rest == "":
+                    port: int | None = None
+                elif rest.startswith(":") and rest[1:].isdigit():
+                    port = int(rest[1:])
+                else:
+                    return False
+            elif ":" in raw:
+                name, _, port_text = raw.rpartition(":")
+                if not port_text.isdigit():
+                    return False
+                port = int(port_text)
+            else:
+                name, port = raw, None
+            if name not in ("127.0.0.1", "localhost", "::1"):
+                return False
+            bound_port = int(self.server.server_address[1])
+            if port is None:
+                return bound_port == 80
+            return port == bound_port
+
+        def _reject_bad_host(self) -> bool:
+            if self._host_allowed():
+                return False
+            self._json({"error": "forbidden Host header; use a loopback address"}, 403)
+            return True
 
         def _send(self, status: int, body: bytes, content_type: str) -> None:
             self.send_response(status)
@@ -555,8 +609,9 @@ def _handler(
             if data is not None:
                 headers["Content-Type"] = "application/json"
             req = Request(f"{gateway_url}{path}", data=data, headers=headers, method=method)
+            opener = build_opener(_NoRedirect())
             try:
-                with urlopen(req, timeout=10) as resp:
+                with opener.open(req, timeout=10) as resp:
                     status, raw = resp.status, resp.read()
             except HTTPError as exc:
                 status, raw = exc.code, exc.read()
@@ -600,6 +655,8 @@ def _handler(
             self._json({"accepted": len(spans)}, 200)
 
         def do_POST(self) -> None:
+            if self._reject_bad_host():
+                return
             parsed = urlparse(self.path)
             if parsed.path in ("/v1/traces", "/api/otlp/traces", "/v1/logs"):
                 if not self._same_origin():
@@ -834,6 +891,8 @@ def _handler(
             self._json(record, 201)
 
         def do_GET(self) -> None:
+            if self._reject_bad_host():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             if path in ("/", "/index.html"):
@@ -1022,20 +1081,8 @@ def _registry_path() -> Path:
     return Path.home() / ".jackline" / "devtools.json"
 
 
-@contextlib.contextmanager
-def _registry_lock() -> Iterator[None]:
-    path = _registry_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_suffix(".lock")
-    fh = lock_path.open("a+", encoding="utf-8")
-    try:
-        if fcntl is not None:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        yield
-    finally:
-        if fcntl is not None:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        fh.close()
+def _registry_lock():
+    return file_lock(_registry_path().with_suffix(".lock"))
 
 
 def _empty_registry() -> dict[str, Any]:
@@ -1992,7 +2039,9 @@ function renderApprovals() {
     return;
   }
   if (data.error) { content.innerHTML = `<div class="empty error-text">${esc(data.error)}</div>`; return; }
-  const required = data.required_approvals || 1;
+  const requiredNum = Number(data.required_approvals ?? 1);
+  const required = Number.isFinite(requiredNum) && requiredNum > 0 ? Math.floor(requiredNum) : 1;
+  const requiredText = esc(String(required));
   const card = (a, pending) => {
     const votes = a.votes || [];
     const approved = votes.filter(v => v.decision === "approved").length;
@@ -2011,16 +2060,16 @@ function renderApprovals() {
         <div class="kv">id ${esc(a.id)} · run ${esc(a.run_id||"")} · scope ${esc(a.scope||"")} · requested ${fmtTime(a.requested_at_ms)} · expires ${fmtTime(a.expires_at_ms)}</div>
         <div style="padding:4px 0">${esc(a.reason || "")}</div>
         <div>${labels}</div>
-        ${pending ? `<div class="kv">Quorum: ${approved}/${required} approved · remaining ${remaining} · votes: ${voteText}</div>` : `<div class="kv">decided by ${esc(a.by || "—")} · ${esc(a.decision_reason || "")} · votes: ${voteText}</div>`}
+        ${pending ? `<div class="kv">Quorum: ${esc(String(approved))}/${requiredText} approved · remaining ${esc(String(remaining))} · votes: ${voteText}</div>` : `<div class="kv">decided by ${esc(a.by || "—")} · ${esc(a.decision_reason || "")} · votes: ${voteText}</div>`}
         <pre>${args}</pre>
         ${actions}
       </div></div>`;
   };
   const pending = data.pending || [];
   const recent = data.recent || [];
-  content.innerHTML = `<div class="card"><div class="card-head"><span>Pending approvals (${pending.length})</span><span class="pill">required approvals: ${required}</span></div><div class="spans"><div class="kv">Decisions are proxied server-side to the gateway admin API; the browser never sees the admin key.</div></div></div>
+  content.innerHTML = `<div class="card"><div class="card-head"><span>Pending approvals (${esc(String(pending.length))})</span><span class="pill">required approvals: ${requiredText}</span></div><div class="spans"><div class="kv">Decisions are proxied server-side to the gateway admin API; the browser never sees the admin key.</div></div></div>
     ${pending.map(a => card(a, true)).join("") || `<div class="empty">No pending approvals.</div>`}
-    <div class="card"><div class="card-head"><span>Recent approvals (${recent.length})</span></div><div class="spans"></div></div>
+    <div class="card"><div class="card-head"><span>Recent approvals (${esc(String(recent.length))})</span></div><div class="spans"></div></div>
     ${recent.map(a => card(a, false)).join("") || `<div class="empty">No recent approvals.</div>`}`;
   const decide = async (id, action) => {
     const reasonInput = document.getElementById(`apprReason-${id}`);

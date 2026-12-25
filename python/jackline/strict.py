@@ -32,7 +32,25 @@ from .errors import UnmediatedCall, UnmediatedCallWarning
 
 __all__ = ["UnmediatedCall", "UnmediatedCallWarning", "strict"]
 
-_MEDIATED: contextvars.ContextVar[bool] = contextvars.ContextVar("jackline_mediated_effect", default=False)
+
+class _EffectState:
+    """Mutable activity flag shared by tasks that inherit this context.
+
+    A plain ContextVar[bool] is copied into child tasks; a detached task
+    spawned during an effect would keep seeing ``True`` after the effect ends.
+    Sharing a mutable state object lets the effect deactivate every inherited
+    context when it exits.
+    """
+
+    __slots__ = ("active",)
+
+    def __init__(self) -> None:
+        self.active = True
+
+
+_MEDIATED: contextvars.ContextVar[_EffectState | None] = contextvars.ContextVar(
+    "jackline_mediated_effect", default=None
+)
 
 _lock = threading.RLock()
 _depth = 0
@@ -59,15 +77,18 @@ _orig_create_process = None
 @contextlib.contextmanager
 def mediated_effect() -> Iterator[None]:
     """Internal: mark the current async context as inside a mediated effect."""
-    token = _MEDIATED.set(True)
+    state = _EffectState()
+    token = _MEDIATED.set(state)
     try:
         yield
     finally:
+        state.active = False
         _MEDIATED.reset(token)
 
 
 def _check(what: str) -> None:
-    if _MEDIATED.get():
+    state = _MEDIATED.get()
+    if state is not None and state.active:
         return
     with _lock:
         refuse = _refuse > 0

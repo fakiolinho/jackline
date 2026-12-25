@@ -1189,6 +1189,13 @@ export class Run {
     const defs: Json[] = [];
     for (const cap of caps) {
       const name = cap.tool.name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+      const existing = byName.get(name);
+      if (existing !== undefined) {
+        throw new Error(
+          `tools ${JSON.stringify(existing.tool.name)} and ${JSON.stringify(cap.tool.name)} map to the same ` +
+            `model tool name ${JSON.stringify(name)}; rename one so the model can't call the wrong tool`,
+        );
+      }
       byName.set(name, cap);
       defs.push({
         name,

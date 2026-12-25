@@ -42,9 +42,12 @@ await jl.start(async (run, query: string) => {
 Each run records an `AGENT` root span and nested `LLM` and `TOOL` spans, plus
 any custom `CHAIN`/`RETRIEVER` spans you open. Payloads carry
 `input.value`/`output.value`/mime-type attributes; LLM spans carry
-`llm.system`, `llm.model_name` and `llm.token_count.*` metadata. Set
-`capturePayloads: false` or `JACKLINE_TRACE_PAYLOADS=0` to record span metadata
-without inputs/outputs.
+`llm.system`, `llm.model_name` and `llm.token_count.*` metadata. Explicit
+`configure()` captures payloads by default; environment-triggered tracing
+(`JACKLINE_TRACE_FILE` or OTLP env vars alone) records metadata only unless
+`JACKLINE_TRACE_PAYLOADS=1` is set explicitly. `capturePayloads: false` or
+`JACKLINE_TRACE_PAYLOADS=0` also omits inputs/outputs. Trace files are created
+owner-only (`0600`) because they can contain prompts and tool payloads.
 
 **Export to Phoenix/OTLP.** Pass `otlp_endpoint` / `otlpEndpoint` (or set
 `JACKLINE_TRACE_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or
@@ -185,6 +188,8 @@ jackline --journal gateway.db ui \
 ```
 
 The **Approvals** tab lists pending requests with tool, run/scope, reason, labels, arguments, quorum progress/votes and expiry, plus recent decisions. Approve/Deny buttons call the same-origin DevTools proxy (`POST /api/approvals/{id}/approve|deny`), which forwards to the gateway admin API with the server-side key; cross-origin writes are rejected. `GET /api/approvals` and `GET /api/approvals/{id}` proxy the list (filters `status`, `tool`, `scope`, `run`, `limit`) and detail endpoints. `/api/health` advertises `approvals: true`. Without `--gateway-url` the tab shows a disabled hint and the proxy returns 503 for writes.
+
+The DevTools server only accepts loopback `Host` headers (`127.0.0.1`, `localhost` or `::1` on its bound port), so a DNS-rebinding page can't reach it through its own hostname. `--gateway-url` must be `https://` for non-loopback hosts (plain `http://` is allowed only for loopback) and the approvals proxy never follows redirects, so the admin key isn't forwarded to another origin.
 
 ## Annotations
 

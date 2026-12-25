@@ -368,3 +368,38 @@ def test_strict_refuses_posix_module_process_aliases():
             assert posix.forkpty is fake_forkpty
         finally:
             posix.forkpty = original_forkpty
+
+
+async def test_a_detached_task_does_not_stay_mediated_after_the_effect_ends():
+    import asyncio
+    import socket
+
+    gate = asyncio.Event()
+    done = asyncio.Event()
+    tasks: list[asyncio.Task[None]] = []
+    caught: dict[str, BaseException] = {}
+
+    async def detached():
+        await gate.wait()
+        try:
+            socket.getaddrinfo("localhost", 80)
+        except BaseException as exc:
+            caught["error"] = exc
+        finally:
+            done.set()
+
+    @jl.tool(effect="read_only")
+    async def probe():
+        tasks.append(asyncio.create_task(detached()))
+        return "ok"
+
+    async def agent(run: jl.Run):
+        return run.reveal(await run.call(probe))
+
+    with jl.strict():
+        result = await jl.start(agent, journal=jl.journal.memory())
+        assert result.status == "completed", result.error
+        gate.set()
+        await done.wait()
+        await asyncio.gather(*tasks)
+    assert isinstance(caught.get("error"), jl.UnmediatedCall), caught

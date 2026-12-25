@@ -29,7 +29,7 @@ __all__ = ["Span", "configure", "disable", "flush", "recent", "reset", "span"]
 _lock = threading.Lock()
 _enabled = False
 _trace_path: Path | None = None
-_capture_payloads = True
+_capture_payloads = False
 _spans: deque[dict[str, Any]] = deque(maxlen=10_000)
 _otlp_endpoint: str | None = None
 _otlp_headers: dict[str, str] = {}
@@ -85,7 +85,7 @@ def reset() -> None:
     with _lock:
         _enabled = False
         _trace_path = None
-        _capture_payloads = True
+        _capture_payloads = False
         _otlp_endpoint = None
         _otlp_headers = {}
         while not _otlp_queue.empty():
@@ -152,8 +152,9 @@ def _sink_path() -> Path | None:
 
 
 def _payload_enabled() -> bool:
-    if os.environ.get("JACKLINE_TRACE_PAYLOADS", "1").lower() in ("0", "false", "no"):
-        return False
+    override = os.environ.get("JACKLINE_TRACE_PAYLOADS")
+    if override is not None:
+        return override.strip().lower() in ("1", "true", "yes", "on")
     return _capture_payloads
 
 
@@ -381,7 +382,10 @@ class Span:
             if path is not None:
                 try:
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    with path.open("a", encoding="utf-8") as fh:
+                    # Traces can hold prompts/tool payloads: create the file
+                    # owner-only (0600) instead of the umask default.
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    with os.fdopen(fd, "a", encoding="utf-8") as fh:
                         fh.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
                 except OSError:
                     pass

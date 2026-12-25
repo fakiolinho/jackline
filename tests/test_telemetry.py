@@ -128,3 +128,29 @@ async def test_telemetry_exports_otlp_protobuf_and_rich_attributes(tmp_path):
         server.shutdown()
         server.server_close()
         jl.telemetry.reset()
+
+
+async def test_env_triggered_tracing_omits_payloads_and_writes_owner_only_files(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    trace_file = tmp_path / "env-traces.jsonl"
+    monkeypatch.setenv("JACKLINE_TRACE_FILE", str(trace_file))
+    monkeypatch.delenv("JACKLINE_TRACE_PAYLOADS", raising=False)
+    jl.telemetry.reset()
+    try:
+
+        @jl.tool(effect="read_only")
+        def lookup(sku: str) -> dict[str, str]:
+            return {"sku": sku, "secret": "not recorded"}
+
+        async def agent(run: jl.Run):
+            return run.reveal(await run.call(lookup, sku="AB-1"))
+
+        result = await jl.start(agent, run_id="env-trace", journal=jl.journal.memory())
+        assert result.status == "completed", result.error
+        spans = [json.loads(line) for line in trace_file.read_text().splitlines()]
+        assert spans and all(s["input"] is None and s["output"] is None for s in spans)
+        assert stat.S_IMODE(os.stat(trace_file).st_mode) == 0o600
+    finally:
+        jl.telemetry.reset()

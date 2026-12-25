@@ -171,3 +171,24 @@ async def test_anthropic_tool_loop_passes_thinking_back_and_sends_text_tool_resu
     block = tool_results["content"][0]
     assert block["tool_use_id"] == "toolu_1" and isinstance(block["content"], str)
     assert json.loads(block["content"])[0].startswith("To rotate a key")
+
+
+async def test_agent_refuses_tools_whose_sanitized_names_collide():
+    @jl.tool(name="a.b", effect="read_only")
+    def first():
+        return "first"
+
+    @jl.tool(name="a/b", effect="read_only")
+    def second():
+        return "second"
+
+    model = jl.mock.model(["never reached"])
+
+    async def agent(run: jl.Run):
+        return await run.agent(model, "hi", tools=[first, second])
+
+    result = await jl.start(agent, journal=jl.journal.memory())
+    assert result.status == "failed"
+    assert isinstance(result.error, ValueError)
+    assert "same model tool name" in str(result.error)
+    assert model.calls == []
