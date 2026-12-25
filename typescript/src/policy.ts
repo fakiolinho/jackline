@@ -15,7 +15,7 @@ export type Readers = { kind: "public" } | { kind: "only"; principals: string[] 
 
 /** A value's label, as the kernel reports it. */
 export interface Label {
-  integrity: "trusted" | "untrusted";
+  integrity: "trusted" | "untrusted" | "untrusted_typed";
   readers: Readers;
   tags: string[];
   sources: string[];
@@ -33,13 +33,17 @@ export const readers = {
 };
 
 interface KernelLabel {
-  integrity: "trusted" | "untrusted";
+  integrity: "trusted" | "untrusted" | "untrusted_typed";
   readers: Readers;
   tags: string[];
   sources: string[];
 }
 
-function label(integrity: "trusted" | "untrusted", readers_: Readers, tags: Iterable<string>): KernelLabel {
+function label(
+  integrity: "trusted" | "untrusted" | "untrusted_typed",
+  readers_: Readers,
+  tags: Iterable<string>,
+): KernelLabel {
   return { integrity, readers: readers_, tags: [...new Set(tags)].sort(), sources: [] };
 }
 
@@ -108,17 +112,20 @@ export type Rule = Record<string, unknown> & { rule: string };
  * arguments must come from trusted data instead.
  *
  * `otherwise: "approve"` asks a human instead of refusing. Tool names may use
- * `*` wildcards.
+ * `*` wildcards. `allowUntrustedTyped: true` also accepts fields from
+ * quarantined extraction (`run.extract`) labelled `untrusted_typed`; raw
+ * `untrusted` data is still refused.
  */
 export function requiresTrusted(
   tools: string | string[],
-  options: { args?: string[]; otherwise?: "refuse" | "approve" } = {},
+  options: { args?: string[]; otherwise?: "refuse" | "approve"; allowUntrustedTyped?: boolean } = {},
 ): Rule {
   return {
     rule: "requires_trusted",
     tools: typeof tools === "string" ? [tools] : [...tools],
     args: options.args ?? null,
     otherwise: options.otherwise ?? "refuse",
+    ...(options.allowUntrustedTyped ? { allow_untrusted_typed: true } : {}),
   };
 }
 

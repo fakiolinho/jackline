@@ -29,6 +29,7 @@ Every entry point returns a `RunResult`: `{ value, status, runId, error, spent, 
 |---|---|
 | `run.call(tool, args)` | Call a tool (or a capability) with one arguments object. Returns a `Handle`. |
 | `run.llm(model, messages, options?)` | Call a model. Returns a handle to `{ text, stop_reason, model, usage, content, tool_calls, raw }`. `options.output` is a JSON Schema for structured output; the handle then points at the parsed value. |
+| `run.extract(model, text, schema, options?)` | Quarantined extraction (W6): a tool-less call with the untrusted text in `<untrusted>`, validated against `schema`. Constrained fields get `untrusted_typed`; free text stays `untrusted`. `options` are model options (tools and `output_schema` are ignored). |
 | `run.agent(model, prompt, { tools, maxSteps, system })` | A tool-using loop. Model-proposed calls carry the label of what the model read. |
 | `run.gather([...])` | Wait for concurrent work with stable call identities (below). |
 | `run.spawn(budget, [{ grants },] async (child) => ...)` | A sub-run with a budget carved from this one. It ends when the function settles; unused budget comes back. |
@@ -42,6 +43,26 @@ Every entry point returns a `RunResult`: `{ value, status, runId, error, spent, 
 ### Handles
 
 LLM and tool results come back as handles: opaque references to values the kernel holds with their labels. Pass them into prompts and tool arguments as they are; their labels travel with them. Take parts with `handle.x`, `handle["x"]`, `handle[0]` or `handle.field("x")`; read them with `run.reveal(handle)`. Using a handle as a string or number (`${handle}`, `handle + 1`, `JSON.stringify(handle)`, spreading it) throws `HandleMisuse`. `handle.label` is its label.
+
+### Quarantined extraction
+
+```ts
+const product = await run.extract(model, page, {
+  type: "object",
+  properties: {
+    sku: { type: "string", pattern: "[A-Z]{2}-\\d{3}" },
+    price: { type: "number", minimum: 0, maximum: 1000 },
+    in_stock: { type: "boolean" },
+    description: { type: "string" },
+  },
+  required: ["sku", "price", "in_stock"],
+});
+product.field("sku").label.integrity;         // "untrusted_typed"
+product.field("description").label.integrity; // "untrusted"
+await run.call(addToCart, { sku: product.field("sku") });
+```
+
+Use `jl.requiresTrusted("add_to_cart", { args: ["sku"], allowUntrustedTyped: true })` to accept typed fields; raw `untrusted` is still refused. Invalid output fails with `EffectFailed`; readers and tags from the input are preserved on every field.
 
 ### Call identity and `run.gather`
 
@@ -292,9 +313,9 @@ Deliberate differences in the TypeScript host, beyond camelCase names:
 7. **Deadlines.** JavaScript can't cancel a promise. A call still running at the deadline is abandoned: the agent gets `DeadlineExceeded` straight away, and the tool's `ctx.signal` is aborted so it can stop. A tool's own `TimeoutError` is an `EffectFailed`, never mistaken for the deadline (Python has this fix since 0.1.0-alpha.1).
 8. **Handles** are proxies. `if (handle)` can't be intercepted (objects are always truthy), so it doesn't throw `HandleMisuse` as Python's `bool(handle)` does. The property names `field`, `label` and `then` are taken: read data fields with those names through `handle.field("label")`.
 9. **Numbers** follow the rule above; `30.0` is an integer.
-10. **Structured output** takes a JSON Schema (`output`) instead of a pydantic model. Jackline checks the answer against a common subset of JSON Schema; pass `validate` (for example a zod schema's `parse`) for more.
+10. **Structured output** takes a JSON Schema (`output`) instead of a pydantic model. Jackline checks the answer against a common subset of JSON Schema; pass `validate` (for example a zod schema's `parse`) for more. `run.extract` also takes a JSON Schema; its validator (shared with the gateway and Python) additionally checks numeric bounds, lengths, whole-string patterns and local `$ref`s.
 11. **`EffectFailed.message`** is the full text (`TypeError at root#2: ...`); the failure's own message is `detail` (Python's `message`).
-12. **Options objects** replace keyword arguments: `jl.approve({ by })`, `jl.deny({ reason, by })`, `jl.requiresTrusted(tools, { args, otherwise })`, `jl.noFlow(tags, { into, destination })`, `jl.fields(perField, { default })`, `jl.trusted({ readers, tags, independentOfArgs })`, `run.endorse(handle, { reason, check, args })`, `run.declassify(handle, { to, reason })`, `cap.narrow({ maxCalls, args, expiresInSeconds })`, and budgets as plain objects (`{ usd, minutes, contextTokens, approvalTtlSeconds, ... }`).
+12. **Options objects** replace keyword arguments: `jl.approve({ by })`, `jl.deny({ reason, by })`, `jl.requiresTrusted(tools, { args, otherwise, allowUntrustedTyped })`, `jl.noFlow(tags, { into, destination })`, `jl.fields(perField, { default })`, `jl.trusted({ readers, tags, independentOfArgs })`, `run.endorse(handle, { reason, check, args })`, `run.declassify(handle, { to, reason })`, `cap.narrow({ maxCalls, args, expiresInSeconds })`, and budgets as plain objects (`{ usd, minutes, contextTokens, approvalTtlSeconds, ... }`).
 13. **Results in camelCase:** `result.runId`, `result.inDoubt` (`idempotencyKey`), `spent` and `remaining` (`inputTokens`, ...), `ApprovalRequest` (`argLabels`, `callLabel`, `expiresAt` in milliseconds). Journal entries and model results keep the shared format's snake_case keys (`stop_reason`, `tool_calls`, `effect_id`).
 14. **Models.** `costRequest` may return a value or a promise, and `costRequest` and `usage` use camelCase objects. The mock model throws a plain `Error` when it runs out of responses.
 15. **Policies** export and load as JSON only; there's no YAML reader.

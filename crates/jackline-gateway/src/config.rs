@@ -155,6 +155,18 @@ struct RawConfig {
     otel: OtelConfig,
     #[serde(default)]
     delegation: Option<DelegationConfig>,
+    #[serde(default)]
+    extract: Option<ExtractConfig>,
+}
+
+/// The `[extract]` section: the tool-less model used by
+/// `POST /jackline/v1/extract` (W6). It uses the `[upstream]` base URL and key.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractConfig {
+    pub model: String,
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
 }
 
 /// The `[approvals]` section: the webhook asked to approve tool calls whose
@@ -947,6 +959,7 @@ pub struct Config {
     pub alerts: AlertsConfig,
     pub otel: OtelConfig,
     pub delegation: Option<DelegationConfig>,
+    pub extract: Option<ExtractConfig>,
     /// Semantic fingerprint of the safety-relevant configuration. Stable across
     /// comments, TOML ordering and operational settings such as listen/journal.
     pub policy_version: String,
@@ -1105,6 +1118,14 @@ impl Config {
         }
         if raw.tripwires.window_seconds == 0 {
             bail!("tripwires.window_seconds must be at least 1");
+        }
+        if let Some(ex) = &raw.extract {
+            if ex.model.trim().is_empty() {
+                bail!("extract.model must not be empty");
+            }
+            if ex.max_output_tokens == Some(0) {
+                bail!("extract.max_output_tokens must be at least 1");
+            }
         }
         if raw.approvals.required_approvals == 0 {
             bail!("approvals.required_approvals must be at least 1");
@@ -1287,6 +1308,7 @@ impl Config {
             alerts: raw.alerts,
             otel: raw.otel,
             delegation: raw.delegation,
+            extract: raw.extract,
         })
     }
 }

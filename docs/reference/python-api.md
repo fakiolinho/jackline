@@ -225,6 +225,30 @@ reply = await run.llm(model, [jl.system("Be brief."), jl.user(ticket.body)], max
 text = run.reveal(reply.text)
 ```
 
+#### `run.extract`
+
+```python
+async def extract(self, model: Model, text: str | Handle, schema: type | dict[str, Any], **options: Any) -> Handle
+```
+
+Quarantined extraction (W6): calls a model with **no tools** and the untrusted `text` wrapped in `<untrusted>`, asks for JSON matching `schema` (a JSON Schema dict or a Pydantic model class), and validates the reply. Returns a handle to the validated object. Constrained fields (booleans, numbers with both a minimum and maximum, enums/consts, and strings with a whole-string `pattern`) get `integrity="untrusted_typed"`; free-text fields stay `"untrusted"`. Readers and tags from the input travel with every field, and the whole object is `untrusted_typed` only when every declared field is typed.
+
+The model request never includes tools or tool choices, even if passed in `**options`. Invalid model output fails the call with `EffectFailed` (and is recorded as failed, not returned). The gateway counterpart journals metadata only, never the input text. Replay reuses the recorded labels.
+
+```python
+product = await run.extract(model, page, Product)          # Pydantic model, or a JSON Schema dict
+sku = product.field("sku")                                 # label: untrusted_typed
+await run.call(add_to_cart, sku=sku)                       # policy opts in below
+```
+
+Enable typed fields with `requires_trusted(..., allow_untrusted_typed=True)`; raw `untrusted` is still refused.
+
+```python
+policy = jl.Policy([jl.requires_trusted("add_to_cart", args=["sku"], allow_untrusted_typed=True)])
+```
+
+**Raises** `EffectFailed` (model error or invalid output), `BudgetExceeded`, `NoPrice`, `ContextTooLarge`, `OversizedInput`, `DeadlineExceeded`, `TypeError` (bad `text` or schema argument).
+
 #### `run.call`
 
 ```python
@@ -644,7 +668,7 @@ A label, as returned by `handle.label` and `run.context_label`:
 
 | Key | Values |
 |---|---|
-| `integrity` | `"trusted"` or `"untrusted"`. |
+| `integrity` | `"trusted"`, `"untrusted_typed"` or `"untrusted"`. `untrusted_typed` is a constrained field returned by `run.extract`; `requires_trusted` refuses it unless the policy sets `allow_untrusted_typed=True`. |
 | `readers` | `{"kind": "public"}` or `{"kind": "only", "principals": [...]}`; an empty list means private. |
 | `tags` | Sorted list of strings, for example `["secret:payroll"]`. |
 | `sources` | Which effects the value came from, like `"read_email@root#1"`. At most 8 are kept. |
@@ -832,7 +856,7 @@ A list of rules, checked by the kernel on every tool call. Every rule is evaluat
 
 | Builder | Signature |
 |---|---|
-| `jl.requires_trusted` | `requires_trusted(*tools: str, args: list[str] \| None = None, otherwise: Literal["refuse", "approve"] = "refuse") -> dict` |
+| `jl.requires_trusted` | `requires_trusted(*tools: str, args: list[str] \| None = None, otherwise: Literal["refuse", "approve"] = "refuse", allow_untrusted_typed: bool = False) -> dict` |
 | `jl.no_flow` | `no_flow(tags: str, into: list[str], destination: str \| None = None) -> dict` |
 | `jl.approve_if_untrusted` | `approve_if_untrusted(*tools: str) -> dict` |
 
@@ -842,6 +866,7 @@ Exact semantics, edge cases and the refusals each produces are in the [policy ru
 policy = jl.Policy([
     jl.requires_trusted("issue_refund", otherwise="approve"),
     jl.requires_trusted("issue_refund", args=["amount", "order_id"]),
+    jl.requires_trusted("add_to_cart", args=["sku"], allow_untrusted_typed=True),
     jl.no_flow("secret:*", into=["send_email.body"], destination="to"),
     jl.approve_if_untrusted("send_*"),
 ])

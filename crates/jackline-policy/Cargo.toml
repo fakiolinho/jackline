@@ -11,6 +11,7 @@ description = "Capabilities, labels and data-flow rules for AI agent tool calls.
 readme = "README.md"
 
 [dependencies]
+regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 

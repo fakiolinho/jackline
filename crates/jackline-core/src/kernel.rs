@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use jackline_budget::{AccountId, CostVector, Ledger, LedgerError, ReservationId};
 use jackline_policy::{
-    glob, CallView, Constraint, Decision, Finding, Label, LabelSpec, Policy, Readers, ValueLabels,
+    glob, CallView, Constraint, Decision, ExtractionSchema, Finding, Integrity, Label, LabelSpec,
+    Policy, Readers, ValueLabels,
 };
 use serde_json::{json, Value};
 
@@ -195,6 +196,8 @@ pub enum KernelError {
     /// unknown field, a changed kind, or removed last entries.
     #[error("the journal was edited: {0}")]
     Tampered(String),
+    #[error("invalid extraction schema: {0}")]
+    InvalidExtraction(String),
     #[error(transparent)]
     Store(StoreError),
 }
@@ -259,6 +262,11 @@ pub struct EffectRequest {
     pub capability: Option<u32>,
     /// For tool calls: what the tool declares about its output.
     pub output_label: Option<LabelSpec>,
+    /// For quarantined extraction (`effect_kind == "extract"`): the JSON schema
+    /// the tool-less model's reply must match. The kernel labels each top-level
+    /// field `untrusted_typed` or `untrusted` from this schema after validating
+    /// the result.
+    pub extract_schema: Option<Value>,
     /// For tools with a manifest (MCP): the digest of its current manifest.
     pub manifest_digest: Option<String>,
     /// The host asked for a human's approval regardless of policy (spec G5).
@@ -285,6 +293,7 @@ impl EffectRequest {
             arg_sources: BTreeMap::new(),
             capability: None,
             output_label: None,
+            extract_schema: None,
             manifest_digest: None,
             host_approval: false,
             proposed_by: None,
@@ -565,6 +574,7 @@ struct Pending {
     /// The label every result of this call starts from (context joined with inputs).
     flow_label: Label,
     output_label: Option<LabelSpec>,
+    extract_schema: Option<Value>,
 }
 
 struct StoredValue {
@@ -1390,7 +1400,7 @@ impl Kernel {
             }
             arg_labels = args;
         }
-        if req.effect_kind == "llm" {
+        if matches!(req.effect_kind.as_str(), "llm" | "extract") {
             for r in &req.inputs {
                 let v = run.values.get(r.value_id as usize).ok_or_else(|| {
                     refusal("budget", format!("value {} doesn't exist", r.value_id))
@@ -1406,6 +1416,11 @@ impl Kernel {
                     ));
                 }
                 flow = flow.join(&v.labels.of(r.field.as_deref()));
+            }
+            if req.effect_kind == "extract" {
+                // Quarantined extraction always starts from outside text and
+                // never widens who may read the result.
+                flow = flow.join(&Label::untrusted_private());
             }
             if let Some(max) = settings.max_call_input_tokens {
                 if req.cost.input_tokens > max {
@@ -1458,6 +1473,11 @@ impl Kernel {
         let effect_id = run.next_effect_id;
         run.next_effect_id += 1;
         let key = idempotency_key(run_id, &identity);
+        let extract_schema = if req.effect_kind == "extract" {
+            req.extract_schema.clone()
+        } else {
+            None
+        };
         let entry = Entry::Intent {
             effect_id,
             identity: identity.clone(),
@@ -1492,6 +1512,7 @@ impl Kernel {
                 source: format!("{}@{identity}", req.target),
                 flow_label,
                 output_label: req.output_label,
+                extract_schema,
             },
         );
         Ok(Proposal::Allowed {
@@ -1731,6 +1752,12 @@ impl Kernel {
         let store = self.store.clone();
         let run = self.run_mut(run_id)?;
         run.settings(req.account)?;
+        if req.effect_kind == "extract" {
+            let schema = req.extract_schema.as_ref().ok_or_else(|| {
+                KernelError::InvalidExtraction("`extract` needs a JSON schema".into())
+            })?;
+            ExtractionSchema::new(schema).map_err(KernelError::InvalidExtraction)?;
+        }
         let identity = run.next_identity(&req.task_path);
         let digest = effect_digest(&req.effect_kind, &req.target, &req.args);
         if run.mode == Mode::Live {
@@ -2164,6 +2191,49 @@ impl Kernel {
                     declared
                 } else {
                     declared.cap_integrity(&p.flow_label)
+                }
+            }
+            "extract" => {
+                let out = p.flow_label.join(&Label::untrusted_private());
+                let schema = p
+                    .extract_schema
+                    .as_ref()
+                    .and_then(|s| ExtractionSchema::new(s).ok());
+                let valid = matches!(
+                    &outcome,
+                    Outcome::Ok { value } if schema.as_ref().is_some_and(|s| s.validate(value).is_ok())
+                );
+                match (schema, valid) {
+                    (Some(schema), true) => {
+                        let mut fields = BTreeMap::new();
+                        let mut all_typed = true;
+                        for (name, integrity) in schema.field_integrities() {
+                            if *integrity != Integrity::UntrustedTyped {
+                                all_typed = false;
+                            }
+                            fields.insert(
+                                name.clone(),
+                                Label {
+                                    integrity: *integrity,
+                                    ..out.clone()
+                                },
+                            );
+                        }
+                        let base_integrity = if all_typed {
+                            Integrity::UntrustedTyped
+                        } else {
+                            Integrity::Untrusted
+                        };
+                        ValueLabels {
+                            base: Label {
+                                integrity: base_integrity,
+                                ..out
+                            },
+                            fields,
+                        }
+                    }
+                    // An invalid extraction gets no typed fields.
+                    _ => ValueLabels::uniform(out),
                 }
             }
             _ => ValueLabels::uniform(p.flow_label),

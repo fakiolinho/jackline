@@ -40,6 +40,7 @@ pub mod egress;
 pub mod estimate;
 pub mod eventstream;
 pub mod evidence;
+pub mod extract;
 pub mod federation;
 pub mod journal;
 pub mod metrics;

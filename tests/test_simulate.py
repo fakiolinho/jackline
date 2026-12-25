@@ -107,6 +107,25 @@ def test_no_flow_allows_the_named_reader():
     assert out["candidate"]["allow"] == 1
 
 
+def test_typed_extraction_label_needs_the_explicit_opt_in():
+    typed = {
+        "integrity": "untrusted_typed",
+        "readers": {"kind": "only", "principals": []},
+        "tags": [],
+        "sources": ["mock:extract@root#1"],
+    }
+    call = intent("add_to_cart", typed)
+    strict = simulate_runs(jl.Policy([jl.requires_trusted("add_to_cart")]), [run(call)])
+    assert strict["candidate"]["refuse"] == 1
+    opt_in_policy = jl.requires_trusted("add_to_cart", allow_untrusted_typed=True)
+    opt_in = simulate_runs(jl.Policy([opt_in_policy]), [run(call)])
+    assert opt_in["candidate"]["allow"] == 1
+    assert (
+        "allow_untrusted_typed"
+        in simulate_runs(jl.Policy([opt_in_policy]), [run(intent("add_to_cart", UNTRUSTED))])["top_reasons"][0]["rule"]
+    )
+
+
 def test_glob_language_matches_the_kernel():
     assert _glob("send_*.*", "send_email.body")
     assert _glob("mcp:github/*", "mcp:github/create_issue")

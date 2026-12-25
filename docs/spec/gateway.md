@@ -156,7 +156,7 @@ args.amount = { at_most = 100 }
 2. A call whose arguments break a constraint is blocked.
 3. Each tool result in the context gets its tool's `output_label`. The client may also label a message through `X-Jackline-Label` metadata.
 4. The context label is the join of every label present.
-5. A tool marked `requires_trusted` is blocked while the context carries `untrusted`, unless the client endorsed that data (`POST /jackline/v1/endorse` with the call IDs).
+5. A tool marked `requires_trusted` is blocked while the context carries `untrusted`, unless the client endorsed that data (`POST /jackline/v1/endorse` with the call IDs); a tool that sets `allow_untrusted_typed = true` also accepts `untrusted_typed` extraction fields while still refusing `untrusted`.
 6. `no_flow = [["secret:*", "send_email"]]` blocks a call while a matching label is in the context.
 
 **Blocking a streamed call.** The buffered tool call isn't released. In its place the gateway sends a refusal: a text item, or a synthetic tool result the client can see (configurable). The rule that fired is journaled.
@@ -205,6 +205,8 @@ The CaMeL idea that fits a gateway is a quarantined model.
 3. A model with no tools returns typed fields.
 4. Fields of constrained types get a weaker label, `untrusted_typed`: enums, numbers in a range, IDs matching a pattern, and booleans.
 5. A policy may allow `untrusted_typed` where it forbids `untrusted`. Free-text fields stay `untrusted`.
+
+**Status:** implemented in the gateway (`POST /jackline/v1/extract`, `[extract]`, `requires_trusted ... allow_untrusted_typed = true`) and in the Python and TypeScript libraries (`run.extract`, `requires_trusted(..., allow_untrusted_typed=True)`). The utility target below hasn't been measured yet.
 
 For example, an agent reads a product page, which is untrusted. Extraction returns `{price: 12.90, in_stock: true, sku: "AB-123"}`. `add_to_cart(sku)` is then allowed, because the SKU is typed and validated. A paragraph of the description isn't.
 
@@ -283,6 +285,7 @@ The preview (`crates/jackline-gateway`) covers:
 - **Gemini:** `generateContent` and `streamGenerateContent` to a `[gemini]` upstream: priced from `usageMetadata`, capped by `generationConfig.maxOutputTokens`, `functionCall` parts through the tool gate, labels from `functionResponse` parts, refusals in Google's error shape. Interactions `/v1beta/interactions` (JSON and SSE) is routed to the same upstream: model from the body, usage from `total_*` counts (thoughts as output), capped by `generation_config.max_output_tokens`, `function_call` steps through the tool gate with `model_output` refusals, labels from `function_call`/`function_result` by `call_id`, and the error-list/message refusal shapes.
 - **Amazon Bedrock Converse:** `/model/{modelId}/converse` and `/converse-stream` to a `[bedrock]` upstream, with gateway keys as bearer tokens or AWS access-key ids, gateway-side SigV4 signing, usage metering, `inferenceConfig.maxTokens` caps and `toolUse` checks in JSON and AWS event-stream framing. `InvokeModel`/`InvokeModelWithResponseStream` are not routed yet.
 - **Observability:** `[otel]` exports one OTLP/HTTP JSON span and structured log records per call (same trace per run, tool-call events with rule/blocked/approval fields, latency/cost/verdict attributes) to `/v1/traces` and `/v1/logs`. `jackline-gateway report --run RUN` is a per-run log reader with a timeline of model calls, tool calls, approvals, latency and an attention list for dangers; `--json` returns the same data. Per-tool latency is the observed release-to-next-request roundtrip because tools run in the agent process.
+- **W6:** `POST /jackline/v1/extract` with an `[extract]` tool-less model, schema-validated fields, `untrusted_typed` labels for constrained fields, sticky run labels, budget settlement, journal metadata and policy opt-in; the libraries have the matching `run.extract` effect.
 - **W7:** `jackline-gateway replay` serves runs recorded in `full` mode, from the journal or from `export`ed JSONL fixtures, matched by run and position; a differing request gets 409 with the first difference as a JSON path.
 
 Measured against a fake provider (see [Latency](../guides/gateway.md#latency)): at 200 calls a second, the gateway's own time before forwarding is under 0.1 ms at p95 with budgets in memory and about 1.6 ms with Redis; end to end it adds 2–3 ms at p95 in memory and 3–5 ms with Redis.

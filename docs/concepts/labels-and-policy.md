@@ -47,7 +47,7 @@ Every value Jackline holds has a label with four parts:
 
 | Part | Values | Meaning |
 |---|---|---|
-| `integrity` | `trusted`, `untrusted` | Whether the agent may act on it. |
+| `integrity` | `trusted`, `untrusted_typed`, `untrusted` | Whether the agent may act on it. `untrusted_typed` is schema-constrained data from quarantined extraction; policies allow it only when they opt in. |
 | `readers` | `public`, or a set of principals | Who may receive it. `jl.readers.private` is the empty set. |
 | `tags` | strings such as `secret:payroll` | Categories your policy can refer to. |
 | `sources` | call identities such as `read_email@root#0` | Where it came from, for explanations and approvals. |
@@ -81,6 +81,8 @@ def read_payroll() -> dict: ...
 ```
 
 Undeclared tools are untrusted and private: the safe default. Declarations are trusted configuration. If you declare a tool trusted when it returns text from the outside world, Jackline can't detect it, and the protection is void for that tool. Per-field labels apply to top-level fields; deeper paths inherit their top-level field's label.
+
+Quarantined extraction (`run.extract(model, text, schema)`) produces one value with per-field labels: fields of constrained types (booleans, bounded numbers, enums and whole-string patterns) get `untrusted_typed`, while free-text fields stay `untrusted`. Readers and tags from the input travel to every field. The whole value's integrity is `untrusted_typed` only when every declared field is typed, otherwise `untrusted`.
 
 The agent's own arguments, and the constants in your code, start out trusted: they come from you.
 
@@ -176,6 +178,7 @@ policy = jl.Policy([
     jl.requires_trusted("issue_refund"),                               # call label must be trusted
     jl.requires_trusted("issue_refund", args=["order_id", "amount"]),  # these args must be trusted
     jl.requires_trusted("delete_*", otherwise="approve"),              # ask a human instead of refusing
+    jl.requires_trusted("add_to_cart", args=["sku"], allow_untrusted_typed=True),  # accept typed extraction
     jl.no_flow("secret:*", into=["send_email.body"], destination="to"),
     jl.approve_if_untrusted("send_*"),
 ])
@@ -184,8 +187,8 @@ result = await jl.start(agent, policy=policy)
 
 | Rule | Checks | When it fires |
 |---|---|---|
-| `requires_trusted(*tools)` | The call label. | The decision to call was made in an untrusted context. Refuses, or asks for approval with `otherwise="approve"`. |
-| `requires_trusted(*tools, args=[...])` | The labels of the named arguments. | One of them is untrusted. Refuses, or asks with `otherwise="approve"`. |
+| `requires_trusted(*tools)` | The call label. | The decision to call was made in an untrusted context (or `untrusted_typed`, unless `allow_untrusted_typed=True`). Refuses, or asks for approval with `otherwise="approve"`. |
+| `requires_trusted(*tools, args=[...])` | The labels of the named arguments. | One of them is untrusted (or `untrusted_typed`, unless `allow_untrusted_typed=True`). Refuses, or asks with `otherwise="approve"`. |
 | `no_flow(tags, into=["tool.arg"], destination="arg")` | The tags of the named arguments. | A value with a matching tag flows into that argument, unless the value of the `destination` argument is one of the value's readers. Refuses. |
 | `approve_if_untrusted(*tools)` | The call label. | The call is made in an untrusted context. Asks for approval. |
 

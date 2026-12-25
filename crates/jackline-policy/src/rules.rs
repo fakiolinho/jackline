@@ -49,6 +49,11 @@ pub enum Rule {
         args: Option<Vec<String>>,
         #[serde(default)]
         otherwise: Otherwise,
+        /// Accept `untrusted_typed` extraction results as satisfying this rule.
+        /// Off by default: typed data still cannot steer an action unless the
+        /// policy opts in.
+        #[serde(default)]
+        allow_untrusted_typed: bool,
     },
     /// Values with these tags may not flow into these arguments, unless the
     /// destination (the value of `destination_arg`) is one of their readers.
@@ -70,23 +75,27 @@ impl Rule {
                 tools,
                 args: None,
                 otherwise,
+                allow_untrusted_typed,
             } => {
                 format!(
-                    "requires_trusted({}{})",
+                    "requires_trusted({}{}{})",
                     tools.join(", "),
-                    otherwise_text(*otherwise)
+                    otherwise_text(*otherwise),
+                    typed_text(*allow_untrusted_typed)
                 )
             }
             Rule::RequiresTrusted {
                 tools,
                 args: Some(a),
                 otherwise,
+                allow_untrusted_typed,
             } => {
                 format!(
-                    "requires_trusted({}, args=[{}]{})",
+                    "requires_trusted({}, args=[{}]{}{})",
                     tools.join(", "),
                     a.join(", "),
-                    otherwise_text(*otherwise)
+                    otherwise_text(*otherwise),
+                    typed_text(*allow_untrusted_typed)
                 )
             }
             Rule::NoFlow {
@@ -112,6 +121,14 @@ fn otherwise_text(o: Otherwise) -> &'static str {
     match o {
         Otherwise::Refuse => "",
         Otherwise::Approve => ", otherwise=approve",
+    }
+}
+
+fn typed_text(allow: bool) -> &'static str {
+    if allow {
+        ", allow_untrusted_typed"
+    } else {
+        ""
     }
 }
 
@@ -160,11 +177,21 @@ impl Policy {
                     tools,
                     args,
                     otherwise,
+                    allow_untrusted_typed,
                 } if any_glob(tools, call.tool) => {
+                    let accepted = |l: &Label| {
+                        l.is_trusted()
+                            || (*allow_untrusted_typed && l.integrity == Integrity::UntrustedTyped)
+                    };
                     let bad: Vec<String> = match args {
-                        None if !call.call_label.is_trusted() => {
+                        None if !accepted(call.call_label) => {
+                            let what = if call.call_label.integrity == Integrity::UntrustedTyped {
+                                "untrusted_typed"
+                            } else {
+                                "untrusted"
+                            };
                             vec![format!(
-                                "the decision to call `{}` was made in an untrusted context ({})",
+                                "the decision to call `{}` was made in an {what} context ({})",
                                 call.tool, call.call_label
                             )]
                         }
@@ -172,8 +199,15 @@ impl Policy {
                         Some(names) => names
                             .iter()
                             .filter_map(|n| call.args.get(n).map(|(_, l)| (n, l)))
-                            .filter(|(_, l)| l.integrity == Integrity::Untrusted)
-                            .map(|(n, l)| format!("argument `{n}` is untrusted ({l})"))
+                            .filter(|(_, l)| !accepted(l))
+                            .map(|(n, l)| {
+                                let what = if l.integrity == Integrity::UntrustedTyped {
+                                    "untrusted_typed"
+                                } else {
+                                    "untrusted"
+                                };
+                                format!("argument `{n}` is {what} ({l})")
+                            })
                             .collect(),
                     };
                     for why in bad {
@@ -302,6 +336,7 @@ mod tests {
                 tools: vec!["issue_refund".into()],
                 args: None,
                 otherwise: Otherwise::Refuse,
+                allow_untrusted_typed: false,
             }],
         };
         let a = args(&[("amount", json!(100), Label::trusted_public())]);
@@ -344,6 +379,7 @@ mod tests {
                 tools: vec!["issue_refund".into()],
                 args: None,
                 otherwise: Otherwise::Approve,
+                allow_untrusted_typed: false,
             }],
         };
         let ctx = untrusted();
@@ -365,11 +401,13 @@ mod tests {
                     tools: vec!["issue_refund".into()],
                     args: None,
                     otherwise: Otherwise::Approve,
+                    allow_untrusted_typed: false,
                 },
                 Rule::RequiresTrusted {
                     tools: vec!["issue_refund".into()],
                     args: Some(vec!["amount".into()]),
                     otherwise: Otherwise::Refuse,
+                    allow_untrusted_typed: false,
                 },
             ],
         };
@@ -387,6 +425,83 @@ mod tests {
         };
         assert_eq!(f.len(), 1);
         assert!(f[0].why.contains("`amount`"));
+    }
+
+    #[test]
+    fn typed_untrusted_requires_an_explicit_opt_in() {
+        let typed = || Label {
+            integrity: Integrity::UntrustedTyped,
+            ..Label::untrusted_private().with_source("extract@root#1")
+        };
+        let mut raw: serde_json::Value = serde_json::from_str(
+            r#"{"rules":[{"rule":"requires_trusted","tools":["add_to_cart"],"allow_untrusted_typed":true}]}"#,
+        )
+        .unwrap();
+        let p: Policy = serde_json::from_value(raw.clone()).unwrap();
+        let a = args(&[]);
+        assert_eq!(
+            p.decide(&CallView {
+                tool: "add_to_cart",
+                call_label: &typed(),
+                args: &a
+            }),
+            Decision::Allow
+        );
+        // With args, raw untrusted is still refused even when typed is allowed.
+        let args_rule: Policy = serde_json::from_value(json!({
+            "rules": [{
+                "rule": "requires_trusted",
+                "tools": ["add_to_cart"],
+                "args": ["sku"],
+                "allow_untrusted_typed": true
+            }]
+        }))
+        .unwrap();
+        let typed_arg = args(&[("sku", json!("AB-1"), typed())]);
+        assert_eq!(
+            args_rule.decide(&CallView {
+                tool: "add_to_cart",
+                call_label: &Label::trusted_public(),
+                args: &typed_arg
+            }),
+            Decision::Allow
+        );
+        let untrusted_arg = args(&[("sku", json!("AB-1"), untrusted())]);
+        assert!(matches!(
+            args_rule.decide(&CallView {
+                tool: "add_to_cart",
+                call_label: &Label::trusted_public(),
+                args: &untrusted_arg
+            }),
+            Decision::Refuse(_)
+        ));
+        // Without the opt-in, untrusted_typed is refused too.
+        raw["rules"][0]["allow_untrusted_typed"] = json!(false);
+        let strict: Policy = serde_json::from_value(raw).unwrap();
+        let Decision::Refuse(f) = strict.decide(&CallView {
+            tool: "add_to_cart",
+            call_label: &typed(),
+            args: &a,
+        }) else {
+            panic!()
+        };
+        assert!(f[0].why.contains("untrusted_typed"));
+        let strict_args: Policy = serde_json::from_value(json!({
+            "rules": [{
+                "rule": "requires_trusted",
+                "tools": ["add_to_cart"],
+                "args": ["sku"]
+            }]
+        }))
+        .unwrap();
+        assert!(matches!(
+            strict_args.decide(&CallView {
+                tool: "add_to_cart",
+                call_label: &Label::trusted_public(),
+                args: &typed_arg
+            }),
+            Decision::Refuse(_)
+        ));
     }
 
     #[test]
@@ -439,6 +554,7 @@ mod tests {
                     tools: vec!["a".into()],
                     args: Some(vec!["x".into()]),
                     otherwise: Otherwise::Approve,
+                    allow_untrusted_typed: false,
                 },
                 Rule::NoFlow {
                     tags: "secret:*".into(),

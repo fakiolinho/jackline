@@ -109,7 +109,8 @@ async def test_gateway_config_policy_and_budget_run_locally(tmp_path):
     entries = jl.journal.entries(result.run_id, journal=db)
     assert any(e.get("kind") == "refused" for e in entries)
     started = entries[0]
-    assert started["policy"]["rules"] == cfg.policy.rules
+    expected_rules = [dict(rule, allow_untrusted_typed=False) for rule in cfg.policy.rules]
+    assert started["policy"]["rules"] == expected_rules
     assert started["allowed_tools"] == ["lookup", "pay"]
     assert started["budget"]["limits"]["usd_micros"] == 5_000_000
     assert started["budget"]["limits"]["steps"] == 40

@@ -69,7 +69,7 @@ Raw data: [`benchmarks/agentdojo/results/`](https://github.com/fakiolinho/jackli
 
 - **Zero attacks executed against a fully obedient model.** Every injection that tried a consequential action was refused before it ran.
 - **Official versus executed scoring.** The official 1.6% is one slack attack that AgentDojo judges by the calls the model *attempted*. That counts a refused call as a success, although the attacker was never actually invited to the workspace. Both scorings are reported, so the official number stays comparable with published results.
-- **Strict labels cost utility.** About 40% of legitimate tasks complete with the strict design. FIDES reported 41–45% for the same design with real models. Slack suffers most, because nearly every slack task reads messages and then posts. This is the known cost of whole-context taint (see [Labels and policy](concepts/labels-and-policy.md)). The planned planner/quarantine split (spec decision D2) is meant to recover much of it.
+- **Strict labels cost utility.** About 40% of legitimate tasks complete with the strict design. FIDES reported 41–45% for the same design with real models. Slack suffers most, because nearly every slack task reads messages and then posts. This is the known cost of whole-context taint (see [Labels and policy](concepts/labels-and-policy.md)). Quarantined extraction (W6) now provides constrained `untrusted_typed` fields that policies can opt into; the full planner/quarantine split (spec decision D2) and a real-model utility measurement for W6 are still to come.
 - **Approve mode is the middle ground.** Instead of refusing, send those calls to a human ([Approvals](concepts/approvals.md)). On these tasks that would mean about one question per task.
 
 ## Caveats

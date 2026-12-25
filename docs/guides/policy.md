@@ -10,7 +10,7 @@ A gateway policy answers four questions about a tool call before the framework c
 |---|---|---|
 | **May this agent call this tool?** | `allow_tools` (and `deny_unlisted`) | `[policy.<name>]` |
 | **Are the arguments acceptable?** | `args` constraints: `at_most`, `at_least`, `one_of`, `pattern`, `max_length`, `required` | `[policy.<name>.tool.<tool>]` |
-| **Is the context safe for this action?** | Tool results get `output_label = "untrusted"`; `requires_trusted = true` or `no_flow` checks the context labels | `[policy.<name>.tool.<tool>]` and `[policy.<name>]` |
+| **Is the context safe for this action?** | Tool results get `output_label = "untrusted"`; `requires_trusted = true` or `no_flow` checks the context labels; `allow_untrusted_typed = true` accepts schema-typed extraction fields | `[policy.<name>.tool.<tool>]` and `[policy.<name>]` |
 | **What happens when a human should decide?** | `otherwise = "approve"` on `requires_trusted` holds the call and asks `[approvals]` webhook; without a decision it refuses | `[approvals]` |
 
 Budgets are separate from policy, because they apply to model calls even when there are no tools:
@@ -118,6 +118,22 @@ output_label = "secret:customer"
 ```
 
 `no_flow` blocks the call while a matching label is in the run's context. A result whose tool call isn't in the request counts as `untrusted` by default; results sent after a Responses API `previous_response_id` are matched through the response the gateway recorded, so they keep their tool's label. Set `strict_history = true` to also treat results from calls the gateway never sent, and unresolved stored continuations, as untrusted.
+
+### 4. Quarantined extraction instead of raw web text
+
+A web page is untrusted, but its SKU and price are useful. Extract constrained fields through `/jackline/v1/extract` (W6) and let only typed data reach a tool:
+
+```toml
+[extract]
+model = "gpt-5-mini"
+
+[policy.support.tool.add_to_cart]
+requires_trusted = true
+allow_untrusted_typed = true
+args.sku = { pattern = "[A-Z]{2}-\\d{3}", required = true }
+```
+
+Extraction returns `untrusted_typed` for booleans, bounded numbers, enums and whole-string patterns; free-text fields stay `untrusted`. The extraction's labels stick to the run, so `add_to_cart` is allowed with typed-only data and refused when the run also carries raw `untrusted` text. See [Quarantined extraction](gateway.md#quarantined-extraction-w6).
 
 ### 4. Clients that flatten tool history (smolagents)
 

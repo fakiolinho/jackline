@@ -1,7 +1,7 @@
 //! The HTTP gateway (W1): forwards provider API calls, streaming included,
 //! checks budgets before each call and journals every call.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1329,6 +1329,7 @@ pub fn router(app: Arc<App>) -> Router {
             "/jackline/v1/admin/receipts",
             axum::routing::post(admin_issue_receipt),
         )
+        .route("/jackline/v1/extract", axum::routing::post(extract))
         .route("/jackline/v1/budget", get(budget_left))
         .route("/jackline/v1/admin/status", get(admin_status))
         .route("/jackline/v1/admin/audit", get(admin_audit))
@@ -2566,6 +2567,586 @@ async fn admin_approve(
 
 async fn admin_deny(State(app): State<Arc<App>>, Path(id): Path<String>, req: Request) -> Response {
     admin_approval_decision(app, id, "denied", req).await
+}
+
+/// `POST /jackline/v1/extract` (W6): a tool-less quarantined model extracts
+/// typed fields from untrusted text. Constrained schema fields are labelled
+/// `untrusted_typed`; free text stays `untrusted`.
+async fn extract(State(app): State<Arc<App>>, req: Request) -> Response {
+    let endpoint = Endpoint::Other;
+    let (parts, body) = req.into_parts();
+    let Some(key) = app.key_scope(&parts.headers) else {
+        return api_error(
+            endpoint,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "invalid_api_key",
+            "Jackline gateway: missing or unknown gateway key.",
+            Value::Null,
+        );
+    };
+    let asked = match header(&parts.headers, "x-jackline-scope").map(Scope::parse) {
+        None => None,
+        Some(Ok(s)) => Some(s),
+        Some(Err(e)) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_scope",
+                &format!("Jackline gateway: bad X-Jackline-Scope: {e}"),
+                Value::Null,
+            )
+        }
+    };
+    let scope = match key.resolve(asked) {
+        Ok(s) => s,
+        Err(msg) => {
+            return api_error(
+                endpoint,
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "scope_outside_key",
+                &format!("Jackline gateway: {msg}"),
+                Value::Null,
+            )
+        }
+    };
+    let run_id = match header(&parts.headers, "x-jackline-run") {
+        Some(r) if r.len() <= 256 && !r.chars().any(char::is_control) => r.to_string(),
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_run",
+                "Jackline gateway: X-Jackline-Run must be at most 256 characters.",
+                Value::Null,
+            )
+        }
+        None => key.run.clone().unwrap_or_else(|| app.new_run_id()),
+    };
+    // A request may only narrow the mode: enforce to shadow, never the reverse.
+    let mode = match (app.config.mode, header(&parts.headers, "x-jackline-mode")) {
+        (Mode::Enforce, Some("shadow")) => Mode::Shadow,
+        (m, _) => m,
+    };
+    let agent = match header(&parts.headers, "x-jackline-agent") {
+        Some(a) if a.len() <= 256 && !a.chars().any(char::is_control) => Some(a.to_string()),
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_agent",
+                "Jackline gateway: X-Jackline-Agent must be at most 256 characters.",
+                Value::Null,
+            )
+        }
+        None => None,
+    };
+    let parent_run = match header(&parts.headers, "x-jackline-parent-run") {
+        Some(p) if p.len() <= 256 && !p.chars().any(char::is_control) => Some(p.to_string()),
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_parent_run",
+                "Jackline gateway: X-Jackline-Parent-Run must be at most 256 characters.",
+                Value::Null,
+            )
+        }
+        None => None,
+    };
+    let Some(extract_cfg) = app.config.extract.clone() else {
+        return api_error(
+            endpoint,
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "extraction_disabled",
+            "Jackline gateway: no [extract] model is configured.",
+            Value::Null,
+        );
+    };
+    let raw_body = match axum::body::to_bytes(body, app.config.max_request_bytes).await {
+        Ok(b) => b,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                "request_too_large",
+                "Jackline gateway: the extraction request is larger than max_request_bytes.",
+                Value::Null,
+            )
+        }
+    };
+    let request_json: Value = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_extraction",
+                "Jackline gateway: send JSON like {\"text\": \"...\", \"schema\": {...}}.",
+                Value::Null,
+            )
+        }
+    };
+    let Some(text) = request_json.get("text").and_then(Value::as_str) else {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_extraction",
+            "Jackline gateway: `text` must be a string.",
+            Value::Null,
+        );
+    };
+    let Some(schema_value) = request_json.get("schema") else {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_extraction",
+            "Jackline gateway: `schema` must be a JSON schema object.",
+            Value::Null,
+        );
+    };
+    let schema = match crate::extract::ExtractionSchema::new(schema_value) {
+        Ok(s) => s,
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_schema",
+                &format!("Jackline gateway: {e}"),
+                Value::Null,
+            )
+        }
+    };
+    // The same kill switch, key suspension and tripwires as proxied calls.
+    let key_id = key.key_id.clone();
+    if let Some(frozen) = app.controls.frozen() {
+        app.metrics.count("refused_gateway_frozen");
+        return api_error(
+            endpoint,
+            StatusCode::FORBIDDEN,
+            "jackline_gateway_frozen",
+            "gateway_frozen",
+            &format!(
+                "Jackline gateway: the gateway is frozen ({}), so the extraction wasn't sent.",
+                frozen.reason
+            ),
+            json!({"run_id": run_id, "key_id": key_id, "reason": frozen.reason, "frozen_at_ms": frozen.at_ms}),
+        );
+    }
+    if let Some(suspended) = app.controls.suspension(&key_id) {
+        app.metrics.count("refused_key_suspended");
+        return api_error(
+            endpoint,
+            StatusCode::FORBIDDEN,
+            "jackline_key_suspended",
+            "key_suspended",
+            &format!(
+                "Jackline gateway: this gateway key is suspended ({}), so the extraction wasn't sent.",
+                suspended.reason
+            ),
+            json!({"run_id": run_id, "key_id": key_id, "reason": suspended.reason, "suspended_at_ms": suspended.at_ms}),
+        );
+    }
+    if !app.config.tripwires.model_allowed(Some(&extract_cfg.model)) {
+        let model_name = extract_cfg.model.clone();
+        let reason = format!("unapproved model: {model_name}");
+        if mode == Mode::Enforce {
+            let _ = app.suspend_key(&key_id, &reason, now_ms());
+            app.spawn_key_brakes(&key_id, now_ms());
+            app.metrics.count("tripwire_unapproved_model");
+            return api_error(
+                endpoint,
+                StatusCode::FORBIDDEN,
+                "jackline_model_not_allowed",
+                "model_not_allowed",
+                &format!("Jackline gateway: {model_name} is not an approved model for this key; the key is suspended."),
+                json!({"run_id": run_id, "key_id": key_id, "model": model_name, "reason": reason}),
+            );
+        }
+        app.metrics.count("would_refuse_unapproved_model");
+    }
+    if app.config.tripwires.burn_rate_micros_per_minute.is_some() {
+        let now = now_ms();
+        let window_ms = app.config.tripwires.window_ms();
+        let total = app.controls.burn_total(&key_id, now, window_ms);
+        if app.config.tripwires.burn_exceeded(total) {
+            let rate = app
+                .config
+                .tripwires
+                .burn_rate_micros_per_minute
+                .unwrap_or_default();
+            let reason = burn_reason(total, rate, app.config.tripwires.window_seconds);
+            if mode == Mode::Enforce {
+                let _ = app.suspend_key(&key_id, &reason, now);
+                app.spawn_key_brakes(&key_id, now);
+                app.metrics.count("tripwire_burn_rate");
+                return api_error(
+                    endpoint,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "jackline_burn_rate_exceeded",
+                    "burn_rate_exceeded",
+                    &format!("Jackline gateway: {reason}; the key is suspended."),
+                    json!({
+                        "run_id": run_id, "key_id": key_id, "spend_micros": total,
+                        "limit_micros_per_minute": rate, "window_seconds": app.config.tripwires.window_seconds,
+                    }),
+                );
+            }
+            app.metrics.count("would_refuse_burn_rate");
+        }
+    }
+    let cap = extract_cfg
+        .max_output_tokens
+        .unwrap_or(app.config.default_max_output_tokens);
+    let provider_body =
+        crate::extract::provider_request(&extract_cfg.model, cap, text, schema.schema());
+    let started_ms = now_ms();
+    let started = Instant::now();
+    let upstream_bytes = Bytes::from(provider_body.to_string());
+    let input_bound = estimate::input_token_bound(&provider_body);
+    let Some(price_key) = app.config.prices.key_for(&extract_cfg.model) else {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "unknown_price",
+            &format!(
+                "Jackline gateway: no price for extraction model {:?}; add it under [prices].",
+                extract_cfg.model
+            ),
+            json!({"run_id": run_id}),
+        );
+    };
+    let Some(amount) = app
+        .config
+        .prices
+        .book
+        .bound(&price_key, input_bound, cap, false)
+    else {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "unknown_price",
+            &format!(
+                "Jackline gateway: no price for extraction model {:?}; add it under [prices].",
+                extract_cfg.model
+            ),
+            json!({"run_id": run_id}),
+        );
+    };
+    // `seconds` limits use the run's first call, like proxied calls.
+    let late = if !app.budgets.rules().time_limits(&scope).is_empty() {
+        match app.budgets.run_started(&run_id, started_ms).await {
+            Ok(start) => app.budgets.deadline(&scope, start, started_ms),
+            Err(e) => {
+                app.metrics.count("budget_store_error");
+                tracing::error!(error = %e, "budget store unavailable");
+                if app.config.budget_store.on_error == OnJournalError::Closed {
+                    return api_error(
+                        endpoint,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "jackline_budget_store_unavailable",
+                        "budget_store_unavailable",
+                        "Jackline gateway: the budget store can't be reached, so the extraction wasn't sent.",
+                        Value::Null,
+                    );
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (mut reservation, exceeded) = match app
+        .reserve(endpoint, &scope, amount, started_ms, false)
+        .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if exceeded.is_some() && mode == Mode::Shadow {
+        let wanted = amount.max(reservation.amount_micros);
+        (reservation, _) = match app
+            .reserve(endpoint, &scope, wanted, started_ms, true)
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    }
+    if let Some(e) = exceeded.as_ref().or(late.as_ref()) {
+        if mode == Mode::Enforce {
+            app.budgets.settle(&reservation, 0);
+            app.metrics.count("refused_budget");
+            app.metrics.add_refused_spend(amount, false);
+            return budget_refusal(endpoint, e, &run_id);
+        }
+        app.metrics.count("would_refuse_budget");
+    }
+    let mut detail = serde_json::Map::new();
+    if let Some(agent) = &agent {
+        detail.insert("agent".into(), json!(agent));
+    }
+    if let Some(parent) = &parent_run {
+        detail.insert("parent_run".into(), json!(parent));
+    }
+    detail.insert(
+        "extract".into(),
+        json!({
+            "typed_fields": schema.typed_fields(),
+            "untyped_fields": schema.untyped_fields(),
+        }),
+    );
+    let start = Start {
+        run_id: run_id.clone(),
+        started_ms,
+        scope: scope.as_string(),
+        endpoint: "extract".into(),
+        key_id: Some(key_id.clone()),
+        model: Some(extract_cfg.model.clone()),
+        price_key: Some(price_key.clone()),
+        stream: false,
+        mode: mode.as_str().into(),
+        verdict: "ok".into(),
+        detail: Some(Value::Object(detail).to_string()),
+        reserved_micros: reservation.amount_micros,
+        input_bound,
+        output_cap: cap,
+        request_hash: blake3::hash(&upstream_bytes).to_hex().to_string(),
+        overhead_us: started.elapsed().as_micros() as u64,
+        payload_mode: "none".into(),
+    };
+    let row_id = match app.journal.start(&start) {
+        Ok(id) => Some(id),
+        Err(e) => {
+            app.metrics.count("journal_error");
+            tracing::error!(error = %e, "journal write failed");
+            if app.config.on_journal_error == OnJournalError::Closed {
+                app.budgets.settle(&reservation, 0);
+                return api_error(
+                    endpoint,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "jackline_journal_unavailable",
+                    "journal_unavailable",
+                    "Jackline gateway: the journal can't be written, so the extraction was not sent.",
+                    json!({"run_id": run_id}),
+                );
+            }
+            None
+        }
+    };
+    let finish_row = |status: u16,
+                      cost: Option<u64>,
+                      estimated: bool,
+                      usage: Option<jackline_core::pricing::Usage>,
+                      note: String| {
+        if let Some(id) = row_id {
+            let f = Finish {
+                finished_ms: now_ms(),
+                status,
+                cost_micros: cost,
+                estimated,
+                input_tokens: usage.map(|u| u.input_tokens + u.cache_read_tokens),
+                cached_tokens: usage.map(|u| u.cache_read_tokens),
+                output_tokens: usage.map(|u| u.output_tokens),
+                note: Some(note),
+                ..Finish::default()
+            };
+            if let Err(e) = app.journal.finish(id, &f) {
+                app.metrics.count("journal_error");
+                tracing::error!(error = %e, "journal write failed");
+            }
+        }
+    };
+    let url = format!(
+        "{}/responses",
+        app.config.upstream.base_url.trim_end_matches('/')
+    );
+    let client = if mode == Mode::Shadow {
+        &app.shadow_client
+    } else {
+        &app.client
+    };
+    let response = match client
+        .post(&url)
+        .bearer_auth(&app.upstream_key)
+        .header("content-type", "application/json")
+        .body(upstream_bytes)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            app.budgets.settle(&reservation, 0);
+            app.metrics.count("extract_upstream_error");
+            finish_row(502, Some(0), false, None, format!("upstream error: {e}"));
+            return api_error(
+                endpoint,
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "extraction_failed",
+                &format!("Jackline gateway: the extraction model couldn't be reached: {e}"),
+                json!({"run_id": run_id}),
+            );
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        app.budgets.settle(&reservation, 0);
+        app.metrics.count("extract_upstream_error");
+        finish_row(
+            status.as_u16(),
+            Some(0),
+            false,
+            None,
+            format!("upstream error status {}", status.as_u16()),
+        );
+        return api_error(
+            endpoint,
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            "extraction_failed",
+            &format!(
+                "Jackline gateway: the extraction model returned HTTP {}.",
+                status.as_u16()
+            ),
+            json!({"run_id": run_id}),
+        );
+    }
+    let raw = match response.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            app.budgets.settle(&reservation, 0);
+            app.metrics.count("extract_upstream_error");
+            finish_row(
+                502,
+                Some(0),
+                false,
+                None,
+                format!("reading upstream body failed: {e}"),
+            );
+            return api_error(
+                endpoint,
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "extraction_failed",
+                &format!("Jackline gateway: the extraction response broke: {e}"),
+                json!({"run_id": run_id}),
+            );
+        }
+    };
+    let body_json: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(_) => {
+            let cost = reservation.amount_micros;
+            app.budgets.settle(&reservation, cost);
+            app.metrics.add_cost(cost, true);
+            finish_row(
+                502,
+                Some(cost),
+                true,
+                None,
+                "the extraction model returned a non-JSON response".into(),
+            );
+            return api_error(
+                endpoint,
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "extraction_failed",
+                "Jackline gateway: the extraction model returned a non-JSON response.",
+                json!({"run_id": run_id}),
+            );
+        }
+    };
+    let usage = body_json
+        .get("usage")
+        .and_then(|u| estimate::usage_from(Endpoint::Responses, u));
+    let cost = usage.and_then(|u| app.config.prices.book.actual(&price_key, &u));
+    let settled = cost.unwrap_or(reservation.amount_micros);
+    let estimated = cost.is_none();
+    app.budgets.settle(&reservation, settled);
+    app.metrics.add_cost(settled, estimated);
+    app.note_key_spend(&key_id, now_ms(), settled, mode == Mode::Enforce);
+
+    let extracted = (|| -> Result<Value, String> {
+        let text = crate::extract::response_text(&body_json)
+            .ok_or_else(|| "the extraction model returned no text".to_string())?;
+        let value = crate::extract::parse_json_reply(&text)
+            .ok_or_else(|| "the extraction model returned invalid JSON".to_string())?;
+        schema.validate(&value)
+    })();
+    match extracted {
+        Ok(fields) => {
+            app.metrics.count("extract");
+            // The result is now part of this run's context: remember its labels
+            // with the run so later policy checks see them even if the client
+            // doesn't echo X-Jackline-Labels.
+            let labels: BTreeSet<&str> = schema
+                .field_integrities()
+                .iter()
+                .map(|(_, integrity)| jackline_core::extract_integrity_name(*integrity))
+                .collect();
+            let sources: Vec<(String, String)> = labels
+                .into_iter()
+                .map(|l| ("extract".to_string(), l.to_string()))
+                .collect();
+            if let BudgetStore::Redis(r) = &app.budgets {
+                let members: Vec<String> =
+                    sources.iter().map(|(s, l)| format!("{s}\t{l}")).collect();
+                if let Err(e) = r.add_to_run(&run_id, "labels", &members).await {
+                    tracing::error!(error = %e, "recording extraction labels in Redis failed");
+                }
+            }
+            if let Err(e) = app.journal.record_labels(&run_id, &sources) {
+                app.metrics.count("journal_error");
+                tracing::error!(error = %e, "recording extraction labels failed");
+            }
+            finish_row(
+                200,
+                Some(settled),
+                estimated,
+                usage,
+                "quarantined extraction".into(),
+            );
+            crate::json_response(json!({
+                "run_id": run_id,
+                "fields": fields,
+                "labels": schema.labels_json(),
+                "label": schema.overall_label(),
+            }))
+            .into_response()
+        }
+        Err(reason) => {
+            app.metrics.count("extract_invalid");
+            finish_row(
+                422,
+                Some(settled),
+                estimated,
+                usage,
+                format!("extraction invalid: {reason}"),
+            );
+            api_error(
+                endpoint,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_request_error",
+                "extraction_invalid",
+                &format!("Jackline gateway: {reason}"),
+                json!({"run_id": run_id}),
+            )
+        }
+    }
 }
 
 /// `POST /jackline/v1/endorse` with `{"run_id": "...", "call_ids": [...]}`:

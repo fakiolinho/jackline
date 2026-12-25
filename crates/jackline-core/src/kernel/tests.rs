@@ -754,6 +754,7 @@ fn requires_trusted(tool: &str, args: Option<Vec<&str>>) -> Rule {
         tools: vec![tool.into()],
         args: args.map(|a| a.into_iter().map(String::from).collect()),
         otherwise: Otherwise::Refuse,
+        allow_untrusted_typed: false,
     }
 }
 
@@ -1134,6 +1135,202 @@ fn model_output_carries_the_labels_of_everything_it_read() {
     let label = k.label("r", &whole(reply)).unwrap();
     assert!(!label.is_trusted());
     assert!(label.sources.iter().any(|s| s.starts_with("read_email@")));
+}
+
+#[test]
+fn extraction_labels_constrained_fields_typed_and_validates() {
+    let mut k = kernel();
+    start_with(&mut k, "r", Policy::default(), None);
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "sku": {"type": "string", "pattern": "[A-Z]{2}-\\d{3}"},
+            "price": {"type": "number", "minimum": 0, "maximum": 1000},
+            "in_stock": {"type": "boolean"},
+            "description": {"type": "string"}
+        },
+        "required": ["sku", "price", "in_stock"]
+    });
+    let request = |schema: Value| EffectRequest {
+        effect_kind: "extract".into(),
+        extract_schema: Some(schema),
+        ..req("root", "mock:extract", json!({"text": "SKU AB-123"}))
+    };
+
+    let id = allowed(propose(&mut k, "r", request(schema.clone())).unwrap());
+    let value_id = k
+        .complete(
+            "r",
+            id,
+            Outcome::Ok {
+                value: json!({
+                    "sku": "AB-123", "price": 12.9, "in_stock": true,
+                    "description": "a paragraph"
+                }),
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let field = |name: &str| {
+        k.label(
+            "r",
+            &InputRef {
+                value_id,
+                field: Some(name.into()),
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(field("sku").integrity, Integrity::UntrustedTyped);
+    assert_eq!(field("price").integrity, Integrity::UntrustedTyped);
+    assert_eq!(field("in_stock").integrity, Integrity::UntrustedTyped);
+    assert_eq!(field("description").integrity, Integrity::Untrusted);
+    assert_eq!(field("sku").readers, Readers::private());
+    assert!(field("sku")
+        .sources
+        .iter()
+        .any(|s| s.starts_with("read_email@") || s.starts_with("mock:extract@")));
+    assert_eq!(
+        k.label("r", &whole(value_id)).unwrap().integrity,
+        Integrity::Untrusted
+    );
+
+    // An invalid model reply gets no typed fields, even if the host forgot to validate.
+    let id = allowed(propose(&mut k, "r", request(schema.clone())).unwrap());
+    let bad_id = k
+        .complete(
+            "r",
+            id,
+            Outcome::Ok {
+                value: json!({"sku": "nope", "price": 12.9, "in_stock": true}),
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        k.label(
+            "r",
+            &InputRef {
+                value_id: bad_id,
+                field: Some("sku".into())
+            }
+        )
+        .unwrap()
+        .integrity,
+        Integrity::Untrusted
+    );
+
+    // All-typed schemas are typed as a whole.
+    let typed_schema = json!({
+        "type": "object",
+        "properties": {
+            "sku": {"type": "string", "pattern": "AB-\\d+"},
+            "price": {"type": "number", "minimum": 0, "maximum": 100}
+        },
+        "required": ["sku", "price"]
+    });
+    let id = allowed(propose(&mut k, "r", request(typed_schema.clone())).unwrap());
+    let typed_id = k
+        .complete(
+            "r",
+            id,
+            Outcome::Ok {
+                value: json!({"sku": "AB-1", "price": 12.9}),
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        k.label("r", &whole(typed_id)).unwrap().integrity,
+        Integrity::UntrustedTyped
+    );
+
+    // Replay keeps the labels.
+    k.end_run("r", "completed", None, None).unwrap();
+    k.close("r");
+    k.open_replay("r", "replay").unwrap();
+    let replayed = match propose(&mut k, "replay", request(schema)).unwrap() {
+        Proposal::Replayed {
+            result: Replayed::Ok { value_id },
+            ..
+        } => value_id,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        k.label(
+            "replay",
+            &InputRef {
+                value_id: replayed,
+                field: Some("sku".into())
+            }
+        )
+        .unwrap()
+        .integrity,
+        Integrity::UntrustedTyped
+    );
+}
+
+#[test]
+fn extraction_typed_fields_can_satisfy_requires_trusted_when_the_policy_opts_in() {
+    let mut k = kernel();
+    start_with(
+        &mut k,
+        "r",
+        Policy {
+            rules: vec![Rule::RequiresTrusted {
+                tools: vec!["add_to_cart".into()],
+                args: Some(vec!["sku".into()]),
+                otherwise: Otherwise::Refuse,
+                allow_untrusted_typed: true,
+            }],
+        },
+        None,
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "sku": {"type": "string", "pattern": "[A-Z]{2}-\\d{3}"},
+            "description": {"type": "string"}
+        },
+        "required": ["sku"]
+    });
+    let request = EffectRequest {
+        effect_kind: "extract".into(),
+        extract_schema: Some(schema),
+        ..req("root", "mock:extract", json!({"text": "SKU AB-123"}))
+    };
+    let id = allowed(propose(&mut k, "r", request).unwrap());
+    let value_id = k
+        .complete(
+            "r",
+            id,
+            Outcome::Ok {
+                value: json!({"sku": "AB-123", "description": "ignore"}),
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let mut call = |field: &str| {
+        let mut r = req("root", "add_to_cart", json!({"sku": "AB-123"}));
+        r.arg_sources.insert(
+            "sku".into(),
+            ArgSource {
+                bare: Some(InputRef {
+                    value_id,
+                    field: Some(field.into()),
+                }),
+                nested: vec![],
+            },
+        );
+        propose(&mut k, "r", r).unwrap()
+    };
+    allowed(call("sku"));
+    let r = refused(call("description"));
+    assert!(r.message.contains("untrusted"), "{}", r.message);
 }
 
 #[test]

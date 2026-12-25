@@ -194,6 +194,12 @@ Immediate slices, in order:
    shared multi-user store, reviewer roles and the incident → eval → policy
    loop.
 9. **Safe context/RAG governance and quarantined extraction**.
+9. **Safe context/RAG governance and quarantined extraction** (in progress):
+   quarantined extraction (W6) is implemented across the Python/TypeScript
+   libraries and gateway (`run.extract`, `POST /jackline/v1/extract`, schema-
+   constrained `untrusted_typed` fields, `allow_untrusted_typed` policy opt-in,
+   journaling and replay). Still next: document provenance labels, source
+   allow-lists, per-source trust policy and the wider planner/quarantine split.
 
 ### Phase 3 — Enterprise operations at scale
 
