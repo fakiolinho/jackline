@@ -157,6 +157,43 @@ impl AlertService {
         self.spawn_delivery(handle, payload);
     }
 
+    /// Notify approvers that a pending request crossed an escalation tier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_approval_escalated(
+        &self,
+        approval_id: &str,
+        run_id: &str,
+        scope: &str,
+        tool: &str,
+        reason: &str,
+        expires_at_ms: u64,
+        tier: &str,
+        tier_index: u32,
+        elapsed_seconds: u64,
+    ) {
+        if !self.enabled("approval_escalated") {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let payload = json!({
+            "type": "jackline.alert",
+            "event": "approval_escalated",
+            "at_ms": crate::server::now_ms(),
+            "approval_id": approval_id,
+            "run_id": run_id,
+            "scope": scope,
+            "tool": tool,
+            "reason": reason,
+            "expires_at_ms": expires_at_ms,
+            "tier": tier,
+            "tier_index": tier_index,
+            "elapsed_seconds": elapsed_seconds,
+        });
+        self.spawn_delivery(handle, payload);
+    }
+
     fn spawn_delivery(&self, handle: tokio::runtime::Handle, payload: Value) {
         let body = payload.to_string();
         let signature = self

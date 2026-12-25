@@ -147,12 +147,12 @@ Immediate slices, in order:
    `serve --policy-signature` verification, and a local bundle store with
    promotion/rollback history are implemented. Still next: approval workflow
    and pre-rollout simulation.
-4. **Approval queue and integrations** (in progress): journaled approval
-   queue with admin API/CLI and RBAC guards, approvals audited,
-   `approval_requested` alert webhooks for Slack/Teams/PagerDuty bridges and
-   quorum approvals (`required_approvals` + `approval_votes`) are implemented.
-   Still next: dedicated queue UI, escalation policies and native
-   chat/ticketing connectors.
+4. **Approval queue and integrations** (implemented core): journaled approval
+   queue with admin API/CLI and RBAC guards, approvals audited, signature
+   alert webhooks, quorum approvals (`required_approvals` + `approval_votes`),
+   escalation tiers/events (`approval_escalated`), enriched queue detail APIs
+   and the DevTools **Approvals** tab with a server-side admin proxy are done.
+   Still next: native Slack/Teams/PagerDuty/Jira interactive connectors.
 5. **Compliance evidence pack** (in progress): offline `audit export`
    (policy versions + admin audit actions + journal verification) is
    implemented. Still next: SIEM/OTel audit streams, S3/WORM archive,

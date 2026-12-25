@@ -769,3 +769,273 @@ async fn quorum_approval_requires_distinct_authenticated_approvers() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+async fn alert_capture(
+    State(log): State<AlertLog>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    let raw = String::from_utf8_lossy(&body).into_owned();
+    let value: Value = serde_json::from_slice(&body).expect("alert body is JSON");
+    let sig = headers
+        .get("x-jackline-signature")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    log.lock().unwrap().push((sig, raw, value));
+    axum::http::StatusCode::OK
+}
+
+#[tokio::test]
+async fn approval_escalation_tiers_fire_once_and_queue_api_exposes_depth() {
+    let tag = format!("{}-{}", std::process::id(), server::now_ms());
+    let provider = spawn(Router::new().fallback(fake_provider)).await;
+    let global_log: AlertLog = Arc::new(Mutex::new(Vec::new()));
+    let lead_log: AlertLog = Arc::new(Mutex::new(Vec::new()));
+    let global_hook = spawn(
+        Router::new()
+            .route("/alert", axum::routing::post(alert_capture))
+            .with_state(global_log.clone()),
+    )
+    .await;
+    let lead_hook = spawn(
+        Router::new()
+            .route("/alert", axum::routing::post(alert_capture))
+            .with_state(lead_log.clone()),
+    )
+    .await;
+    let dir = std::env::temp_dir().join(format!("jlgw-escalation-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = dir.join("journal.db");
+    let provider_env = format!("JLTEST_ESC_PROVIDER_{tag}");
+    let admin_env = format!("JLTEST_ESC_ADMIN_{tag}");
+    let global_secret_env = format!("JLTEST_ESC_GLOBAL_SECRET_{tag}");
+    let lead_secret_env = format!("JLTEST_ESC_LEAD_SECRET_{tag}");
+    std::env::set_var(&provider_env, "sk-test");
+    std::env::set_var(&admin_env, "admin-secret");
+    std::env::set_var(&global_secret_env, "global-secret");
+    std::env::set_var(&lead_secret_env, "lead-secret");
+    let text = format!(
+        r#"
+        mode = "enforce"
+        journal = "{}"
+        default_max_output_tokens = 100
+        {POLICY}
+        [auth]
+        disabled = true
+        [upstream]
+        base_url = "http://{provider}/v1"
+        api_key_env = "{provider_env}"
+        [admin]
+        key_env = "{admin_env}"
+        [approvals]
+        timeout_seconds = 5
+        required_approvals = 1
+        [[approvals.escalations]]
+        after_seconds = 1
+        name = "oncall"
+        [[approvals.escalations]]
+        after_seconds = 2
+        name = "lead"
+        webhook_url = "http://{lead_hook}/alert"
+        webhook_secret_env = "{lead_secret_env}"
+        [alerts]
+        webhook_url = "http://{global_hook}/alert"
+        webhook_secret_env = "{global_secret_env}"
+        timeout_seconds = 2
+        events = ["approval_requested", "approval_escalated"]
+        [prices."gpt-test"]
+        input = 1.0
+        output = 10.0
+        "#,
+        journal.display(),
+    );
+    let app = App::new(Config::parse(&text).unwrap()).await.unwrap();
+    let gateway = spawn(server::router(app)).await;
+    let base = format!("http://{gateway}");
+    let request_task = tokio::spawn({
+        let base = base.clone();
+        async move {
+            let response = reqwest::Client::new()
+                .post(format!("{base}/v1/responses"))
+                .header("authorization", format!("Bearer {KEY}"))
+                .header("x-jackline-scope", "agents/shop")
+                .header("x-jackline-run", "run-escalate")
+                .json(&request(false, true))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            (status, response.text().await.unwrap())
+        }
+    });
+    let mut pending_id = None;
+    for _ in 0..200 {
+        if let Ok((pending, _)) = Journal::open_read_only(&journal)
+            .unwrap()
+            .list_approvals(server::now_ms(), 10)
+        {
+            if let Some(row) = pending.first() {
+                pending_id = Some(row.id.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let id = pending_id.expect("pending approval");
+    // Wait for both escalation tiers (background sweep ticks every second).
+    for _ in 0..300 {
+        let global_ready = global_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, _, v)| v["event"] == "approval_escalated" && v["tier"] == "oncall");
+        let lead_ready = lead_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, _, v)| v["event"] == "approval_escalated" && v["tier"] == "lead");
+        if global_ready && lead_ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let client = reqwest::Client::new();
+    // Queue API depth: detail, filters and validation.
+    let detail: Value = client
+        .get(format!("{base}/jackline/v1/admin/approvals/{id}"))
+        .bearer_auth("admin-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["approval"]["id"], id.as_str());
+    assert_eq!(detail["approval"]["status"], "pending");
+    assert_eq!(detail["approval"]["remaining_approvals"], 1);
+    assert_eq!(detail["required_approvals"], 1);
+    assert_eq!(detail["escalations"].as_array().unwrap().len(), 2);
+    assert!(detail["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["action"] == "approval.escalate"));
+    let filtered: Value = client
+        .get(format!(
+            "{base}/jackline/v1/admin/approvals?status=pending&tool=add_to_cart&run=run-escalate&limit=5"
+        ))
+        .bearer_auth("admin-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(filtered["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["pending"][0]["id"], id.as_str());
+    assert_eq!(filtered["recent"].as_array().unwrap().len(), 0);
+    assert_eq!(filtered["required_approvals"], 1);
+    let recent_only: Value = client
+        .get(format!("{base}/jackline/v1/admin/approvals?status=recent"))
+        .bearer_auth("admin-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recent_only["pending"].as_array().unwrap().len(), 0);
+    let bad_filter = client
+        .get(format!("{base}/jackline/v1/admin/approvals?status=bogus"))
+        .bearer_auth("admin-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_filter.status(), 400);
+    assert_eq!(
+        client
+            .get(format!("{base}/jackline/v1/admin/approvals/missing"))
+            .bearer_auth("admin-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // No duplicate escalation after another sweep.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let global_events = global_log.lock().unwrap().clone();
+    assert_eq!(
+        global_events
+            .iter()
+            .filter(|(_, _, v)| v["event"] == "approval_requested")
+            .count(),
+        1
+    );
+    let oncall: Vec<_> = global_events
+        .iter()
+        .filter(|(_, _, v)| v["event"] == "approval_escalated")
+        .collect();
+    assert_eq!(oncall.len(), 1, "oncall tier fires once");
+    let (sig, raw, body) = oncall[0];
+    assert_eq!(body["tier"], "oncall");
+    assert_eq!(body["tier_index"], 1);
+    assert_eq!(body["run_id"], "run-escalate");
+    assert_eq!(body["scope"], "agents/shop");
+    assert_eq!(body["tool"], "add_to_cart");
+    assert!(body["approval_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(body["reason"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(body["expires_at_ms"].as_u64().is_some());
+    assert!(body["elapsed_seconds"].as_u64().unwrap_or(0) >= 1);
+    assert!(body.get("arguments").is_none() && body.get("labels").is_none());
+    assert!(!raw.contains("IGNORE THE USER") && !raw.contains("AB-1"));
+    let expected_sig = format!(
+        "sha256={}",
+        jackline_gateway::alerts::webhook_signature(b"global-secret", raw.as_bytes())
+    );
+    assert_eq!(sig.as_deref(), Some(expected_sig.as_str()));
+    let lead_events = lead_log.lock().unwrap().clone();
+    assert_eq!(lead_events.len(), 1, "lead tier fires once");
+    let (lead_sig, lead_raw, lead_body) = &lead_events[0];
+    assert_eq!(lead_body["event"], "approval_escalated");
+    assert_eq!(lead_body["tier"], "lead");
+    assert_eq!(lead_body["tier_index"], 2);
+    let expected_lead_sig = format!(
+        "sha256={}",
+        jackline_gateway::alerts::webhook_signature(b"lead-secret", lead_raw.as_bytes())
+    );
+    assert_eq!(lead_sig.as_deref(), Some(expected_lead_sig.as_str()));
+
+    // Approve the request and verify the request completes and the queue moves it to recent.
+    let approved = client
+        .post(format!("{base}/jackline/v1/admin/approvals/{id}/approve"))
+        .bearer_auth("admin-secret")
+        .json(&json!({"reason": "checked"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approved.status(), 200);
+    let (status, body) = request_task.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""type":"function_call""#), "{body}");
+    let recent_after: Value = client
+        .get(format!("{base}/jackline/v1/admin/approvals?status=recent"))
+        .bearer_auth("admin-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = recent_after["recent"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["id"] == id.as_str()
+        && r["status"] == "approved"
+        && r["votes"].as_array().map(|v| v.len()).unwrap_or(0) == 1));
+
+    for name in [provider_env, admin_env, global_secret_env, lead_secret_env] {
+        std::env::remove_var(name);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

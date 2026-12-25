@@ -332,6 +332,8 @@ enum KeysCommand {
 enum ApprovalsCommand {
     /// List pending and recent approval requests.
     List,
+    /// Show one approval with votes, escalations and audit entries.
+    Show { id: String },
     /// Approve one exact pending call by its request id.
     Approve {
         id: String,
@@ -655,6 +657,11 @@ fn main() -> Result<()> {
                 ApprovalsCommand::List => (
                     reqwest::Method::GET,
                     "/jackline/v1/admin/approvals".to_string(),
+                    None,
+                ),
+                ApprovalsCommand::Show { id } => (
+                    reqwest::Method::GET,
+                    format!("/jackline/v1/admin/approvals/{id}"),
                     None,
                 ),
                 ApprovalsCommand::Approve { id, by, reason } => (

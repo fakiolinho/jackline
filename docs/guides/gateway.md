@@ -688,7 +688,30 @@ jackline-gateway approvals deny <id> --reason "not on the vendor list"
 
 The same endpoints are `GET /jackline/v1/admin/approvals` and `POST /jackline/v1/admin/approvals/{id}/{approve,deny}` with the admin key (`{"by": "...", "reason": "..."}`). Admin decisions are journaled and unblock a waiting stream immediately; if the gateway restarted, the retried request consumes the approved decision.
 
+`GET /jackline/v1/admin/approvals` accepts `status=pending|recent|all` (default `all`), `tool`, `scope`, `run` and `limit` (1–500, default 50) and returns `required_approvals` plus per-row `votes` and `remaining_approvals` for pending requests. `GET /jackline/v1/admin/approvals/{id}` returns one approval with its votes, escalation tiers and audit entries; the CLI exposes the same detail as `jackline-gateway approvals show <id>`.
+
 **Quorum approvals.** Set `[approvals] required_approvals = 2` (or more) to require that many distinct authenticated approvers before an exact call is released. Approvals by named `[[admin.keys]]`/OIDC actors are recorded in the journal's `approval_votes` table; a repeated vote from the same actor is idempotent and does not count twice, and any `deny` still denies immediately. A partial approval returns `200` with `"status": "pending"`, `votes` and `remaining_approvals`; reaching the quorum sets `status` to `approved` with `by` listing the approvers and `votes` included. Partial votes are audited as `approval.vote`; the final decision is `approval.approve`/`approval.deny`. Quorum needs distinct authenticated actors, so use named admin keys or OIDC (the legacy shared admin key counts as one actor).
+
+**Escalation tiers.** Add one or more `[[approvals.escalations]]` tiers to nudge approvers while a request is still pending (each `after_seconds` must be at least 1 and less than `approvals.timeout_seconds`):
+
+```toml
+[approvals]
+timeout_seconds = 120
+required_approvals = 2
+
+[[approvals.escalations]]
+after_seconds = 30
+name = "oncall"                 # default tier-<n>
+# no webhook_url: uses the global [alerts] webhook
+
+[[approvals.escalations]]
+after_seconds = 75
+name = "lead"
+webhook_url = "https://hooks.example.test/lead"
+webhook_secret_env = "LEAD_ALERT_SECRET"
+```
+
+A background sweep (every second) emits a signed `approval_escalated` alert event once per tier/approval with `approval_id`, `run_id`, `scope`, `tool`, `reason`, `expires_at_ms`, `tier`, `tier_index` and `elapsed_seconds` (metadata only, no arguments/labels/prompts/outputs). Fired tiers are recorded in the journal's `approval_escalations` table and audited as `approval.escalate` (`actor="gateway"`, `role="system"`); tier overrides use their own webhook/secret, otherwise the global `[alerts]` service is used.
 
 The decision and requester details are journaled in `tool_detail` (`approval.status`, `by`, `reason`, `digest`), and the report/tool verdict is `ok` when approved, `blocked_flow` when denied or timed out. Shadow mode never calls the webhook or admin API; it records `would_block_flow`.
 

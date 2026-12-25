@@ -42,6 +42,7 @@ pub const ALERT_EVENTS: &[&str] = &[
     "call_refused",
     "tool_blocked",
     "approval_requested",
+    "approval_escalated",
     "approval_denied",
     "tripwire",
     "egress_refused",
@@ -158,6 +159,26 @@ pub struct ApprovalsConfig {
     /// exact call. A denial from any approver still denies immediately.
     #[serde(default = "default_required_approvals")]
     pub required_approvals: u32,
+    /// Tiered escalation notifications for still-pending approvals.
+    #[serde(default)]
+    pub escalations: Vec<ApprovalEscalationConfig>,
+}
+
+/// One escalation tier from `[[approvals.escalations]]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalEscalationConfig {
+    /// Seconds after the approval request was journaled to trigger this tier.
+    pub after_seconds: u64,
+    /// Tier name recorded in escalation events/audit (default `tier-<n>`).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional webhook override; otherwise the global `[alerts]` webhook is used.
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    /// Optional signing secret env for the override webhook.
+    #[serde(default)]
+    pub webhook_secret_env: Option<String>,
 }
 
 impl Default for ApprovalsConfig {
@@ -167,6 +188,7 @@ impl Default for ApprovalsConfig {
             webhook_secret_env: default_approval_secret_env(),
             timeout_seconds: default_approval_timeout(),
             required_approvals: default_required_approvals(),
+            escalations: Vec::new(),
         }
     }
 }
@@ -1038,6 +1060,39 @@ impl Config {
         if raw.approvals.required_approvals == 0 {
             bail!("approvals.required_approvals must be at least 1");
         }
+        if raw.approvals.timeout_seconds == 0 {
+            bail!("approvals.timeout_seconds must be at least 1");
+        }
+        let mut escalation_names = std::collections::HashSet::new();
+        for (idx, tier) in raw.approvals.escalations.iter().enumerate() {
+            if tier.after_seconds == 0 {
+                bail!("approvals.escalations[{idx}].after_seconds must be at least 1");
+            }
+            if tier.after_seconds >= raw.approvals.timeout_seconds {
+                bail!("approvals.escalations[{idx}].after_seconds must be less than approvals.timeout_seconds");
+            }
+            if let Some(name) = &tier.name {
+                let name = name.trim();
+                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+                    bail!("approvals.escalations[{idx}].name must be 1-128 printable characters");
+                }
+                if !escalation_names.insert(name.to_string()) {
+                    bail!("approvals.escalations[].name {name:?} is used more than once");
+                }
+            }
+            if let Some(url) = &tier.webhook_url {
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    bail!("approvals.escalations[{idx}].webhook_url must start with http:// or https://");
+                }
+            }
+            if tier
+                .webhook_secret_env
+                .as_deref()
+                .is_some_and(|e| e.trim().is_empty())
+            {
+                bail!("approvals.escalations[{idx}].webhook_secret_env must not be empty");
+            }
+        }
         if let Some(d) = &raw.delegation {
             if d.token_ttl_seconds == 0 {
                 bail!("delegation.token_ttl_seconds must be at least 1");
@@ -1349,6 +1404,39 @@ mod tests {
             "journal = \"j.db\"\n[upstream]\nbase_url = \"https://x/v1\"\n[approvals]\nrequired_approvals = 0\n"
         )
         .is_err());
+        let escalated = Config::parse(
+            r#"
+            journal = "j.db"
+            [upstream]
+            base_url = "https://api.openai.com/v1"
+            [approvals]
+            timeout_seconds = 30
+            [[approvals.escalations]]
+            after_seconds = 10
+            name = "oncall"
+            [[approvals.escalations]]
+            after_seconds = 20
+            name = "lead"
+            webhook_url = "https://hooks.example.test/lead"
+            webhook_secret_env = "LEAD_SECRET"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(escalated.approvals.escalations.len(), 2);
+        assert_eq!(escalated.approvals.escalations[0].after_seconds, 10);
+        assert_eq!(
+            escalated.approvals.escalations[1].name.as_deref(),
+            Some("lead")
+        );
+        for bad in [
+            "[approvals]\ntimeout_seconds = 30\n[[approvals.escalations]]\nafter_seconds = 0\n",
+            "[approvals]\ntimeout_seconds = 30\n[[approvals.escalations]]\nafter_seconds = 30\n",
+            "[approvals]\ntimeout_seconds = 30\n[[approvals.escalations]]\nafter_seconds = 10\nname = \"same\"\n[[approvals.escalations]]\nafter_seconds = 20\nname = \"same\"\n",
+            "[approvals]\ntimeout_seconds = 30\n[[approvals.escalations]]\nafter_seconds = 10\nwebhook_url = \"ftp://x\"\n",
+        ] {
+            let text = format!("journal = \"j.db\"\n[upstream]\nbase_url = \"https://x/v1\"\n{bad}");
+            assert!(Config::parse(&text).is_err(), "should reject {bad}");
+        }
     }
 
     #[test]

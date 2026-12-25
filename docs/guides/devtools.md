@@ -121,6 +121,18 @@ an effect, or call `JacklineDevtools.mount(...)` inside a `useEffect` and
 `remove()` it in cleanup. The component is dependency-free and the drawer
 styles live in shadow DOM, so host app CSS does not leak in.
 
+## Approvals queue
+
+Start the local UI with a gateway URL and the name of an environment variable (or `*_FILE`) holding an admin key. The DevTools server proxies the approvals API server-side, so the browser never receives the admin key:
+
+```bash
+export JACKLINE_ADMIN_KEY=admin-secret
+jackline --journal gateway.db ui \
+  --gateway-url http://127.0.0.1:8080 --admin-key-env JACKLINE_ADMIN_KEY
+```
+
+The **Approvals** tab lists pending requests with tool, run/scope, reason, labels, arguments, quorum progress/votes and expiry, plus recent decisions. Approve/Deny buttons call the same-origin DevTools proxy (`POST /api/approvals/{id}/approve|deny`), which forwards to the gateway admin API with the server-side key; cross-origin writes are rejected. `GET /api/approvals` and `GET /api/approvals/{id}` proxy the list (filters `status`, `tool`, `scope`, `run`, `limit`) and detail endpoints. `/api/health` advertises `approvals: true`. Without `--gateway-url` the tab shows a disabled hint and the proxy returns 503 for writes.
+
 ## Annotations
 
 The devtools UI and API include local human feedback for runs and spans,
