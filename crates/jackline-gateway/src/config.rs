@@ -154,6 +154,10 @@ pub struct ApprovalsConfig {
     pub webhook_secret_env: String,
     #[serde(default = "default_approval_timeout")]
     pub timeout_seconds: u64,
+    /// Number of distinct authenticated approvers required to approve one
+    /// exact call. A denial from any approver still denies immediately.
+    #[serde(default = "default_required_approvals")]
+    pub required_approvals: u32,
 }
 
 impl Default for ApprovalsConfig {
@@ -162,8 +166,13 @@ impl Default for ApprovalsConfig {
             webhook_url: None,
             webhook_secret_env: default_approval_secret_env(),
             timeout_seconds: default_approval_timeout(),
+            required_approvals: default_required_approvals(),
         }
     }
+}
+
+fn default_required_approvals() -> u32 {
+    1
 }
 
 fn default_approval_secret_env() -> String {
@@ -1026,6 +1035,9 @@ impl Config {
         if raw.tripwires.window_seconds == 0 {
             bail!("tripwires.window_seconds must be at least 1");
         }
+        if raw.approvals.required_approvals == 0 {
+            bail!("approvals.required_approvals must be at least 1");
+        }
         if let Some(d) = &raw.delegation {
             if d.token_ttl_seconds == 0 {
                 bail!("delegation.token_ttl_seconds must be at least 1");
@@ -1320,7 +1332,23 @@ mod tests {
             "https://bedrock-runtime.eu-west-1.amazonaws.com"
         );
         assert_eq!(c.approvals.timeout_seconds, 30);
+        assert_eq!(c.approvals.required_approvals, 1);
         assert!(c.approvals.webhook_url.is_some());
+        let quorum = Config::parse(
+            r#"
+            journal = "j.db"
+            [upstream]
+            base_url = "https://api.openai.com/v1"
+            [approvals]
+            required_approvals = 2
+            "#,
+        )
+        .unwrap();
+        assert_eq!(quorum.approvals.required_approvals, 2);
+        assert!(Config::parse(
+            "journal = \"j.db\"\n[upstream]\nbase_url = \"https://x/v1\"\n[approvals]\nrequired_approvals = 0\n"
+        )
+        .is_err());
     }
 
     #[test]

@@ -203,6 +203,27 @@ pub struct AdminAuditRow {
     pub detail: Option<String>,
 }
 
+/// One approver's vote on an approval request (quorum approvals).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalVoteRow {
+    pub actor: String,
+    pub decision: String,
+    pub reason: Option<String>,
+    pub at_ms: u64,
+}
+
+/// Result of an approval decision under quorum rules.
+#[derive(Debug, Clone)]
+pub enum ApprovalDecision {
+    NotFound,
+    Pending {
+        row: ApprovalRow,
+        votes: Vec<ApprovalVoteRow>,
+        remaining: u32,
+    },
+    Decided(ApprovalRow),
+}
+
 /// One recorded policy version in the journal's history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PolicyVersionRow {
@@ -368,6 +389,25 @@ fn policy_version_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PolicyVersionRo
     })
 }
 
+fn approval_votes_with(
+    conn: &rusqlite::Connection,
+    approval_id: &str,
+) -> Result<Vec<ApprovalVoteRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT actor, decision, reason, at_ms FROM approval_votes
+         WHERE approval_id = ?1 ORDER BY at_ms, actor",
+    )?;
+    let rows = stmt.query_map(params![approval_id], |r| {
+        Ok(ApprovalVoteRow {
+            actor: r.get(0)?,
+            decision: r.get(1)?,
+            reason: r.get(2)?,
+            at_ms: r.get::<_, i64>(3)? as u64,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 impl Journal {
     /// Open the journal; run heads are signed with `JACKLINE_JOURNAL_KEY` if it is set.
     pub fn open(path: &Path) -> Result<Self> {
@@ -525,6 +565,14 @@ impl Journal {
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 version     TEXT    NOT NULL,
                 recorded_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS approval_votes (
+                approval_id TEXT    NOT NULL,
+                actor       TEXT    NOT NULL,
+                decision    TEXT    NOT NULL,
+                reason      TEXT,
+                at_ms       INTEGER NOT NULL,
+                PRIMARY KEY (approval_id, actor)
              );",
         )?;
         conn.execute(
@@ -1424,6 +1472,132 @@ impl Journal {
         )?;
         drop(conn);
         self.approval_by_row_id(row_id)
+    }
+
+    /// Every vote recorded for an approval request.
+    pub fn approval_votes(&self, approval_id: &str) -> Result<Vec<ApprovalVoteRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        approval_votes_with(&conn, approval_id)
+    }
+
+    /// Decide an approval with optional quorum: distinct authenticated voters
+    /// are required for `approve`; any `denied` decision decides immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_approval_quorum(
+        &self,
+        request_id: &str,
+        status: &str,
+        voter: &str,
+        by: &str,
+        reason: Option<&str>,
+        at_ms: u64,
+        required: u32,
+    ) -> Result<ApprovalDecision> {
+        let required = required.max(1);
+        let mut conn = self.conn.lock().expect("journal lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row_id: Option<i64> = tx
+            .query_row(
+                "SELECT row_id FROM approvals
+                 WHERE id = ?1 AND status = 'pending' AND consumed_ms IS NULL
+                   AND expires_at_ms > ?2
+                 ORDER BY row_id DESC LIMIT 1",
+                params![request_id, at_ms.min(i64::MAX as u64) as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(row_id) = row_id else {
+            tx.commit()?;
+            return Ok(ApprovalDecision::NotFound);
+        };
+        if status != "approved" {
+            tx.execute(
+                "INSERT INTO approval_votes (approval_id, actor, decision, reason, at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (approval_id, actor) DO UPDATE SET
+                    decision = excluded.decision, reason = excluded.reason,
+                    at_ms = excluded.at_ms",
+                params![
+                    request_id,
+                    voter,
+                    status,
+                    reason,
+                    at_ms.min(i64::MAX as u64) as i64
+                ],
+            )?;
+            tx.execute(
+                "UPDATE approvals SET status = ?1, by = ?2, decision_reason = ?3, decided_at_ms = ?4
+                 WHERE row_id = ?5 AND status = 'pending'",
+                params![
+                    status,
+                    by,
+                    reason,
+                    at_ms.min(i64::MAX as u64) as i64,
+                    row_id
+                ],
+            )?;
+            tx.commit()?;
+            drop(conn);
+            let row = self
+                .approval_by_row_id(row_id)?
+                .ok_or_else(|| anyhow::anyhow!("approval row {row_id} disappeared"))?;
+            return Ok(ApprovalDecision::Decided(row));
+        }
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT decision FROM approval_votes WHERE approval_id = ?1 AND actor = ?2",
+                params![request_id, voter],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.is_none() {
+            tx.execute(
+                "INSERT INTO approval_votes (approval_id, actor, decision, reason, at_ms)
+                 VALUES (?1, ?2, 'approved', ?3, ?4)",
+                params![request_id, voter, reason, at_ms.min(i64::MAX as u64) as i64],
+            )?;
+        }
+        let mut votes = approval_votes_with(&tx, request_id)?;
+        let approvals = votes.iter().filter(|v| v.decision == "approved").count() as u32;
+        if approvals >= required {
+            let names: Vec<String> = votes
+                .iter()
+                .filter(|v| v.decision == "approved")
+                .map(|v| v.actor.clone())
+                .collect();
+            let decided_by = if names.len() > 1 {
+                names.join(",")
+            } else {
+                by.to_string()
+            };
+            tx.execute(
+                "UPDATE approvals SET status = 'approved', by = ?1, decision_reason = ?2,
+                    decided_at_ms = ?3 WHERE row_id = ?4 AND status = 'pending'",
+                params![
+                    decided_by,
+                    reason,
+                    at_ms.min(i64::MAX as u64) as i64,
+                    row_id
+                ],
+            )?;
+            tx.commit()?;
+            drop(conn);
+            let row = self
+                .approval_by_row_id(row_id)?
+                .ok_or_else(|| anyhow::anyhow!("approval row {row_id} disappeared"))?;
+            return Ok(ApprovalDecision::Decided(row));
+        }
+        votes.sort_by(|a, b| a.at_ms.cmp(&b.at_ms).then_with(|| a.actor.cmp(&b.actor)));
+        tx.commit()?;
+        drop(conn);
+        let row = self
+            .approval_by_row_id(row_id)?
+            .ok_or_else(|| anyhow::anyhow!("approval row {row_id} disappeared"))?;
+        Ok(ApprovalDecision::Pending {
+            row,
+            votes,
+            remaining: required - approvals,
+        })
     }
 
     /// Mark an approved row as used. Atomic, so two retries of the same call
