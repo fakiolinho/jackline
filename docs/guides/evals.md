@@ -287,6 +287,32 @@ reports the loaded dataset's `name`, `version` and `content_sha256` under
 rubric + judge experiment. Annotation promotion from `jackline annotations
 --promote` now emits the same versioned dataset envelope.
 
+## Turnkey CI/CD gate
+
+`jackline gate` combines the eval regression gate, optional judge calibration
+thresholds and optional library policy simulation into one CI command:
+
+```bash
+jackline --journal runs.db eval cases.json --out previous.json   # once, from a known-good run
+jackline --journal runs.db gate cases.json \
+  --baseline previous.json \
+  --judge-model myapp.models:cheap_judge --rubric "Pass when accurate." --judge-budget-usd 0.05 \
+  --calibrate runs.db.annotations.jsonl --min-kappa 0.6 --min-accuracy 0.85 \
+  --policy candidate-policy.json --since 30d --max-blocked-runs 0 \
+  --out gate-report.json
+```
+
+The gate runs the same eval/replay/judge flow as `jackline eval`, requires no
+failed cases and no baseline regressions, checks calibration kappa/accuracy
+when thresholds are given (missing/undefined kappa fails a `--min-kappa` gate),
+and simulates `--policy` over recorded library runs, failing when more than
+`--max-blocked-runs` runs would be blocked. `--since` limits simulation to
+recent runs. The JSON report (`jackline-ci-gate/1`) has `ok`, a `checks` list
+(`eval`, optional `judge_calibration`, optional `policy_simulation` with
+`runs_blocked`/`runs_need_human`/`runs`/`evaluated`), the full `eval` report and
+`policy_simulation` details; the process exits 0 only when every check passes.
+Use `--json` for machine-readable output and `--out` to persist the report.
+
 ## Datasets and workflow in DevTools
 
 Start `jackline ui --journal runs.db --dataset tests/eval/cases.json` to browse
