@@ -73,7 +73,7 @@ def test_run_dev_starts_devtools_embed_and_gateway(monkeypatch, tmp_path, capsys
     config = tmp_path / "jackline.toml"
     config.write_text(
         f'listen = "127.0.0.1:{gateway_port}"\n'
-        f'journal = "{(tmp_path / "runs.db").resolve()}"\n'
+        f'journal = "{(tmp_path / "runs.db").resolve().as_posix()}"\n'
         'mode = "enforce"\n'
         "[upstream]\n"
         'base_url = "https://api.openai.com/v1"\n'
