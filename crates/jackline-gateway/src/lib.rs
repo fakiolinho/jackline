@@ -45,6 +45,7 @@ pub mod oidc;
 pub mod otel;
 pub mod otlp_proto;
 pub mod policy;
+pub mod policy_bundle;
 pub mod proxy;
 pub mod redact;
 pub mod refusal;

@@ -738,7 +738,26 @@ jackline-gateway policy history --journal gateway.db
 jackline-gateway policy check --config jackline.toml --journal gateway.db --json
 ```
 
-At startup the gateway records a new `policy_versions` row only when the version differs from the last one in that journal, logs it, and writes a `policy.load` entry to the admin audit log (`actor="gateway"`, `role="system"`, detail includes `previous=...`). `GET /jackline/v1/admin/status` includes `policy_version`; `GET /jackline/v1/admin/policy?limit=50` returns the current version plus recorded history (requires `viewer` or above). That gives reviewers a durable record of which policy version a gateway ran with and lets CI catch configuration drift before deployment. Signed bundles, review/promotion workflow and rollback are the next steps in the [enterprise roadmap](../enterprise-roadmap.md).
+At startup the gateway records a new `policy_versions` row only when the version differs from the last one in that journal, logs it, and writes a `policy.load` entry to the admin audit log (`actor="gateway"`, `role="system"`, detail includes `previous=...`). `GET /jackline/v1/admin/status` includes `policy_version`; `GET /jackline/v1/admin/policy?limit=50` returns the current version plus recorded history (requires `viewer` or above). That gives reviewers a durable record of which policy version a gateway ran with and lets CI catch configuration drift before deployment. ### Signed policy bundles
+
+A policy config can be signed with a detached Ed25519 signature over the exact config bytes; `serve --policy-signature` refuses to start unless the signature verifies:
+
+```bash
+# Generate an Ed25519 key pair (hex private seed + public key); keep the private key in a vault.
+jackline-gateway policy keygen --json
+
+export JACKLINE_POLICY_SIGNING_KEY=<private hex from keygen>
+jackline-gateway policy sign --config jackline.toml --out jackline.toml.sig
+
+export JACKLINE_POLICY_PUBLIC_KEY=<public hex from keygen>
+jackline-gateway policy verify --config jackline.toml --signature jackline.toml.sig
+
+# Enforce the signature at startup (fails closed before binding/listening):
+jackline-gateway serve --config jackline.toml \
+  --policy-signature jackline.toml.sig --policy-public-key-env JACKLINE_POLICY_PUBLIC_KEY
+```
+
+The signature file is JSON: `type = "jackline-policy-signature/1"`, `algorithm = "ed25519"`, `policy_version` and a base64 signature. Verification recomputes the semantic policy version, checks it matches the signed `policy_version`, then verifies the signature over the exact config bytes; changing any config byte (including operational settings) or using a different key fails. Keys can be given as 64 hex characters or base64 (32 bytes) and support the usual `*_FILE` secret mounts through `--key-env`/`--public-key-env`. Signing keys never appear in the signature file, config or journal. Review/approval workflow, promotion/rollback and pre-rollout simulation are the next steps in the [enterprise roadmap](../enterprise-roadmap.md).
 
 ## Audit evidence export
 

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use jackline_gateway::journal::Erase;
@@ -28,6 +28,12 @@ enum Command {
     Serve {
         #[arg(long, default_value = "jackline.toml")]
         config: PathBuf,
+        /// Detached Ed25519 policy signature file; requires the public key env.
+        #[arg(long)]
+        policy_signature: Option<PathBuf>,
+        /// Environment variable (or *_FILE) with the Ed25519 public key (hex or base64).
+        #[arg(long, default_value = "JACKLINE_POLICY_PUBLIC_KEY")]
+        policy_public_key_env: String,
     },
     /// What enforcing would have refused, cost per scope, and added latency.
     Report {
@@ -207,6 +213,32 @@ enum AuditCommand {
 
 #[derive(Subcommand)]
 enum PolicyCommand {
+    /// Generate an Ed25519 key pair for signing policy bundles.
+    Keygen {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign a config file, writing the detached signature JSON.
+    Sign {
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        /// Environment variable (or *_FILE) with the private key (hex or base64).
+        #[arg(long, default_value = "JACKLINE_POLICY_SIGNING_KEY")]
+        key_env: String,
+        /// Signature output file (default: stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify a detached policy signature with the public key.
+    Verify {
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        signature: PathBuf,
+        /// Environment variable (or *_FILE) with the public key (hex or base64).
+        #[arg(long, default_value = "JACKLINE_POLICY_PUBLIC_KEY")]
+        public_key_env: String,
+    },
     /// Print the semantic policy version of a config file.
     Version {
         #[arg(long, default_value = "jackline.toml")]
@@ -362,7 +394,32 @@ fn journal_path(journal: Option<PathBuf>, config: &std::path::Path) -> Result<Pa
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { config } => {
+        Command::Serve {
+            config,
+            policy_signature,
+            policy_public_key_env,
+        } => {
+            if let Some(signature_path) = policy_signature {
+                let public_key = jackline_gateway::secrets::required(&policy_public_key_env)
+                    .context("a policy signature was supplied, but its public key isn't set")?;
+                let config_text = std::fs::read_to_string(&config)
+                    .with_context(|| format!("can't read {}", config.display()))?;
+                let signature_text = std::fs::read_to_string(&signature_path)
+                    .with_context(|| format!("can't read {}", signature_path.display()))?;
+                let version = jackline_gateway::policy_bundle::verify_policy(
+                    &config_text,
+                    &signature_text,
+                    &public_key,
+                )
+                .with_context(|| {
+                    format!(
+                        "policy signature check failed for {} ({})",
+                        config.display(),
+                        signature_path.display()
+                    )
+                })?;
+                eprintln!("policy signature verified: {version}");
+            }
             tracing_subscriber::fmt()
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
@@ -689,6 +746,66 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Policy { command } => match command {
+            PolicyCommand::Keygen { json } => {
+                let (private, public) = jackline_gateway::policy_bundle::generate_keypair()?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "algorithm": "ed25519",
+                            "private_key": private,
+                            "public_key": public
+                        }))?
+                    );
+                } else {
+                    println!("algorithm: ed25519");
+                    println!("private_key: {private}");
+                    println!("public_key: {public}");
+                }
+                Ok(())
+            }
+            PolicyCommand::Sign {
+                config,
+                key_env,
+                out,
+            } => {
+                let text = std::fs::read_to_string(&config)
+                    .with_context(|| format!("can't read {}", config.display()))?;
+                let private = jackline_gateway::secrets::required(&key_env)?;
+                let signature = jackline_gateway::policy_bundle::sign_policy(&text, &private)?;
+                let rendered = format!("{}\n", serde_json::to_string_pretty(&signature)?);
+                if let Some(path) = out {
+                    std::fs::write(&path, rendered)
+                        .with_context(|| format!("can't write {}", path.display()))?;
+                    eprintln!(
+                        "signed {} -> {} (policy {})",
+                        config.display(),
+                        path.display(),
+                        signature["policy_version"].as_str().unwrap_or("?")
+                    );
+                } else {
+                    print!("{rendered}");
+                }
+                Ok(())
+            }
+            PolicyCommand::Verify {
+                config,
+                signature,
+                public_key_env,
+            } => {
+                let text = std::fs::read_to_string(&config)
+                    .with_context(|| format!("can't read {}", config.display()))?;
+                let signature_text = std::fs::read_to_string(&signature)
+                    .with_context(|| format!("can't read {}", signature.display()))?;
+                let public = jackline_gateway::secrets::required(&public_key_env)?;
+                let version = jackline_gateway::policy_bundle::verify_policy(
+                    &text,
+                    &signature_text,
+                    &public,
+                )?;
+                println!("ok: policy signature verified for {version}");
+                Ok(())
+            }
             PolicyCommand::Version { config, json } => {
                 let path = config.display().to_string();
                 let config = Config::load(&config)?;
