@@ -738,7 +738,18 @@ jackline-gateway policy history --journal gateway.db
 jackline-gateway policy check --config jackline.toml --journal gateway.db --json
 ```
 
-At startup the gateway records a new `policy_versions` row only when the version differs from the last one in that journal, logs it, and writes a `policy.load` entry to the admin audit log (`actor="gateway"`, `role="system"`, detail includes `previous=...`). `GET /jackline/v1/admin/status` includes `policy_version`; `GET /jackline/v1/admin/policy?limit=50` returns the current version plus recorded history (requires `viewer` or above). That gives reviewers a durable record of which policy version a gateway ran with and lets CI catch configuration drift before deployment. ### Signed policy bundles
+For review before deployment, show the semantic changes between two configs:
+
+```bash
+jackline-gateway policy diff --from old.toml --to new.toml
+jackline-gateway policy diff --from old.toml --to new.toml --json
+```
+
+The diff compares the same canonical safety-relevant fields as `policy_version` (so comments, order and operational settings are ignored), returning `from_version`, `to_version`, `changed` and per-path `added`/`removed`/`changed` entries with old/new values.
+
+At startup the gateway records a new `policy_versions` row only when the version differs from the last one in that journal, logs it, and writes a `policy.load` entry to the admin audit log (`actor="gateway"`, `role="system"`, detail includes `previous=...`). `GET /jackline/v1/admin/status` includes `policy_version`; `GET /jackline/v1/admin/policy?limit=50` returns the current version plus recorded history (requires `viewer` or above). That gives reviewers a durable record of which policy version a gateway ran with and lets CI catch configuration drift before deployment.
+
+### Signed policy bundles
 
 A policy config can be signed with a detached Ed25519 signature over the exact config bytes; `serve --policy-signature` refuses to start unless the signature verifies:
 

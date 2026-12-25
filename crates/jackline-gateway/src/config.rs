@@ -1235,8 +1235,9 @@ fn normalize_toml_value(value: toml::Value) -> serde_json::Value {
     }
 }
 
-/// Compute the semantic policy version of a TOML gateway config.
-pub fn policy_version_from_text(text: &str) -> Result<String> {
+/// The canonical JSON of the safety-relevant top-level config that
+/// `policy_version` hashes.
+pub fn semantic_policy_json(text: &str) -> Result<serde_json::Value> {
     let doc: toml::Value = toml::from_str(text)?;
     let toml::Value::Table(mut table) = doc else {
         bail!("gateway config must be a TOML table");
@@ -1244,7 +1245,12 @@ pub fn policy_version_from_text(text: &str) -> Result<String> {
     for key in POLICY_VERSION_EXCLUDED {
         table.remove(*key);
     }
-    let canonical = normalize_toml_value(toml::Value::Table(table));
+    Ok(normalize_toml_value(toml::Value::Table(table)))
+}
+
+/// Compute the semantic policy version of a TOML gateway config.
+pub fn policy_version_from_text(text: &str) -> Result<String> {
+    let canonical = semantic_policy_json(text)?;
     let bytes = serde_json::to_vec(&canonical)?;
     Ok(format!("blake3:{}", blake3::hash(&bytes).to_hex()))
 }
