@@ -176,8 +176,12 @@ Immediate slices, in order:
 
 ### Phase 2 — Quality and knowledge moat
 
-7. **Online eval guardrails**: sampled production judges/code evals,
-   regression alerts, canary/shadow gates, judge calibration and CI/CD gates.
+7. **Online eval guardrails** (in progress): sampled production code/LLM-judge
+   evals over live journals, idempotent JSONL results and signed
+   `quality_eval_failed`/rolling-window `quality_regression` alerts are
+   implemented in `jl.online_evals` + `jackline online-evals`. Still next:
+   canary/shadow/A-B rollout gates, judge calibration against SME labels and
+   turnkey CI/CD gates.
 8. **Team annotation/eval workflow**: shared queues, SME review, dataset and
    experiment versioning, incident → eval → policy loop.
 9. **Safe context/RAG governance and quarantined extraction**.

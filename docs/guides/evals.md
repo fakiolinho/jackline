@@ -152,6 +152,80 @@ jackline --journal runs.db eval cases.json \
 Use a cheap model and explicit rubric; the budget is enforced per judged case.
 
 
+## Online eval guardrails
+
+Online eval guardrails watch finished runs in a live journal, sample them, run
+code checks and/or a budgeted judge out of band, and record results as JSONL
+for monitoring and alerts. They never re-run or change an agent run.
+
+Rules are a JSON file of eval expectations plus sampling/filter settings:
+
+```json
+{
+  "name": "support-prod",
+  "alerts": {"window": 20, "min_samples": 5, "max_failure_rate": 0.2, "on_failure": true},
+  "rules": [
+    {
+      "id": "completed",
+      "sample_rate": 0.1,
+      "when": {"status": ["completed", "failed"], "min_effects": 1},
+      "expect": {"status": "completed", "refused": false, "max_cost_usd": 0.01},
+      "judge": true
+    },
+    {
+      "id": "refusal",
+      "sample_rate": 1.0,
+      "when": {"refused": true},
+      "expect": {"refused": true}
+    }
+  ]
+}
+```
+
+`sample_rate` is deterministic per `(rule_set, rule_id, run_id)`, so a scan can
+be retried without changing which runs are sampled. `when` filters snapshots
+before evaluation (`status`, `refused`, `tools_include`/`tools_exclude`,
+`min_effects`/`max_effects`, `min_cost_usd`/`max_cost_usd`); `expect` uses the
+same checks as `jackline eval` cases. Results are stored as
+`jackline.online_eval/1` JSONL records and keyed by `(rule_id, run_id)`, so
+existing records are never evaluated twice.
+
+```bash
+jackline --journal runs.db online-evals --rules online-rules.json --out online.jsonl --once
+jackline --journal runs.db online-evals --rules online-rules.json --interval 5 \
+  --judge-model myapp.models:cheap_judge --rubric "Pass when the answer is accurate." \
+  --judge-budget-usd 0.05 --alert-url https://hooks.example.test/quality
+```
+
+`--once` evaluates the current journal and exits 1 if any new evaluation
+failed. Without `--once`, the worker polls the journal every `--interval`
+seconds. `--judge-model`/`--judge` run only rules with `judge: true`; the LLM
+judge uses `jl.evals.llm_judge` and its hard per-sample budget (default $0.25,
+2 minutes, 2 steps) in a separate in-memory journal so judge runs never
+pollute production runs. `--alert-url` receives best-effort JSON events signed
+with `x-jackline-signature: sha256=<HMAC>` from `--alert-secret-env` (default
+`JACKLINE_ALERT_SECRET`, supports `*_FILE`):
+
+- `quality_eval_failed`: one sample failed (`rule_set`, `rule_id`, `run_id`,
+  `status`, `failed_checks` names only, no payloads/judge text).
+- `quality_regression`: a rolling failure-rate window crossed
+  `max_failure_rate` after at least `min_samples` samples (`samples`, `failed`,
+  `failure_rate`, `max_failure_rate`).
+
+```python
+import jackline as jl
+
+rules = jl.online_evals.load_rules("online-rules.json")
+results = jl.online_evals.run_once(
+    rules, journal="runs.db", out="online.jsonl",
+    judge=jl.evals.llm_judge(cheap_model, "Pass when the answer is accurate."),
+)
+```
+
+This is the first online guardrail slice: the local worker records quality
+signals and alerts without agent-side latency. Canary/shadow/A-B rollout gates,
+baseline dataset comparisons and distributed scale storage are follow-ups.
+
 ## Datasets and workflow in DevTools
 
 Start `jackline ui --journal runs.db --dataset tests/eval/cases.json` to browse

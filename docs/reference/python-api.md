@@ -484,6 +484,24 @@ Promotes positive or explicitly `expect:*`-tagged annotations into eval cases;
 returns `{name, cases, promoted, skipped}`. Negative/unclear annotations are
 skipped unless they carry an explicit expectation tag.
 
+### `jl.online_evals`
+
+```python
+rules = jl.online_evals.load_rules("online-rules.json")
+results = jl.online_evals.run_once(
+    rules, journal="runs.db", out="online.jsonl",
+    judge=jl.evals.llm_judge(cheap_model, "Pass when accurate."),
+    alert_url="https://hooks.example.test/quality", alert_secret="...",
+)
+```
+
+Watches finished runs in a journal, applies deterministic `sample_rate` and
+`when` filters, evaluates `expect` checks (and optional budgeted judge), appends
+`jackline.online_eval/1` JSONL records idempotently to `out`, and optionally
+posts signed `quality_eval_failed` / rolling-window `quality_regression` alerts.
+Pass `run_ids=` to limit a pass. See
+[Online eval guardrails](../guides/evals.md#online-eval-guardrails).
+
 ### `jl.integrations`
 
 Optional dependency-free instrumentation helpers:
