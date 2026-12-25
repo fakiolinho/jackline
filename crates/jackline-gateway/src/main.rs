@@ -298,6 +298,12 @@ enum PolicyCommand {
         public_key_env: String,
         #[arg(long, default_value = "local")]
         by: String,
+        /// Optional recorded journal to simulate the candidate against before promoting.
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        /// With --journal, refuse promotion when more recorded calls would newly be refused.
+        #[arg(long, default_value_t = 0)]
+        max_new_refusals: u64,
         #[arg(long)]
         json: bool,
     },
@@ -1038,6 +1044,8 @@ fn main() -> Result<()> {
                 store,
                 public_key_env,
                 by,
+                journal,
+                max_new_refusals,
                 json,
             } => {
                 let config_text = std::fs::read_to_string(&config)
@@ -1045,14 +1053,46 @@ fn main() -> Result<()> {
                 let signature_text = std::fs::read_to_string(&signature)
                     .with_context(|| format!("can't read {}", signature.display()))?;
                 let public = jackline_gateway::secrets::required(&public_key_env)?;
-                let out = jackline_gateway::policy_store::promote(
+                let now = server::now_ms();
+                let mut simulation = None;
+                if let Some(journal_path) = journal {
+                    let candidate = Config::parse(&config_text)?;
+                    let j = Journal::open_read_only(&journal_path)?;
+                    let report = jackline_gateway::policy_simulate::simulate(
+                        &j,
+                        &candidate,
+                        &jackline_gateway::policy_simulate::Window {
+                            from_ms: 0,
+                            to_ms: now.saturating_add(1),
+                            scope: None,
+                        },
+                        now,
+                    )?;
+                    let newly_blocked = report["summary"]["newly_blocked"].as_u64().unwrap_or(0);
+                    if newly_blocked > max_new_refusals {
+                        anyhow::bail!(
+                            "promotion refused: candidate would newly refuse {newly_blocked} recorded call(s) (limit {max_new_refusals})"
+                        );
+                    }
+                    simulation = Some(serde_json::json!({
+                        "journal": journal_path.display().to_string(),
+                        "calls_evaluated": report["summary"]["calls_evaluated"],
+                        "newly_blocked": newly_blocked,
+                        "newly_requiring_approval": report["summary"]["newly_requiring_approval"],
+                        "max_new_refusals": max_new_refusals,
+                    }));
+                }
+                let mut out = jackline_gateway::policy_store::promote(
                     &store,
                     &config_text,
                     &signature_text,
                     &public,
                     &by,
-                    server::now_ms(),
+                    now,
                 )?;
+                if let Some(sim) = simulation {
+                    out["simulation"] = sim;
+                }
                 if json {
                     println!("{}", serde_json::to_string_pretty(&out)?);
                 } else {
@@ -1062,6 +1102,12 @@ fn main() -> Result<()> {
                         out["previous_version"].as_str().unwrap_or("none"),
                         store.display()
                     );
+                    if let Some(sim) = out.get("simulation") {
+                        println!(
+                            "simulation: {} calls, {} newly refused (limit {})",
+                            sim["calls_evaluated"], sim["newly_blocked"], sim["max_new_refusals"]
+                        );
+                    }
                 }
                 Ok(())
             }

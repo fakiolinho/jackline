@@ -219,6 +219,70 @@ async fn simulate_replays_recorded_calls_and_reports_candidate_changes() {
     assert_eq!(partial["summary"]["candidate"]["allow"], 1);
     assert_eq!(partial["summary"]["changes"], 0);
 
+    // Promotion gate: the same simulation can block promotion of a candidate
+    // that newly refuses recorded calls unless the limit allows it.
+    let (private, public) = jackline_gateway::policy_bundle::generate_keypair().unwrap();
+    let sig_path = dir.join("candidate-args.sig");
+    std::fs::write(
+        &sig_path,
+        serde_json::to_string_pretty(
+            &jackline_gateway::policy_bundle::sign_policy(
+                &std::fs::read_to_string(&args_path).unwrap(),
+                &private,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let public_env = format!(
+        "JLTEST_SIM_PROMOTE_PUBLIC_{}_{}",
+        std::process::id(),
+        server::now_ms()
+    );
+    std::env::set_var(&public_env, &public);
+    let store = dir.join("store");
+    let promote = |max_new_refusals: u64| {
+        Command::new(env!("CARGO_BIN_EXE_jackline-gateway"))
+            .env(&public_env, &public)
+            .args([
+                "policy",
+                "promote",
+                "--config",
+                &args_path.display().to_string(),
+                "--signature",
+                &sig_path.display().to_string(),
+                "--store",
+                &store.display().to_string(),
+                "--public-key-env",
+                &public_env,
+                "--journal",
+                &journal.display().to_string(),
+                "--max-new-refusals",
+                &max_new_refusals.to_string(),
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let blocked = promote(0);
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("promotion refused"));
+    assert!(
+        !store.join("current").exists(),
+        "refused promotion must not switch current"
+    );
+    let allowed = promote(1);
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    let promoted: Value = serde_json::from_slice(&allowed.stdout).unwrap();
+    assert_eq!(promoted["simulation"]["newly_blocked"], 1);
+    assert_eq!(promoted["simulation"]["calls_evaluated"], 1);
+    assert!(store.join("current").exists());
+
     // Text output is readable and scope/window filters work.
     let out = Command::new(env!("CARGO_BIN_EXE_jackline-gateway"))
         .args([

@@ -145,8 +145,9 @@ Immediate slices, in order:
    journal history, `policy load` audit entries, `policy check` drift gates,
    `policy diff` semantic review, Ed25519 signed policy bundles with fail-closed
    `serve --policy-signature` verification, a local bundle store with
-   promotion/rollback history, and `policy simulate` pre-rollout replay over
-   full or metadata-only recorded calls are implemented. Still next: policy
+   promotion/rollback history, `policy simulate` pre-rollout replay over full
+   or metadata-only recorded calls and a `policy promote --journal
+   --max-new-refusals` simulation gate are implemented. Still next: policy
    promotion approval workflow.
 4. **Approval queue and integrations** (implemented core): journaled approval
    queue with admin API/CLI and RBAC guards, approvals audited, signature

@@ -836,7 +836,9 @@ jackline-gateway serve --config policies/current.toml \
   --policy-signature policies/current.toml.sig --policy-public-key-env JACKLINE_POLICY_PUBLIC_KEY
 ```
 
-`promote` verifies the signature and semantic version before writing `policies/bundles/<hex>/{jackline.toml,jackline.toml.sig,meta.json}`, updating `policies/current.toml`, `current.toml.sig`, `current` and appending to `policies/history.jsonl`. `rollback` verifies the stored bundle signature again before switching; tampered stored bundles, changed configs, wrong keys and unknown versions are refused. A separate policy review/approval workflow is the remaining lifecycle step in the [enterprise roadmap](../enterprise-roadmap.md).
+`promote` verifies the signature and semantic version before writing `policies/bundles/<hex>/{jackline.toml,jackline.toml.sig,meta.json}`, updating `policies/current.toml`, `current.toml.sig`, `current` and appending to `policies/history.jsonl`. `rollback` verifies the stored bundle signature again before switching; tampered stored bundles, changed configs, wrong keys and unknown versions are refused.
+
+Add `--journal gateway.db --max-new-refusals 0` to `promote` to run the pre-rollout simulation as a promotion gate: promotion is refused before any store change if the candidate would newly refuse more recorded calls than allowed, and the JSON result includes the `simulation` summary. A separate policy review/approval workflow is the remaining lifecycle step in the [enterprise roadmap](../enterprise-roadmap.md).
 
 ### Pre-rollout policy simulation
 
