@@ -1199,10 +1199,16 @@ webhook_url = "https://hooks.example.test/jackline"
 webhook_secret_env = "JACKLINE_ALERT_SECRET"   # optional HMAC-SHA256 signing
 timeout_seconds = 5
 events = ["call_refused", "tool_blocked", "approval_requested", "approval_denied", "tripwire", "egress_refused"]
+# format = "generic" | "slack" | "teams"  # payload shape; slack sends {"text": ...}, teams a MessageCard
 ```
 
 Events are delivered asynchronously (best effort; failures are logged and never
-change the gateway response) as JSON. `approval_requested` fires once when a
+change the gateway response) as JSON. With `format = "generic"` (the default)
+the body is the full Jackline JSON below; `format = "slack"` renders a compact
+Slack/Teams-compatible `{"text": ...}` message and `format = "teams"` renders a
+Teams `MessageCard` (HMAC signing, when configured, covers the rendered body).
+Both formatted payloads include only metadata fields and never arguments,
+labels, prompts or outputs. `approval_requested` fires once when a
 new exact-call approval is journaled, with `approval_id`, `run_id`, `scope`,
 `tool`, `reason` and `expires_at_ms` (never arguments, labels, prompts or
 outputs), so a Slack/Teams/PagerDuty bridge can notify an approver who decides

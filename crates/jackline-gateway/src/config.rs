@@ -63,6 +63,18 @@ pub struct AlertsConfig {
     /// Event names to deliver; empty/unset means all known events.
     #[serde(default)]
     pub events: Vec<String>,
+    /// Payload shape: generic Jackline JSON, Slack incoming webhook or Teams card.
+    #[serde(default)]
+    pub format: AlertFormat,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertFormat {
+    #[default]
+    Generic,
+    Slack,
+    Teams,
 }
 
 impl Default for AlertsConfig {
@@ -72,6 +84,7 @@ impl Default for AlertsConfig {
             webhook_secret_env: default_alerts_secret_env(),
             timeout_seconds: default_alerts_timeout(),
             events: Vec::new(),
+            format: AlertFormat::Generic,
         }
     }
 }

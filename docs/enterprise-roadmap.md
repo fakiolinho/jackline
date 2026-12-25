@@ -149,10 +149,11 @@ Immediate slices, in order:
    and pre-rollout simulation.
 4. **Approval queue and integrations** (implemented core): journaled approval
    queue with admin API/CLI and RBAC guards, approvals audited, signature
-   alert webhooks, quorum approvals (`required_approvals` + `approval_votes`),
-   escalation tiers/events (`approval_escalated`), enriched queue detail APIs
-   and the DevTools **Approvals** tab with a server-side admin proxy are done.
-   Still next: native Slack/Teams/PagerDuty/Jira interactive connectors.
+   alert webhooks with Slack/Teams payload formats (`[alerts] format`), quorum
+   approvals (`required_approvals` + `approval_votes`), escalation
+   tiers/events (`approval_escalated`), enriched queue detail APIs and the
+   DevTools **Approvals** tab with a server-side admin proxy are done. Still
+   next: native Slack/Teams/PagerDuty/Jira interactive connectors.
 5. **Compliance evidence pack** (in progress): offline `audit export`
    (JSON/JSONL for SIEM) with journal verification, signed external
    `anchor export|verify` for deleted-run/head detection and

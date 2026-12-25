@@ -174,4 +174,24 @@ fn alerts_config_validates_url_timeout_and_events() {
         ..AlertsConfig::default()
     };
     assert!(AlertService::from_config(&cfg).unwrap().is_some());
+    let slack = Config::parse(
+        "mode = \"enforce\"\njournal = \"x.db\"\n[alerts]\nwebhook_url = \"https://hooks.slack.test/x\"\nformat = \"slack\"\n[upstream]\nbase_url = \"https://api.openai.com/v1\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        slack.alerts.format,
+        jackline_gateway::config::AlertFormat::Slack
+    );
+    let teams = Config::parse(
+        "mode = \"enforce\"\njournal = \"x.db\"\n[alerts]\nwebhook_url = \"https://hooks.example.test/x\"\nformat = \"teams\"\n[upstream]\nbase_url = \"https://api.openai.com/v1\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        teams.alerts.format,
+        jackline_gateway::config::AlertFormat::Teams
+    );
+    assert!(Config::parse(
+        "mode = \"enforce\"\njournal = \"x.db\"\n[alerts]\nwebhook_url = \"https://hooks.example.test/x\"\nformat = \"pager\"\n[upstream]\nbase_url = \"https://api.openai.com/v1\"\n"
+    )
+    .is_err());
 }
