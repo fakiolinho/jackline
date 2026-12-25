@@ -179,9 +179,10 @@ Immediate slices, in order:
 7. **Online eval guardrails** (in progress): sampled production code/LLM-judge
    evals over live journals, idempotent JSONL results and signed
    `quality_eval_failed`/rolling-window `quality_regression` alerts are
-   implemented in `jl.online_evals` + `jackline online-evals`. Still next:
-   canary/shadow/A-B rollout gates, judge calibration against SME labels and
-   turnkey CI/CD gates.
+   implemented in `jl.online_evals` + `jackline online-evals`, and
+   `jl.evals.calibrate_judge`/`jackline eval --calibrate` reports confusion,
+   agreement/kappa and disagreements against SME labels. Still next:
+   canary/shadow/A-B rollout gates and turnkey CI/CD gates.
 8. **Team annotation/eval workflow**: shared queues, SME review, dataset and
    experiment versioning, incident → eval → policy loop.
 9. **Safe context/RAG governance and quarantined extraction**.

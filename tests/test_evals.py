@@ -259,3 +259,112 @@ async def test_llm_judge_inside_running_event_loop(tmp_path):
     )
     assert report["passed"] == 1
     assert report["cases"][0]["checks"][-1]["detail"] == "async context"
+
+
+def test_judge_calibration_metrics_and_disagreements(tmp_path):
+    annotations_path = tmp_path / "ann.jsonl"
+    labels = {"r1": "good", "r2": "bad", "r3": "bad", "r4": "good", "r5": "needs-review", "r6": "good"}
+    for run_id, label in labels.items():
+        jl.annotations.add(annotations_path, target="run", target_id=run_id, label=label, author="sme")
+    report = {
+        "cases": [
+            {"id": "tp", "run_id": "r1", "checks": [{"name": "judge", "passed": True, "detail": "ok"}]},
+            {"id": "fp", "run_id": "r2", "checks": [{"name": "judge", "passed": True, "detail": "too lax"}]},
+            {"id": "tn", "run_id": "r3", "checks": [{"name": "judge", "passed": False, "detail": "correct no"}]},
+            {"id": "fn", "run_id": "r4", "checks": [{"name": "judge", "passed": False, "detail": "too strict"}]},
+            {"id": "unlabeled", "run_id": "r5", "checks": [{"name": "judge", "passed": True}]},
+            {"id": "no-judge", "run_id": "r6", "checks": [{"name": "status", "passed": True}]},
+        ]
+    }
+    calibration = jl.evals.calibrate_judge(report, annotations_path)
+    assert calibration["type"] == "jackline-judge-calibration/1"
+    assert calibration["samples"] == 4 and calibration["unlabeled"] == 1
+    assert calibration["confusion"] == {"tp": 1, "fp": 1, "tn": 1, "fn": 1}
+    assert calibration["accuracy"] == 0.5 and calibration["agreement"] == 0.5
+    assert calibration["precision"] == 0.5 and calibration["recall"] == 0.5 and calibration["f1"] == 0.5
+    assert calibration["kappa"] == 0.0
+    assert {d["id"] for d in calibration["disagreements"]} == {"fp", "fn"}
+    fp = next(d for d in calibration["disagreements"] if d["id"] == "fp")
+    assert fp == {
+        "id": "fp",
+        "run_id": "r2",
+        "judge_passed": True,
+        "judge_reason": "too lax",
+        "human_label": "bad",
+        "human_author": "sme",
+        "annotation_id": fp["annotation_id"],
+    }
+    assert fp["annotation_id"]
+
+    # Latest annotation per run wins; custom label vocabularies are supported.
+    jl.annotations.add(annotations_path, target="run", target_id="r4", label="bad")
+    updated = jl.evals.calibrate_judge(report, annotations_path)
+    assert updated["confusion"] == {"tp": 1, "fp": 1, "tn": 2, "fn": 0}
+    assert updated["samples"] == 4 and updated["unlabeled"] == 1
+    assert [d["id"] for d in updated["disagreements"]] == ["fp"]
+
+    custom = jl.evals.calibrate_judge(
+        report,
+        annotations_path,
+        positive_labels={"good", "ok"},
+        negative_labels={"bad", "needs-review"},
+    )
+    assert custom["samples"] == 5 and custom["confusion"] == {"tp": 1, "fp": 2, "tn": 2, "fn": 0}
+
+
+async def test_eval_cli_calibrates_judge_against_sme_annotations(tmp_path):
+    db = tmp_path / "runs.db"
+    await _record(db)
+    module = tmp_path / "calmod.py"
+    module.write_text(
+        "import json\n"
+        "import jackline as jl\n"
+        "JUDGE = jl.mock.model([json.dumps({'pass': True, 'reason': 'pass'}), json.dumps({'pass': True, 'reason': 'also pass'})], name='judge')\n"
+    )
+    ann = tmp_path / "ann.jsonl"
+    jl.annotations.add(ann, target="run", target_id="good-run", label="good", author="sme")
+    jl.annotations.add(ann, target="run", target_id="blocked-run", label="bad", author="sme")
+    cases = tmp_path / "cases.json"
+    cases.write_text(
+        json.dumps(
+            [
+                {"id": "good", "run_id": "good-run", "expect": {"status": "completed"}},
+                {"id": "blocked", "run_id": "blocked-run", "expect": {"status": "failed"}},
+            ]
+        )
+    )
+    import os
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "jackline.cli",
+            "--journal",
+            str(db),
+            "--json",
+            "eval",
+            str(cases),
+            "--judge-model",
+            "calmod:JUDGE",
+            "--rubric",
+            "rubric-v1",
+            "--judge-budget-usd",
+            "0.05",
+            "--calibrate",
+            str(ann),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    report = json.loads(res.stdout)
+    assert report["passed"] == 2
+    assert report["judge"] == {"model": "calmod:JUDGE", "rubric": "rubric-v1", "budget_usd": 0.05}
+    cal = report["judge_calibration"]
+    assert cal["samples"] == 2 and cal["unlabeled"] == 0
+    assert cal["confusion"] == {"tp": 1, "fp": 1, "tn": 0, "fn": 0}
+    assert cal["accuracy"] == 0.5 and cal["kappa"] == 0.0
+    assert [d["id"] for d in cal["disagreements"]] == ["blocked"]

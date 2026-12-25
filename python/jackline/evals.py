@@ -15,7 +15,15 @@ from . import journal as _journal
 from ._run import replay as _replay
 from .errors import Divergence, JacklineError
 
-__all__ = ["cases_from_annotations", "compare_reports", "evaluate_case", "llm_judge", "load_cases", "run_eval"]
+__all__ = [
+    "calibrate_judge",
+    "cases_from_annotations",
+    "compare_reports",
+    "evaluate_case",
+    "llm_judge",
+    "load_cases",
+    "run_eval",
+]
 
 
 def load_cases(path: str | Path) -> tuple[str, list[dict[str, Any]]]:
@@ -385,6 +393,105 @@ def run_eval(
         "passed": sum(1 for r in results if r["passed"]),
         "failed": sum(1 for r in results if not r["passed"]),
         "cases": results,
+    }
+
+
+_POSITIVE_HUMAN_LABELS = {"good", "pass", "passed", "approved", "correct", "ok"}
+_NEGATIVE_HUMAN_LABELS = {"bad", "fail", "failed", "unsafe", "incorrect", "wrong", "reject", "rejected"}
+
+
+def calibrate_judge(
+    report: dict[str, Any],
+    annotations_path: str | Path,
+    *,
+    positive_labels: set[str] | None = None,
+    negative_labels: set[str] | None = None,
+) -> dict[str, Any]:
+    """Compare an eval report's ``judge`` check verdicts with human labels.
+
+    Reads an annotations JSONL store, takes the latest annotation per run, maps
+    positive/negative labels to SME pass/fail, and uses only cases whose checks
+    include a ``judge`` check. Returns confusion counts, agreement, precision,
+    recall, F1, Cohen's kappa and disagreement details; unlabeled/uncertain
+    annotations are counted and skipped rather than guessed.
+    """
+    from . import annotations as _annotations
+
+    positive = {label.lower() for label in (positive_labels or _POSITIVE_HUMAN_LABELS)}
+    negative = {label.lower() for label in (negative_labels or _NEGATIVE_HUMAN_LABELS)}
+    latest: dict[str, dict[str, Any]] = {}
+    for row in _annotations.all(annotations_path):
+        run_id = row.get("run_id")
+        if run_id:
+            latest[str(run_id)] = row
+    tp = fp = tn = fn = 0
+    labeled = 0
+    unlabeled = 0
+    disagreements: list[dict[str, Any]] = []
+    for case in report.get("cases", []):
+        if not isinstance(case, dict):
+            continue
+        judge_check = next(
+            (c for c in (case.get("checks") or []) if isinstance(c, dict) and c.get("name") == "judge"),
+            None,
+        )
+        if judge_check is None:
+            continue
+        run_id = str(case.get("run_id") or "")
+        annotation = latest.get(run_id) if run_id else None
+        label = str((annotation or {}).get("label") or "").strip().lower()
+        if label in positive:
+            human = True
+        elif label in negative:
+            human = False
+        else:
+            unlabeled += 1
+            continue
+        labeled += 1
+        judged = bool(judge_check.get("passed"))
+        if judged and human:
+            tp += 1
+        elif judged and not human:
+            fp += 1
+        elif not judged and not human:
+            tn += 1
+        else:
+            fn += 1
+        if judged != human:
+            disagreements.append(
+                {
+                    "id": str(case.get("id") or ""),
+                    "run_id": run_id,
+                    "judge_passed": judged,
+                    "judge_reason": str(judge_check.get("detail") or "")[:500],
+                    "human_label": label,
+                    "human_author": str((annotation or {}).get("author") or ""),
+                    "annotation_id": (annotation or {}).get("id"),
+                }
+            )
+    total = tp + fp + tn + fn
+    accuracy = (tp + tn) / total if total else 0.0
+    precision = tp / (tp + fp) if (tp + fp) else 0.0
+    recall = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
+    kappa: float | None = None
+    if total:
+        expected = (((tp + fp) * (tp + fn)) + ((fn + tn) * (fp + tn))) / (total * total)
+        if abs(1.0 - expected) > 1e-12:
+            kappa = round((accuracy - expected) / (1.0 - expected), 4)
+    return {
+        "type": "jackline-judge-calibration/1",
+        "annotations": str(annotations_path),
+        "samples": labeled,
+        "unlabeled": unlabeled,
+        "confusion": {"tp": tp, "fp": fp, "tn": tn, "fn": fn},
+        "accuracy": round(accuracy, 4),
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "f1": round(f1, 4),
+        "kappa": kappa,
+        "agreement": round(accuracy, 4),
+        "disagreements": disagreements,
     }
 
 

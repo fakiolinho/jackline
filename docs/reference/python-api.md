@@ -502,6 +502,19 @@ posts signed `quality_eval_failed` / rolling-window `quality_regression` alerts.
 Pass `run_ids=` to limit a pass. See
 [Online eval guardrails](../guides/evals.md#online-eval-guardrails).
 
+### `jl.evals.calibrate_judge`
+
+```python
+calibration = jl.evals.calibrate_judge(report, "runs.db.annotations.jsonl")
+```
+
+Compares judge-check verdicts in an eval report with SME positive/negative
+annotations and returns confusion counts, accuracy, precision, recall, F1,
+Cohen's kappa and disagreement details (`jackline-judge-calibration/1`).
+Override label vocabularies with `positive_labels=` / `negative_labels=`.
+CLI: `jackline eval ... --calibrate ANNOTATIONS.jsonl`. See
+[Judge calibration](../guides/evals.md#judge-calibration-against-sme-labels).
+
 ### `jl.integrations`
 
 Optional dependency-free instrumentation helpers:

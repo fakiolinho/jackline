@@ -693,6 +693,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
         except (OSError, json.JSONDecodeError) as exc:
             raise _UsageError(f"can't read baseline `{args.baseline}`: {exc}") from None
         report["comparison"] = evals.compare_reports(baseline, report)
+    if args.judge_model:
+        report["judge"] = {
+            "model": args.judge_model,
+            "rubric": args.rubric or "",
+            "budget_usd": args.judge_budget_usd if args.judge_budget_usd is not None else 0.25,
+        }
+    if args.calibrate:
+        try:
+            report["judge_calibration"] = evals.calibrate_judge(report, args.calibrate)
+        except OSError as exc:
+            raise _UsageError(f"can't read annotations `{args.calibrate}`: {exc}") from None
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -710,6 +721,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 print(f"Regressions: {', '.join(r['id'] for r in comp['regressions'])}")
             if comp["fixed"]:
                 print(f"Fixed: {', '.join(r['id'] for r in comp['fixed'])}")
+        cal = o.get("judge_calibration")
+        if cal:
+            kappa = "n/a" if cal["kappa"] is None else f"{cal['kappa']:.3f}"
+            print(
+                f"Judge calibration: {cal['samples']} labeled, accuracy={cal['accuracy']:.3f}, "
+                f"kappa={kappa}, disagreements={len(cal['disagreements'])}"
+            )
 
     _emit(report, args.json, render)
     regressions = bool(report.get("comparison", {}).get("regressions"))
@@ -1446,6 +1464,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--judge-budget-usd", type=float, help="hard per-case budget for --judge-model (default: $0.25)")
     p.add_argument("--out", help="write the JSON eval report to this file")
     p.add_argument("--baseline", help="previous JSON report; fail on regressions")
+    p.add_argument(
+        "--calibrate", metavar="ANNOTATIONS.jsonl", help="compare judge verdicts with SME labels in annotations"
+    )
     p.set_defaults(fn=cmd_eval)
     p = sub.add_parser("online-evals", help="watch a journal and run sampled online eval guardrails")
     p.add_argument("--rules", required=True, help="online-eval rules JSON file")
