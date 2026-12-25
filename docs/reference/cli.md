@@ -415,6 +415,22 @@ gateway project, prints the framework-specific client snippet and next
 commands, and refuses to overwrite existing scaffold files unless `--force`.
 See [Scaffold a project](../guides/devtools.md#scaffold-a-project-with-jackline-init).
 
+## `jackline incident`
+
+```text
+jackline [--journal J] [--json] incident RUN [--traces FILE] [--annotations FILE]
+  [--label LABEL --note TEXT --author WHO --tag TAG]...
+  [--promote OUT.json] [--policy POLICY.json|yaml [--since 30d]]
+  [--out REPORT.json]
+```
+
+Incident review loop: builds the postmortem, optionally annotates the run,
+promotes that run's annotations to a versioned eval dataset, and optionally
+simulates a candidate library policy over the journal. Writes
+`jackline-incident-loop/1` JSON with `postmortem`, `annotation`, `dataset`,
+`policy_simulation` and suggested `next` commands. See
+[Incident review loop](../guides/stages.md#from-incident-to-regression-and-policy-check).
+
 ## `jackline rollout-gate`
 
 ```text

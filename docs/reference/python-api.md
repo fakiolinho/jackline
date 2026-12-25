@@ -564,6 +564,23 @@ Override label vocabularies with `positive_labels=` / `negative_labels=`.
 CLI: `jackline eval ... --calibrate ANNOTATIONS.jsonl`. See
 [Judge calibration](../guides/evals.md#judge-calibration-against-sme-labels).
 
+### `jl.incident`
+
+```python
+report = jl.incident.run(
+    "RUN-ID", journal="runs.db", annotations_path="runs.db.annotations.jsonl",
+    label="good", note="fixed in v2", author="alice", tags=["regression"],
+    promote="incidents/cases.json", policy_path="candidate.json",
+)
+print(jl.incident.render_text(report))
+```
+
+Runs the incident review loop: postmortem, optional annotation, per-run
+annotation promotion to a versioned eval dataset and optional candidate-policy
+simulation (`jackline-incident-loop/1`). Does not execute the agent or call a
+model. CLI: `jackline incident RUN ...`. See
+[Incident review loop](../guides/stages.md#from-incident-to-regression-and-policy-check).
+
 ### `jl.evals.compare_variants` / `rollout_gate`
 
 ```python

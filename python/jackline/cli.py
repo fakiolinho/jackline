@@ -11,6 +11,7 @@
     jackline gate                    turnkey CI gate: evals, judge calibration and policy simulation
     jackline dev                     start the gateway and local DevTools together
     jackline init                    scaffold jackline.toml, .env.example and a DevTools page
+    jackline incident RUN            postmortem + annotation + dataset promotion + policy simulation
     jackline playground RUN --agent module:function
                                       re-run with edited prompt/model under budget
     jackline sandbox init DIR         generate a hardened gateway + agent compose sandbox
@@ -956,6 +957,41 @@ def cmd_rollout_gate(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+def cmd_incident(args: argparse.Namespace) -> int:
+    from . import incident
+
+    if args.promote and not args.annotations:
+        # default path is derived from the journal; still fine
+        pass
+    since_ms = _parse_since(args.since) if args.since else None
+    try:
+        report = incident.run(
+            args.run,
+            journal=args.journal,
+            traces=args.traces,
+            annotations_path=args.annotations,
+            label=args.label,
+            note=args.note or "",
+            author=args.author or "local",
+            tags=args.tag,
+            promote=args.promote,
+            policy_path=args.policy,
+            since_ms=since_ms,
+        )
+    except ValueError as exc:
+        raise _UsageError(str(exc)) from None
+    except ImportError:
+        raise _UsageError("reading a YAML policy needs PyYAML: pip install pyyaml, or pass a .json policy") from None
+    except OSError as exc:
+        raise _UsageError(f"incident input is unreadable: {exc}") from None
+    if args.out:
+        Path(args.out).write_text(
+            json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8"
+        )
+    _emit(report, args.json, lambda o: print(incident.render_text(o), end=""))
+    return 0
+
+
 def _cli_secret(name: str) -> str | None:
     value = os.environ.get(name)
     if value and value.strip():
@@ -1819,6 +1855,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--scope", help="gateway scope (default: agents/<directory name>)")
     p.add_argument("--force", action="store_true", help="overwrite existing scaffold files")
     p.set_defaults(fn=cmd_init)
+    p = sub.add_parser(
+        "incident", help="run the incident loop: postmortem, annotation, eval dataset and policy simulation"
+    )
+    p.add_argument("run", help="incident run id")
+    p.add_argument("--traces", help="trace JSONL file for the postmortem")
+    p.add_argument("--annotations", help="annotation JSONL store (default: <journal>.annotations.jsonl)")
+    p.add_argument("--label", help="add an annotation with this label before promotion")
+    p.add_argument("--note", default="", help="annotation note")
+    p.add_argument("--author", default="local", help="annotation author")
+    p.add_argument("--tag", action="append", help="annotation tag (repeatable)")
+    p.add_argument("--promote", metavar="OUT.json", help="promote this run's annotations to an eval dataset")
+    p.add_argument("--policy", help="candidate library policy JSON/YAML to simulate over the journal")
+    p.add_argument("--since", help="only simulate runs from the last 7d, 24h, 30m, ...")
+    p.add_argument("--out", help="write the JSON incident loop report to this file")
+    p.set_defaults(fn=cmd_incident)
     p = sub.add_parser("annotate", help="add quality feedback to a run or trace span")
     p.add_argument("run", help="run id")
     p.add_argument("--label", required=True, help="short label such as good, bad, unsafe, needs-review")

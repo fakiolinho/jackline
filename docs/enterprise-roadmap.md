@@ -192,11 +192,12 @@ Immediate slices, in order:
    with status/assignee queues, review comments (`comment` + DevTools comment
    API), bulk workflow updates, reviewer adjudication (`adjudicate`),
    inter-annotator agreement (pairwise percent agreement + Cohen's kappa),
-   annotation-to-eval promotion and content-hash dataset versioning with
+   annotation-to-eval promotion, content-hash dataset versioning with
    deterministic golden/holdout splits (`save_dataset`/`load_dataset`/
-   `split_dataset`, eval report dataset metadata) are implemented. Still next:
-   shared multi-user store, reviewer roles and the incident → eval → policy
-   loop.
+   `split_dataset`, eval report dataset metadata) and the incident → eval →
+   policy review loop (`jl.incident` / `jackline incident`, per-run promotion
+   and candidate-policy simulation) are implemented. Still next: shared
+   multi-user store and reviewer roles.
 9. **Safe context/RAG governance and quarantined extraction** (in progress):
    quarantined extraction (W6) is implemented across the Python/TypeScript
    libraries and gateway (`run.extract`, `POST /jackline/v1/extract`, schema-
