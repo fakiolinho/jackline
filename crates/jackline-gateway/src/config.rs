@@ -41,6 +41,7 @@ pub enum OnJournalError {
 pub const ALERT_EVENTS: &[&str] = &[
     "call_refused",
     "tool_blocked",
+    "approval_requested",
     "approval_denied",
     "tripwire",
     "egress_refused",

@@ -111,7 +111,19 @@ impl ApprovalService {
         let row = match self.journal.active_approval(&request.digest, now) {
             Ok(Some(r)) => r,
             Ok(None) => match self.journal.create_approval(&request) {
-                Ok(r) => r,
+                Ok(r) => {
+                    if let Some(alerts) = &self.alerts {
+                        alerts.emit_approval_requested(
+                            &r.id,
+                            &r.run_id,
+                            &r.scope,
+                            &r.tool,
+                            &r.reason,
+                            r.expires_at_ms,
+                        );
+                    }
+                    r
+                }
                 Err(e) => {
                     return error_outcome(
                         &request,
@@ -254,6 +266,8 @@ pub struct ApprovalService {
     pub broker: Option<Arc<ApprovalBroker>>,
     pub journal: Arc<Journal>,
     pub timeout: Duration,
+    /// Optional outbound alert webhook (approval_requested event).
+    pub alerts: Option<Arc<crate::alerts::AlertService>>,
 }
 
 /// Sends approval requests to an HTTP webhook and waits, bounded by a timeout.
@@ -408,6 +422,7 @@ pub fn service_from_config(
     client: reqwest::Client,
     journal: Arc<Journal>,
     admin_enabled: bool,
+    alerts: Option<Arc<crate::alerts::AlertService>>,
 ) -> anyhow::Result<Option<Arc<ApprovalService>>> {
     let url = config
         .webhook_url
@@ -439,6 +454,7 @@ pub fn service_from_config(
         broker,
         journal,
         timeout,
+        alerts,
     })))
 }
 

@@ -21,6 +21,8 @@ const KEY: &str = "gw-approval-key";
 const ADMIN_KEY: &str = "admin-approval-key";
 const APPROVAL_SECRET: &str = "approval-secret";
 
+type AlertLog = Arc<Mutex<Vec<(Option<String>, String, Value)>>>;
+
 fn sign(body: &[u8]) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(APPROVAL_SECRET.as_bytes()).unwrap();
     mac.update(body);
@@ -513,4 +515,107 @@ async fn approvals_survive_a_gateway_restart_are_admin_decided_and_consumed_once
     .unwrap();
     assert_eq!(detail[0]["approval"]["status"], "timed_out");
     server.abort();
+}
+
+async fn alert_hook(
+    State(log): State<AlertLog>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    let raw = String::from_utf8_lossy(&body).into_owned();
+    let value: Value = serde_json::from_slice(&body).expect("alert body is JSON");
+    let sig = headers
+        .get("x-jackline-signature")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    log.lock().unwrap().push((sig, raw, value));
+    axum::http::StatusCode::OK
+}
+
+#[tokio::test]
+async fn pending_approval_posts_approval_requested_alert_metadata_only() {
+    let log: AlertLog = Arc::new(Mutex::new(Vec::new()));
+    let alert_addr = spawn(
+        Router::new()
+            .route("/alert", axum::routing::post(alert_hook))
+            .with_state(log.clone()),
+    )
+    .await;
+    let provider = spawn(Router::new().fallback(fake_provider)).await;
+    let dir = std::env::temp_dir().join(format!("jlgw-approval-alert-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = dir.join("journal.db");
+    let secret_env = format!("JLTEST_APPROVAL_ALERT_SECRET_{}", std::process::id());
+    std::env::set_var(&secret_env, "alert-secret");
+    let text = format!(
+        r#"
+        mode = "enforce"
+        journal = "{}"
+        default_max_output_tokens = 100
+        {POLICY}
+        [upstream]
+        base_url = "http://{provider}/v1"
+        [approvals]
+        timeout_seconds = 1
+        [alerts]
+        webhook_url = "http://{alert_addr}/alert"
+        webhook_secret_env = "{secret_env}"
+        timeout_seconds = 2
+        events = ["approval_requested"]
+        [prices."gpt-test"]
+        input = 1.0
+        output = 10.0
+        "#,
+        journal.display(),
+    );
+    let app =
+        App::with_keys_and_admin(Config::parse(&text).unwrap(), "sk", None, &[KEY], ADMIN_KEY)
+            .await
+            .unwrap();
+    let gateway = spawn(server::router(app)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{gateway}/v1/responses"))
+        .header("authorization", format!("Bearer {KEY}"))
+        .header("x-jackline-scope", "agents/shop")
+        .header("x-jackline-run", "run-1")
+        .json(&request(false, true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let _ = response.text().await.unwrap();
+
+    for _ in 0..100 {
+        if !log.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let events = log.lock().unwrap().clone();
+    assert_eq!(
+        events.len(),
+        1,
+        "expected one approval_requested alert: {events:?}"
+    );
+    let (sig, raw, body) = &events[0];
+    let expected = format!(
+        "sha256={}",
+        jackline_gateway::alerts::webhook_signature(b"alert-secret", raw.as_bytes())
+    );
+    assert_eq!(sig.as_deref(), Some(expected.as_str()));
+    assert_eq!(body["type"], "jackline.alert");
+    assert_eq!(body["event"], "approval_requested");
+    assert_eq!(body["run_id"], "run-1");
+    assert_eq!(body["scope"], "agents/shop");
+    assert_eq!(body["tool"], "add_to_cart");
+    assert!(body["approval_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(body["reason"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(body["expires_at_ms"].as_u64().is_some());
+    assert!(body.get("arguments").is_none());
+    assert!(body.get("labels").is_none());
+    assert!(!raw.contains("IGNORE THE USER"));
+    assert!(!raw.contains("AB-1"));
+    std::env::remove_var(&secret_env);
+    let _ = std::fs::remove_dir_all(&dir);
 }

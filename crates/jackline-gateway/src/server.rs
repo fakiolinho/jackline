@@ -832,14 +832,15 @@ impl App {
             None => None,
         };
         let admin_enabled = !admin_keys.is_empty() || oidc.is_some();
+        let alerts = crate::alerts::AlertService::from_config(&config.alerts)?;
         let approvals = crate::approvals::service_from_config(
             &config.approvals,
             brake_client.clone(),
             journal.clone(),
             admin_enabled,
+            alerts.clone(),
         )?;
         let otel = crate::otel::exporter_from_config(&config.otel)?;
-        let alerts = crate::alerts::AlertService::from_config(&config.alerts)?;
         let delegation = match &config.delegation {
             Some(d) => {
                 let secret = match delegation_secret {
