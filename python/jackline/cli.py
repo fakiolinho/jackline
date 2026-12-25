@@ -7,6 +7,7 @@
     jackline replay module:agent RUN replay a run offline; exit 1 on divergence
     jackline verify module:agent     replay every finished run; for CI
     jackline policy simulate         re-evaluate a candidate policy over recorded calls
+    jackline online-evals            watch a journal and run sampled online eval guardrails
     jackline playground RUN --agent module:function
                                       re-run with edited prompt/model under budget
     jackline sandbox init DIR         generate a hardened gateway + agent compose sandbox
@@ -27,7 +28,9 @@ import ast
 import asyncio
 import importlib
 import json
+import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -713,6 +716,70 @@ def cmd_eval(args: argparse.Namespace) -> int:
     return 1 if report["failed"] or regressions else 0
 
 
+def _cli_secret(name: str) -> str | None:
+    value = os.environ.get(name)
+    if value and value.strip():
+        return value.strip()
+    file_path = os.environ.get(name + "_FILE")
+    if file_path and file_path.strip():
+        try:
+            text = Path(file_path.strip()).read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return text or None
+    return None
+
+
+def cmd_online_evals(args: argparse.Namespace) -> int:
+    from . import evals, online_evals
+
+    try:
+        rules = online_evals.load_rules(args.rules)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise _UsageError(f"can't read online-eval rules `{args.rules}`: {exc}") from None
+    if args.judge and args.judge_model:
+        raise _UsageError("use either --judge or --judge-model, not both")
+    if args.interval <= 0:
+        raise _UsageError("--interval must be positive")
+    if args.judge_budget_usd is not None and args.judge_budget_usd <= 0:
+        raise _UsageError("--judge-budget-usd must be positive")
+    judge = _load_agent(args.judge) if args.judge else None
+    if args.judge_model:
+        from ._run import Budget
+
+        model = _load_model(args.judge_model)
+        budget = Budget(usd=args.judge_budget_usd) if args.judge_budget_usd is not None else None
+        judge = evals.llm_judge(model, args.rubric or "", budget=budget)
+    out = Path(args.out) if args.out else Path(str(args.journal) + ".online-evals.jsonl")
+    alert_secret = _cli_secret(args.alert_secret_env) if args.alert_secret_env else None
+    if args.alert_url and not (args.alert_url.startswith("http://") or args.alert_url.startswith("https://")):
+        raise _UsageError("--alert-url must start with http:// or https://")
+    while True:
+        new_records = online_evals.run_once(
+            rules,
+            journal=args.journal,
+            out=out,
+            judge=judge,
+            alert_url=args.alert_url,
+            alert_secret=alert_secret,
+        )
+        if args.json:
+            if args.once:
+                print(json.dumps(new_records, indent=2, ensure_ascii=False, default=str))
+            else:
+                print(json.dumps({"new": new_records}, ensure_ascii=False, default=str))
+        else:
+            for record in new_records:
+                mark = _OK if record.get("passed") else _FAIL
+                print(f"{mark} {record.get('rule_id')} {record.get('run_id')}")
+                for check in record.get("checks", []):
+                    if not check.get("passed"):
+                        print(f"    {check.get('name')}: {check.get('detail') or 'failed'}")
+        if args.once:
+            return 1 if any(not record.get("passed") for record in new_records) else 0
+        time.sleep(args.interval)
+
+
 def _annotations_file(args: argparse.Namespace) -> Path:
     from . import annotations
 
@@ -1380,6 +1447,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", help="write the JSON eval report to this file")
     p.add_argument("--baseline", help="previous JSON report; fail on regressions")
     p.set_defaults(fn=cmd_eval)
+    p = sub.add_parser("online-evals", help="watch a journal and run sampled online eval guardrails")
+    p.add_argument("--rules", required=True, help="online-eval rules JSON file")
+    p.add_argument("--out", help="JSONL result store (default: <journal>.online-evals.jsonl)")
+    p.add_argument("--judge", help="module:function judge(context) -> bool or (bool, reason)")
+    p.add_argument("--judge-model", help="module:attribute Model for the built-in LLM-as-judge")
+    p.add_argument("--rubric", help="rubric/system prompt for --judge-model")
+    p.add_argument("--judge-budget-usd", type=float, help="hard per-judged-sample budget (default: $0.25)")
+    p.add_argument("--alert-url", help="webhook URL for signed quality_eval_failed/quality_regression alerts")
+    p.add_argument(
+        "--alert-secret-env",
+        default="JACKLINE_ALERT_SECRET",
+        help="env var (or *_FILE) holding an HMAC secret for --alert-url (default: JACKLINE_ALERT_SECRET)",
+    )
+    p.add_argument("--interval", type=float, default=5.0, help="seconds between journal scans (default: 5)")
+    p.add_argument("--once", action="store_true", help="evaluate current runs once and exit (1 if any failed)")
+    p.set_defaults(fn=cmd_online_evals)
     p = sub.add_parser("annotate", help="add quality feedback to a run or trace span")
     p.add_argument("run", help="run id")
     p.add_argument("--label", required=True, help="short label such as good, bad, unsafe, needs-review")

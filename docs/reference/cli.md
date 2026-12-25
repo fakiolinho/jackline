@@ -368,6 +368,21 @@ format and judges. `--out` writes the JSON report, and `--baseline` compares it
 with a previous experiment, reporting regressions and exiting 1 on a failure or
 regression.
 
+## `jackline online-evals`
+
+```text
+jackline [--journal J] [--json] online-evals --rules RULES.json
+  [--out ONLINE.jsonl] [--judge MODULE:FUNCTION | --judge-model MODULE:MODEL
+  [--rubric TEXT] [--judge-budget-usd N]]
+  [--alert-url URL] [--alert-secret-env ENV] [--interval N] [--once]
+```
+
+Watches finished runs and runs sampled online eval guardrails out of band,
+storing `jackline.online_eval/1` JSONL records idempotently (default:
+`<journal>.online-evals.jsonl`). `--once` exits 1 if new evaluations failed;
+without it the worker polls every `--interval` seconds. Alerts are signed
+JSON webhooks. See [Online eval guardrails](../guides/evals.md#online-eval-guardrails).
+
 ### Promoting annotations
 
 `jackline annotations --promote OUT.json` writes matching positive/explicitly-tagged
