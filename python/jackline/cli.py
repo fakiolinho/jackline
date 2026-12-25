@@ -8,6 +8,7 @@
     jackline verify module:agent     replay every finished run; for CI
     jackline policy simulate         re-evaluate a candidate policy over recorded calls
     jackline online-evals            watch a journal and run sampled online eval guardrails
+    jackline gate                    turnkey CI gate: evals, judge calibration and policy simulation
     jackline playground RUN --agent module:function
                                       re-run with edited prompt/model under budget
     jackline sandbox init DIR         generate a hardened gateway + agent compose sandbox
@@ -666,7 +667,7 @@ def _render_devtools_stopped(rows: list[dict[str, Any]]) -> None:
         print(f"Stopped Jackline devtools for {row.get('project', '?')} at {row.get('url', '?')}")
 
 
-def cmd_eval(args: argparse.Namespace) -> int:
+def _eval_report(args: argparse.Namespace) -> dict[str, Any]:
     from . import evals
 
     try:
@@ -706,6 +707,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
             report["judge_calibration"] = evals.calibrate_judge(report, args.calibrate)
         except OSError as exc:
             raise _UsageError(f"can't read annotations `{args.calibrate}`: {exc}") from None
+    return report
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    report = _eval_report(args)
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -734,6 +740,119 @@ def cmd_eval(args: argparse.Namespace) -> int:
     _emit(report, args.json, render)
     regressions = bool(report.get("comparison", {}).get("regressions"))
     return 1 if report["failed"] or regressions else 0
+
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    from .policy import Policy
+    from .simulate import format_report, simulate
+
+    if args.min_kappa is not None and not args.calibrate:
+        raise _UsageError("--min-kappa needs --calibrate ANNOTATIONS.jsonl")
+    if args.min_accuracy is not None and not args.calibrate:
+        raise _UsageError("--min-accuracy needs --calibrate ANNOTATIONS.jsonl")
+    if args.min_kappa is not None and not -1.0 <= args.min_kappa <= 1.0:
+        raise _UsageError("--min-kappa must be between -1 and 1")
+    if args.min_accuracy is not None and not 0.0 <= args.min_accuracy <= 1.0:
+        raise _UsageError("--min-accuracy must be between 0 and 1")
+    if args.max_blocked_runs < 0:
+        raise _UsageError("--max-blocked-runs must be non-negative")
+
+    eval_report = _eval_report(args)
+    regressions = bool(eval_report.get("comparison", {}).get("regressions"))
+    checks: list[dict[str, Any]] = [
+        {
+            "name": "eval",
+            "ok": not eval_report["failed"] and not regressions,
+            "total": eval_report["total"],
+            "passed": eval_report["passed"],
+            "failed": eval_report["failed"],
+            "regressions": [r["id"] for r in (eval_report.get("comparison") or {}).get("regressions", [])],
+            "dataset": eval_report.get("dataset"),
+        }
+    ]
+    if args.calibrate:
+        cal = eval_report.get("judge_calibration") or {}
+        cal_ok = True
+        if args.min_kappa is not None:
+            cal_ok = cal_ok and cal.get("kappa") is not None and float(cal["kappa"]) >= args.min_kappa
+        if args.min_accuracy is not None:
+            cal_ok = cal_ok and float(cal.get("accuracy") or 0.0) >= args.min_accuracy
+        checks.append(
+            {
+                "name": "judge_calibration",
+                "ok": cal_ok,
+                "samples": cal.get("samples"),
+                "accuracy": cal.get("accuracy"),
+                "kappa": cal.get("kappa"),
+                "min_accuracy": args.min_accuracy,
+                "min_kappa": args.min_kappa,
+            }
+        )
+    simulation = None
+    if args.policy:
+        try:
+            policy = Policy.load(args.policy)
+        except ImportError:
+            raise _UsageError(
+                "reading a YAML policy needs PyYAML: pip install pyyaml, or pass a .json policy"
+            ) from None
+        except OSError as exc:
+            raise _UsageError(f"can't read policy `{args.policy}`: {exc}") from None
+        except Exception as exc:
+            raise _UsageError(f"invalid policy `{args.policy}`: {exc}") from None
+        try:
+            simulation = simulate(policy, args.journal, _parse_since(args.since))
+        except ValueError as exc:
+            raise _UsageError(str(exc)) from None
+        blocked = int(simulation.get("runs_blocked") or 0)
+        checks.append(
+            {
+                "name": "policy_simulation",
+                "ok": blocked <= args.max_blocked_runs,
+                "runs_blocked": blocked,
+                "max_blocked_runs": args.max_blocked_runs,
+                "runs_need_human": simulation.get("runs_need_human"),
+                "runs": simulation.get("runs"),
+                "evaluated": simulation.get("evaluated"),
+            }
+        )
+    report = {
+        "type": "jackline-ci-gate/1",
+        "version": 1,
+        "ok": all(check["ok"] for check in checks),
+        "checks": checks,
+        "eval": eval_report,
+    }
+    if simulation is not None:
+        report["policy_simulation"] = simulation
+    if args.out:
+        Path(args.out).write_text(
+            json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8"
+        )
+
+    def render(o: dict[str, Any]):
+        for check in o["checks"]:
+            mark = _OK if check["ok"] else _FAIL
+            if check["name"] == "eval":
+                print(f"{mark} eval: {check['passed']}/{check['total']} cases passed, failed={check['failed']}")
+            elif check["name"] == "judge_calibration":
+                kappa = "n/a" if check.get("kappa") is None else f"{check['kappa']:.3f}"
+                print(
+                    f"{mark} judge calibration: samples={check.get('samples')}, "
+                    f"accuracy={check.get('accuracy')}, kappa={kappa}"
+                )
+            elif check["name"] == "policy_simulation":
+                print(
+                    f"{mark} policy simulation: runs_blocked={check['runs_blocked']} "
+                    f"(max {check['max_blocked_runs']}), need_human={check.get('runs_need_human')}, "
+                    f"evaluated={check.get('evaluated')}"
+                )
+                if o.get("policy_simulation"):
+                    print(format_report(o["policy_simulation"]))
+        print("gate: " + ("PASS" if o["ok"] else "FAIL"))
+
+    _emit(report, args.json, render)
+    return 0 if report["ok"] else 1
 
 
 def _cli_secret(name: str) -> str | None:
@@ -1532,6 +1651,22 @@ def main(argv: list[str] | None = None) -> int:
         "--calibrate", metavar="ANNOTATIONS.jsonl", help="compare judge verdicts with SME labels in annotations"
     )
     p.set_defaults(fn=cmd_eval)
+    p = sub.add_parser("gate", help="turnkey CI gate: evals, judge calibration and policy simulation")
+    p.add_argument("cases", help="JSON or JSONL file of eval cases")
+    p.add_argument("--agent", help="module:function to replay each run before checking (optional)")
+    p.add_argument("--judge", help="module:function judge(context) -> bool or (bool, reason)")
+    p.add_argument("--judge-model", help="module:attribute Model for the built-in LLM-as-judge")
+    p.add_argument("--rubric", help="rubric/system prompt for --judge-model")
+    p.add_argument("--judge-budget-usd", type=float, help="hard per-case budget for --judge-model (default: $0.25)")
+    p.add_argument("--baseline", help="previous JSON eval report; fail on regressions")
+    p.add_argument("--calibrate", metavar="ANNOTATIONS.jsonl", help="compare judge verdicts with SME labels")
+    p.add_argument("--min-kappa", type=float, help="require calibration Cohen kappa >= this value")
+    p.add_argument("--min-accuracy", type=float, help="require calibration accuracy >= this value")
+    p.add_argument("--policy", help="candidate library policy JSON/YAML to simulate over the journal")
+    p.add_argument("--since", help="only simulate runs from the last 7d, 24h, 30m, ...")
+    p.add_argument("--max-blocked-runs", type=int, default=0, help="allowed candidate-blocked runs (default: 0)")
+    p.add_argument("--out", help="write the JSON gate report to this file")
+    p.set_defaults(fn=cmd_gate)
     p = sub.add_parser("online-evals", help="watch a journal and run sampled online eval guardrails")
     p.add_argument("--rules", required=True, help="online-eval rules JSON file")
     p.add_argument("--out", help="JSONL result store (default: <journal>.online-evals.jsonl)")

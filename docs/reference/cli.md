@@ -370,6 +370,24 @@ regression. `--calibrate` adds `judge_calibration` comparing the judge check
 with SME labels from annotations (`jl.evals.calibrate_judge`). Reports include
 the loaded dataset's `name`, `version` and `content_sha256` under `dataset`.
 
+## `jackline gate`
+
+```text
+jackline [--journal J] [--json] gate CASES
+  [--agent MODULE:FUNCTION] [--judge MODULE:FUNCTION | --judge-model MODULE:MODEL
+  [--rubric TEXT] [--judge-budget-usd N]]
+  [--baseline REPORT.json] [--calibrate ANNOTATIONS.jsonl
+  [--min-kappa N] [--min-accuracy N]]
+  [--policy POLICY.json|yaml [--since 30d] [--max-blocked-runs N]]
+  [--out REPORT.json]
+```
+
+Turnkey CI gate: evals (same checks/replay/judge as `jackline eval`), optional
+judge calibration thresholds against SME labels, and optional library policy
+simulation over recorded runs. Exits 0 only when all checks pass; writes a
+`jackline-ci-gate/1` report. See
+[Turnkey CI/CD gate](../guides/evals.md#turnkey-cicd-gate).
+
 ## `jackline online-evals`
 
 ```text

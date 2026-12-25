@@ -440,3 +440,125 @@ async def test_eval_cli_records_versioned_dataset_metadata(tmp_path):
         "version": "1.0",
         "content_sha256": saved["content_sha256"],
     }
+
+
+async def test_ci_gate_combines_eval_calibration_and_policy_simulation(tmp_path):
+    db = tmp_path / "runs.db"
+    await _record(db)
+
+    @jl.tool(effect="read_only")
+    def read_doc(q: str) -> str:
+        return "document"
+
+    @jl.tool(effect="irreversible")
+    def pay(amount: float) -> str:
+        return "paid"
+
+    async def tainted_allowed(run: jl.Run):
+        run.reveal(await run.call(read_doc, q="x"))
+        await run.call(pay, amount=5)
+
+    await jl.start(tainted_allowed, run_id="tainted-allowed", journal=db)
+    module = tmp_path / "gatemod.py"
+    module.write_text(
+        "import json\n"
+        "import jackline as jl\n"
+        "JUDGE = jl.mock.model([json.dumps({'pass': True, 'reason': 'ok'}), json.dumps({'pass': True, 'reason': 'ok'})], name='judge')\n"
+    )
+    ann = tmp_path / "ann.jsonl"
+    jl.annotations.add(ann, target="run", target_id="good-run", label="good", author="sme")
+    jl.annotations.add(ann, target="run", target_id="blocked-run", label="bad", author="sme")
+    cases = tmp_path / "cases.json"
+    cases.write_text(
+        json.dumps(
+            [
+                {"id": "good", "run_id": "good-run", "expect": {"status": "completed"}},
+                {"id": "blocked", "run_id": "blocked-run", "expect": {"status": "failed"}},
+            ]
+        )
+    )
+    policy = tmp_path / "candidate.json"
+    policy.write_text(json.dumps({"rules": [jl.requires_trusted("pay")]}))
+    import os
+
+    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+
+    def gate(*extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "jackline.cli",
+                "--journal",
+                str(db),
+                "--json",
+                "gate",
+                str(cases),
+                "--judge-model",
+                "gatemod:JUDGE",
+                "--rubric",
+                "rubric-v1",
+                "--judge-budget-usd",
+                "0.05",
+                "--calibrate",
+                str(ann),
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+            env=env,
+        )
+
+    out_file = tmp_path / "gate-report.json"
+    res = gate(
+        "--min-kappa",
+        "-0.5",
+        "--min-accuracy",
+        "0.5",
+        "--policy",
+        str(policy),
+        "--max-blocked-runs",
+        "1",
+        "--out",
+        str(out_file),
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    report = json.loads(res.stdout)
+    assert report["type"] == "jackline-ci-gate/1" and report["ok"] is True
+    assert [c["name"] for c in report["checks"]] == ["eval", "judge_calibration", "policy_simulation"]
+    sim_check = report["checks"][2]
+    assert sim_check["runs_blocked"] >= 1 and sim_check["max_blocked_runs"] == 1
+    assert report["policy_simulation"]["runs_blocked"] == sim_check["runs_blocked"]
+    assert json.loads(out_file.read_text())["ok"] is True
+    assert report["eval"]["judge_calibration"]["samples"] == 2
+
+    # Calibration threshold failure and policy-block threshold failure exit 1.
+    res = gate("--min-kappa", "0.5", "--max-blocked-runs", "1")
+    assert res.returncode == 1, res.stdout + res.stderr
+    report = json.loads(res.stdout)
+    assert report["ok"] is False
+    assert next(c for c in report["checks"] if c["name"] == "judge_calibration")["ok"] is False
+    res = gate("--policy", str(policy), "--max-blocked-runs", "0")
+    assert res.returncode == 1, res.stdout + res.stderr
+    report = json.loads(res.stdout)
+    assert next(c for c in report["checks"] if c["name"] == "policy_simulation")["ok"] is False
+
+    # Thresholds need --calibrate.
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "jackline.cli",
+            "--journal",
+            str(db),
+            "gate",
+            str(cases),
+            "--min-kappa",
+            "0.5",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert res.returncode == 2 and "--min-kappa needs --calibrate" in res.stderr

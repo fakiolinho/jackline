@@ -181,8 +181,9 @@ Immediate slices, in order:
    `quality_eval_failed`/rolling-window `quality_regression` alerts are
    implemented in `jl.online_evals` + `jackline online-evals`, and
    `jl.evals.calibrate_judge`/`jackline eval --calibrate` reports confusion,
-   agreement/kappa and disagreements against SME labels. Still next:
-   canary/shadow/A-B rollout gates and turnkey CI/CD gates.
+   agreement/kappa and disagreements against SME labels, and `jackline gate`
+   combines evals, calibration thresholds and library policy simulation as a
+   turnkey CI/CD gate. Still next: canary/shadow/A-B rollout gates.
 8. **Team annotation/eval workflow** (in progress): append-only annotations
    with status/assignee queues, review comments (`comment` + DevTools comment
    API), bulk workflow updates, reviewer adjudication (`adjudicate`),
