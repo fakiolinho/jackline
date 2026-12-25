@@ -91,6 +91,8 @@ pub struct App {
     pub(crate) brake_results: Mutex<Vec<crate::brake::BrakeOutcome>>,
     /// Pending approval persistence, with the optional approval webhook.
     pub(crate) approvals: Option<Arc<crate::approvals::ApprovalService>>,
+    /// Optional outbound incident alert webhook.
+    pub(crate) alerts: Option<Arc<crate::alerts::AlertService>>,
     /// Optional OpenTelemetry OTLP/HTTP export.
     pub(crate) otel: Option<Arc<crate::otel::OtelExporter>>,
     /// Shared secret and limits for signed delegation capability tokens.
@@ -734,6 +736,7 @@ impl App {
             admin_key.is_some(),
         )?;
         let otel = crate::otel::exporter_from_config(&config.otel)?;
+        let alerts = crate::alerts::AlertService::from_config(&config.alerts)?;
         let delegation = match &config.delegation {
             Some(d) => {
                 let secret = match delegation_secret {
@@ -775,6 +778,7 @@ impl App {
             brake_lock: tokio::sync::Mutex::new(()),
             brake_results: Mutex::new(Vec::new()),
             approvals,
+            alerts,
             otel,
             delegation,
             delegation_ledger,
@@ -4488,6 +4492,67 @@ impl Call {
                 tool_verdict: f.tool_verdict.as_deref(),
                 tool_detail: f.tool_detail.as_deref(),
             });
+        }
+        if let Some(alerts) = &self.app.alerts {
+            let findings: Vec<Value> = f
+                .tool_detail
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .and_then(|value| value.as_array().cloned())
+                .unwrap_or_default();
+            let approval_denied = findings.iter().any(|finding| {
+                matches!(
+                    finding.pointer("/approval/status").and_then(Value::as_str),
+                    Some("denied" | "timed_out" | "error")
+                )
+            });
+            let tripwire = matches!(
+                self.verdict.as_str(),
+                "refused_unapproved_model"
+                    | "refused_burn_rate"
+                    | "would_refuse_unapproved_model"
+                    | "would_refuse_burn_rate"
+            );
+            let mut events: Vec<&str> = Vec::new();
+            if self.verdict.starts_with("refused") {
+                events.push("call_refused");
+            }
+            if matches!(
+                f.tool_verdict.as_deref(),
+                Some("blocked_tool" | "blocked_flow")
+            ) {
+                events.push("tool_blocked");
+            }
+            if approval_denied {
+                events.push("approval_denied");
+            }
+            if tripwire {
+                events.push("tripwire");
+            }
+            if f.egress.as_deref() == Some("refused_not_pq") {
+                events.push("egress_refused");
+            }
+            for event in events {
+                alerts.emit(crate::alerts::AlertFacts {
+                    event,
+                    run_id: &self.run_id,
+                    scope: &self.scope,
+                    key_id: Some(&self.key_id),
+                    endpoint: self.endpoint.as_str(),
+                    model: self.model.as_deref(),
+                    verdict: &self.verdict,
+                    status: f.status,
+                    cost_micros: f.cost_micros,
+                    input_tokens: f.input_tokens,
+                    cached_tokens: f.cached_tokens,
+                    output_tokens: f.output_tokens,
+                    tool_verdict: f.tool_verdict.as_deref(),
+                    tool_detail: f.tool_detail.as_deref(),
+                    note: f.note.as_deref(),
+                    upstream_host: f.upstream_host.as_deref(),
+                    egress: f.egress.as_deref(),
+                });
+            }
         }
         if let Err(e) = self.app.journal.finish(id, &f) {
             self.app.metrics.count("journal_error");
