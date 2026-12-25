@@ -655,6 +655,22 @@ impl App {
             redactor: Redactor::new(&config.redaction)?,
             config,
         });
+        if policy_change.changed {
+            let detail = format!(
+                "previous={}",
+                policy_change.previous.as_deref().unwrap_or("none")
+            );
+            if let Some(otel) = &app.otel {
+                otel.emit_audit(
+                    now,
+                    "gateway",
+                    "system",
+                    "policy.load",
+                    Some(&app.config.policy_version),
+                    Some(&detail),
+                );
+            }
+        }
         if !app.approval_escalations.is_empty() {
             spawn_approval_escalator(Arc::downgrade(&app));
         }
@@ -694,8 +710,7 @@ impl App {
                         elapsed_seconds,
                     );
                 }
-                if let Err(e) = self.journal.record_admin_audit(
-                    now,
+                self.record_audit(
                     "gateway",
                     "system",
                     "approval.escalate",
@@ -704,9 +719,8 @@ impl App {
                         "tier={} tier_index={} elapsed_seconds={elapsed_seconds}",
                         tier.name, tier.index
                     )),
-                ) {
-                    tracing::warn!(error = %e, "recording approval escalation audit failed");
-                }
+                    now,
+                );
             }
         }
     }
@@ -1155,20 +1169,40 @@ impl App {
         detail: Option<&str>,
         at_ms: u64,
     ) {
-        if let Err(e) = self.journal.record_admin_audit(
-            at_ms,
+        self.record_audit(
             &identity.actor,
             identity.role.as_str(),
             action,
             target,
             detail,
-        ) {
-            tracing::error!(
-                actor = %identity.actor,
+            at_ms,
+        );
+    }
+
+    fn record_audit(
+        &self,
+        actor: &str,
+        role: &str,
+        action: &str,
+        target: Option<&str>,
+        detail: Option<&str>,
+        at_ms: u64,
+    ) {
+        match self
+            .journal
+            .record_admin_audit(at_ms, actor, role, action, target, detail)
+        {
+            Ok(_) => {
+                if let Some(otel) = &self.otel {
+                    otel.emit_audit(at_ms, actor, role, action, target, detail);
+                }
+            }
+            Err(e) => tracing::error!(
+                actor = %actor,
                 action,
                 error = %e,
                 "recording an admin audit entry failed"
-            );
+            ),
         }
     }
 

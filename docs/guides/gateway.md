@@ -1082,6 +1082,7 @@ service_name = "jackline-gateway"      # default: OTEL_SERVICE_NAME, then jackli
 project_name = "my-agent"              # OpenInference/Phoenix project; default: PHOENIX_PROJECT, then jackline
 format = "protobuf"                    # default; Phoenix requires protobuf. Use "json" for collectors that want it
 logs = true                            # set false for Phoenix, which ingests /v1/traces only
+audit = true                           # also stream admin audit and policy.load events to /v1/logs; defaults to logs
 timeout_seconds = 5
 ```
 
@@ -1096,6 +1097,8 @@ Each checked tool call is also:
 - a first-class OpenInference `TOOL` child span (parent = the model span) named after the tool, with `openinference.span.kind = "TOOL"`, `tool.name`, `tool.id`, `output.value` (the refusal reason when blocked, or "released to the framework client") and the `jackline.tool_*` attributes; blocked, denied or timed-out tools have OTel error status;
 - a span event (`tool.call` or `tool.call.checked`) with `jackline.tool`, `jackline.tool_call_id`, `jackline.tool_rule`, `jackline.tool_blocked`, `jackline.tool_message`, and `jackline.approval_status`, `jackline.approval_by`, `jackline.approval_reason` when an approval was involved;
 - a structured log record (unless `logs = false`) sent to `/v1/logs` alongside the model-call log, with the same trace and span IDs and fields.
+
+With `audit = true` (or by default when `logs = true`), every journaled admin audit action and `policy.load` change is also sent to `/v1/logs` as its own OTLP log record with `jackline.audit.kind = "admin_action"`, `jackline.audit.actor`, `jackline.audit.role`, `jackline.audit.action`, `jackline.audit.at_ms`, and optional `jackline.audit.target` / `jackline.audit.detail` attributes for live SIEM/compliance streaming. Set `audit = false` to keep only model/tool logs, or `audit = true` with `logs = false` to stream audit events without per-call log records.
 
 Export runs in the background, never blocks or changes a response, and an unavailable collector only logs a warning. The gateway does not execute tools, so the TOOL child span records the gate/release decision at the model response boundary; the CLI report's observed roundtrip is the measured tool+framework time.
 

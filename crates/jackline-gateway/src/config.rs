@@ -713,6 +713,10 @@ pub struct OtelConfig {
     /// backends (Phoenix, Langfuse, LangSmith, Opik, Weave, LangWatch).
     #[serde(default)]
     pub logs: Option<bool>,
+    /// Export admin audit and policy-load events to `/v1/logs` as structured
+    /// log records for a SIEM/collector. Defaults to the `logs` setting.
+    #[serde(default)]
+    pub audit: Option<bool>,
     /// Phoenix/OpenInference project name (`openinference.project.name`).
     /// Falls back to PHOENIX_PROJECT, PHOENIX_PROJECT_NAME, then `jackline`.
     #[serde(default)]
@@ -753,6 +757,7 @@ impl Default for OtelConfig {
             service_name_env: default_otel_service_env(),
             format: OtelFormat::default(),
             logs: None,
+            audit: None,
             project_name: None,
             timeout_seconds: default_otel_timeout(),
         }
@@ -1479,8 +1484,15 @@ mod tests {
             .unwrap();
             assert_eq!(c.otel.project_name.as_deref(), Some("my-agent"));
             assert_eq!(c.otel.logs, Some(false));
+            assert_eq!(c.otel.audit, None);
             assert_eq!(c.otel.format, OtelFormat::Json);
         }
+        let audit = Config::parse(
+            "journal = \"j.db\"\n[upstream]\nbase_url = \"https://api.openai.com/v1\"\n[otel]\nendpoint = \"http://127.0.0.1:4318\"\naudit = true\nlogs = false\n",
+        )
+        .unwrap();
+        assert_eq!(audit.otel.audit, Some(true));
+        assert_eq!(audit.otel.logs, Some(false));
         let c = Config::parse(
             r#"
             journal = "j.db"

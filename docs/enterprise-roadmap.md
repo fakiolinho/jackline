@@ -157,9 +157,11 @@ Immediate slices, in order:
 5. **Compliance evidence pack** (in progress): offline `audit export`
    (JSON/JSONL for SIEM) with journal verification, signed external
    `anchor export|verify` for deleted-run/head detection and
-   [compliance control maps](compliance/control-maps.md) are implemented.
-   Still next: live OTel/SIEM audit streams, S3/WORM archive integration,
-   retention/legal hold and third-party certification/audit.
+   [compliance control maps](compliance/control-maps.md) are implemented,
+   and `[otel] audit = true` streams admin audit and `policy.load` events to
+   OTLP `/v1/logs` for live SIEM/collector ingestion. Still next: S3/WORM
+   archive integration, retention/legal hold and third-party
+   certification/audit.
 6. **Dynamic secret managers and cross-host delegation ledger** (cross-host
    ledger implemented): `[budget_store]` Redis/PostgreSQL now also stores
    delegation sub-budget/step/completion/parent-hold state with atomic
