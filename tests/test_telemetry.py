@@ -151,6 +151,7 @@ async def test_env_triggered_tracing_omits_payloads_and_writes_owner_only_files(
         assert result.status == "completed", result.error
         spans = [json.loads(line) for line in trace_file.read_text().splitlines()]
         assert spans and all(s["input"] is None and s["output"] is None for s in spans)
-        assert stat.S_IMODE(os.stat(trace_file).st_mode) == 0o600
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(trace_file).st_mode) == 0o600
     finally:
         jl.telemetry.reset()

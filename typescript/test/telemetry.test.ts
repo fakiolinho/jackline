@@ -154,7 +154,9 @@ describe("telemetry OTLP export", () => {
         .map((line) => JSON.parse(line) as Record<string, unknown>);
       expect(spans.length).toBeGreaterThan(0);
       expect(spans.every((s) => s.input === null && s.output === null)).toBe(true);
-      expect(statSync(file).mode & 0o777).toBe(0o600);
+      if (process.platform !== "win32") {
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+      }
     } finally {
       jl.telemetry.reset();
       if (savedFile === undefined) delete process.env.JACKLINE_TRACE_FILE;
