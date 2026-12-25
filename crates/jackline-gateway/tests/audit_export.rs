@@ -155,5 +155,37 @@ async fn audit_export_includes_policy_and_admin_actions_in_window() {
     assert!(report.contains("gateway.freeze"));
     assert!(report.contains("audit drill"));
 
+    // JSONL output is one SIEM-ready JSON object per line.
+    let jsonl_out = run(&[
+        "audit".into(),
+        "export".into(),
+        "--config".into(),
+        config_path.display().to_string(),
+        "--journal".into(),
+        journal.display().to_string(),
+        "--from".into(),
+        before.to_string(),
+        "--to".into(),
+        after.to_string(),
+        "--jsonl".into(),
+    ]);
+    assert!(
+        jsonl_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&jsonl_out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8_lossy(&jsonl_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(lines.iter().any(|e| e["type"] == "jackline.audit"
+        && e["kind"] == "policy_version"
+        && e["policy_version"] == policy_version.as_str()));
+    assert!(lines.iter().any(|e| e["type"] == "jackline.audit"
+        && e["kind"] == "admin_action"
+        && e["action"] == "gateway.freeze"
+        && e["actor"] == "admin"));
+    assert!(lines.iter().all(|e| e["journal_intact"] == true));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -154,10 +154,11 @@ Immediate slices, in order:
    and the DevTools **Approvals** tab with a server-side admin proxy are done.
    Still next: native Slack/Teams/PagerDuty/Jira interactive connectors.
 5. **Compliance evidence pack** (in progress): offline `audit export`
-   (policy versions + admin audit actions + journal verification) is
-   implemented. Still next: SIEM/OTel audit streams, S3/WORM archive,
-   retention/legal hold, ISO 42001/SOC 2 control mappings and external journal
-   anchoring.
+   (JSON/JSONL for SIEM) with journal verification, signed external
+   `anchor export|verify` for deleted-run/head detection and
+   [compliance control maps](compliance/control-maps.md) are implemented.
+   Still next: live OTel/SIEM audit streams, S3/WORM archive integration,
+   retention/legal hold and third-party certification/audit.
 6. **Dynamic secret managers and cross-host delegation ledger**.
 
 ### Phase 2 — Quality and knowledge moat

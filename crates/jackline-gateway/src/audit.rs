@@ -53,6 +53,48 @@ pub fn build(journal: &Journal, w: &Window, generated_ms: u64) -> Result<Value> 
     }))
 }
 
+/// Render one JSON object per line for SIEM/log ingestion.
+pub fn render_jsonl(v: &Value) -> String {
+    let mut out = String::new();
+    let generated = v["generated_at_ms"].as_u64().unwrap_or(0);
+    let window = &v["window"];
+    for row in v["policy_versions"].as_array().cloned().unwrap_or_default() {
+        let event = json!({
+            "type": "jackline.audit",
+            "version": 1,
+            "kind": "policy_version",
+            "generated_at_ms": generated,
+            "window_from_ms": window["from_ms"],
+            "window_to_ms": window["to_ms"],
+            "at_ms": row["recorded_ms"],
+            "policy_version": row["version"],
+            "journal_intact": v["journal"]["intact"],
+        });
+        out.push_str(&serde_json::to_string(&event).unwrap_or_default());
+        out.push('\n');
+    }
+    for row in v["admin_audit"].as_array().cloned().unwrap_or_default() {
+        let event = json!({
+            "type": "jackline.audit",
+            "version": 1,
+            "kind": "admin_action",
+            "generated_at_ms": generated,
+            "window_from_ms": window["from_ms"],
+            "window_to_ms": window["to_ms"],
+            "at_ms": row["at_ms"],
+            "actor": row["actor"],
+            "role": row["role"],
+            "action": row["action"],
+            "target": row["target"],
+            "detail": row["detail"],
+            "journal_intact": v["journal"]["intact"],
+        });
+        out.push_str(&serde_json::to_string(&event).unwrap_or_default());
+        out.push('\n');
+    }
+    out
+}
+
 /// Render the export as a short human-readable report.
 pub fn render_text(v: &Value) -> String {
     let mut out = String::new();

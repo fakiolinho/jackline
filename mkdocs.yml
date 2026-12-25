@@ -142,6 +142,7 @@ nav:
       - Examples: typescript/examples.md
   - Security:
       - Security model: security-model.md
+      - Compliance control maps: compliance/control-maps.md
       - Benchmarks: benchmarks.md
       - Specification: spec/guarantees.md
   - Design:

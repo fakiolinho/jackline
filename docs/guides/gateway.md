@@ -829,6 +829,27 @@ jackline-gateway audit export --config jackline.toml \
 
 Limits: `admin_audit` and `policy_versions` are gateway tables and aren't part of the call hash chain; the `journal` section verifies recorded calls, erasures and signed run heads. Pair this export with `JACKLINE_JOURNAL_KEY`, external anchoring and the journal's own retention/erasure rules for a full audit trail.
 
+### SIEM JSONL export
+
+`audit export --jsonl` writes one JSON object per line for log/SIEM ingestion (`type: "jackline.audit"`, `kind: "policy_version"` or `"admin_action"`, with window, actor/role/action/target/detail and `journal_intact`). Pipe it to your collector or object store:
+
+```bash
+jackline-gateway audit export --config jackline.toml --from 2026-12-01 --to 2027-01-01 --jsonl \
+  | your-siem-ingest
+```
+
+### External run-head anchors
+
+Run heads live in the local journal; an anchor manifest stored off-host detects deleting a whole run:
+
+```bash
+export JACKLINE_ANCHOR_KEY=your-anchor-hmac-secret
+jackline-gateway anchor export --config jackline.toml --out anchor-2026-12-25.json
+jackline-gateway anchor verify --config jackline.toml --anchor anchor-2026-12-25.json --json
+```
+
+`anchor export` writes a signed manifest (`type = "jackline-anchor/1"`) of every run's `run_id`, `seq` and head hash, signed with HMAC-SHA256 keyed by `key_env` (default `JACKLINE_ANCHOR_KEY`, supports `*_FILE`). Copy the manifest to immutable/WORM storage outside the gateway host. `anchor verify` checks the manifest signature and compares every anchored head with the journal: a deleted run appears in `missing_runs`, a rewritten/truncated head in `mismatched_heads`, new runs after the anchor in `new_runs` (allowed), and chain problems in `journal_problems`; it exits 1 unless `ok` is true. Anchors are point-in-time snapshots, so export on a schedule and keep older manifests for incident timelines.
+
 ## Payloads, redaction and retention
 
 By default the journal keeps hashes of each prompt and output, never their text. Choose per scope:
