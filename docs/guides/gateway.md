@@ -768,7 +768,27 @@ jackline-gateway serve --config jackline.toml \
   --policy-signature jackline.toml.sig --policy-public-key-env JACKLINE_POLICY_PUBLIC_KEY
 ```
 
-The signature file is JSON: `type = "jackline-policy-signature/1"`, `algorithm = "ed25519"`, `policy_version` and a base64 signature. Verification recomputes the semantic policy version, checks it matches the signed `policy_version`, then verifies the signature over the exact config bytes; changing any config byte (including operational settings) or using a different key fails. Keys can be given as 64 hex characters or base64 (32 bytes) and support the usual `*_FILE` secret mounts through `--key-env`/`--public-key-env`. Signing keys never appear in the signature file, config or journal. Review/approval workflow, promotion/rollback and pre-rollout simulation are the next steps in the [enterprise roadmap](../enterprise-roadmap.md).
+The signature file is JSON: `type = "jackline-policy-signature/1"`, `algorithm = "ed25519"`, `policy_version` and a base64 signature. Verification recomputes the semantic policy version, checks it matches the signed `policy_version`, then verifies the signature over the exact config bytes; changing any config byte (including operational settings) or using a different key fails. Keys can be given as 64 hex characters or base64 (32 bytes) and support the usual `*_FILE` secret mounts through `--key-env`/`--public-key-env`. Signing keys never appear in the signature file, config or journal.
+
+### Policy bundle store, promotion and rollback
+
+A local filesystem store keeps promoted signed bundles, a current pointer and a promotion/rollback history:
+
+```bash
+export JACKLINE_POLICY_PUBLIC_KEY=<public hex>
+
+jackline-gateway policy promote --config jackline.toml --signature jackline.toml.sig   --store policies --by alice
+jackline-gateway policy list --store policies
+# Restore the previous distinct bundle (or name one with --to):
+jackline-gateway policy rollback --store policies --by carol
+jackline-gateway policy rollback --store policies --to <policy_version> --json
+
+# Serve the promoted bundle with fail-closed signature verification:
+jackline-gateway serve --config policies/current.toml \
+  --policy-signature policies/current.toml.sig --policy-public-key-env JACKLINE_POLICY_PUBLIC_KEY
+```
+
+`promote` verifies the signature and semantic version before writing `policies/bundles/<hex>/{jackline.toml,jackline.toml.sig,meta.json}`, updating `policies/current.toml`, `current.toml.sig`, `current` and appending to `policies/history.jsonl`. `rollback` verifies the stored bundle signature again before switching; tampered stored bundles, changed configs, wrong keys and unknown versions are refused. Review/approval workflow and pre-rollout simulation are the next steps in the [enterprise roadmap](../enterprise-roadmap.md).
 
 ## Audit evidence export
 

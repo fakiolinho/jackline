@@ -213,6 +213,43 @@ enum AuditCommand {
 
 #[derive(Subcommand)]
 enum PolicyCommand {
+    /// Promote a verified signed config as the store's current bundle.
+    Promote {
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        signature: PathBuf,
+        #[arg(long)]
+        store: PathBuf,
+        /// Environment variable (or *_FILE) with the public key (hex or base64).
+        #[arg(long, default_value = "JACKLINE_POLICY_PUBLIC_KEY")]
+        public_key_env: String,
+        #[arg(long, default_value = "local")]
+        by: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Roll back the store to the previous (or named) verified bundle.
+    Rollback {
+        #[arg(long)]
+        store: PathBuf,
+        /// Policy version to restore (default: previous distinct version).
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, default_value = "JACKLINE_POLICY_PUBLIC_KEY")]
+        public_key_env: String,
+        #[arg(long, default_value = "local")]
+        by: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List bundles and promotion/rollback history in a store.
+    List {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate an Ed25519 key pair for signing policy bundles.
     Keygen {
         #[arg(long)]
@@ -755,6 +792,75 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Policy { command } => match command {
+            PolicyCommand::Promote {
+                config,
+                signature,
+                store,
+                public_key_env,
+                by,
+                json,
+            } => {
+                let config_text = std::fs::read_to_string(&config)
+                    .with_context(|| format!("can't read {}", config.display()))?;
+                let signature_text = std::fs::read_to_string(&signature)
+                    .with_context(|| format!("can't read {}", signature.display()))?;
+                let public = jackline_gateway::secrets::required(&public_key_env)?;
+                let out = jackline_gateway::policy_store::promote(
+                    &store,
+                    &config_text,
+                    &signature_text,
+                    &public,
+                    &by,
+                    server::now_ms(),
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    println!(
+                        "promoted {} (previous {}) in {}",
+                        out["policy_version"].as_str().unwrap_or("?"),
+                        out["previous_version"].as_str().unwrap_or("none"),
+                        store.display()
+                    );
+                }
+                Ok(())
+            }
+            PolicyCommand::Rollback {
+                store,
+                to,
+                public_key_env,
+                by,
+                json,
+            } => {
+                let public = jackline_gateway::secrets::required(&public_key_env)?;
+                let out = jackline_gateway::policy_store::rollback(
+                    &store,
+                    to.as_deref(),
+                    &public,
+                    &by,
+                    server::now_ms(),
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    println!(
+                        "rolled back {} -> {} in {}",
+                        out["previous_version"].as_str().unwrap_or("none"),
+                        out["policy_version"].as_str().unwrap_or("?"),
+                        store.display()
+                    );
+                }
+                Ok(())
+            }
+            PolicyCommand::List { store, json } => {
+                let out = jackline_gateway::policy_store::list(&store)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    print!("{}", jackline_gateway::policy_store::render_list_text(&out));
+                }
+                Ok(())
+            }
             PolicyCommand::Diff { from, to, json } => {
                 let from_text = std::fs::read_to_string(&from)
                     .with_context(|| format!("can't read {}", from.display()))?;
