@@ -34,6 +34,7 @@ pub mod budget_postgres;
 pub mod budget_redis;
 pub mod config;
 pub mod control;
+pub mod delegation_ledger;
 pub mod describe;
 pub mod egress;
 pub mod estimate;

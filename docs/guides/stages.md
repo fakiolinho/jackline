@@ -94,9 +94,9 @@ the gateway posts signed JSON metadata asynchronously on refusals, blocked
 tools, denied approvals, tripwires and PQ egress refusals. Gateway journals are readable
 by DevTools for run timelines, search, annotations and postmortem cards; the
 live toggle refreshes while a task runs. Delegated capabilities propagate
-labels and lineage through signed headers and a journal-backed sub-budget
-ledger (shared through the journal file, with Redis/PostgreSQL used for shared
-parent budget counters).
+labels and lineage through signed headers and a sub-budget ledger backed by
+the journal in memory mode or by the shared Redis/PostgreSQL `[budget_store]`
+across hosts.
 
 ## 3. Postmortem: reconstruct what happened
 

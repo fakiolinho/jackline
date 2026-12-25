@@ -14,8 +14,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::StreamExt;
-use rusqlite::OptionalExtension;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::budget::{BudgetStore, Budgets, Exceeded, Reservation};
@@ -23,6 +21,7 @@ use crate::budget_postgres::PostgresBudgets;
 use crate::budget_redis::RedisBudgets;
 use crate::config::{AdminRole, Config, Mode, OnJournalError, PayloadMode, StoreKind};
 use crate::control::{ControlState, KeyInfo};
+use crate::delegation_ledger::{DelegationError, DelegationLedger, DelegationReservation};
 use crate::egress::{Egress, EgressLayer, PqMode, Tls};
 use crate::estimate::{self, Endpoint, StreamWatcher};
 use crate::journal::{ApprovalDecision, ApprovalRow, Finish, Frozen, Journal, Start, Suspension};
@@ -167,304 +166,6 @@ impl AdminRole {
                 matches!(capability, AdminCapability::View | AdminCapability::Operate)
             }
         }
-    }
-}
-
-pub(crate) struct DelegationLedger {
-    journal: Arc<Journal>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct TokenBudgetState {
-    budget: crate::federation::DelegationBudget,
-    spent_usd: u64,
-    reserved_usd: u64,
-    spent_tokens: u64,
-    reserved_tokens: u64,
-    steps: u64,
-    completed: bool,
-    parent_hold: Option<Reservation>,
-}
-
-#[derive(Debug)]
-pub(crate) enum DelegationError {
-    Completed,
-    NotFound,
-    Budget(Exceeded),
-    Store(String),
-}
-
-pub(crate) struct DelegationReservation {
-    ledger: Arc<DelegationLedger>,
-    token_id: String,
-    usd: u64,
-    tokens: u64,
-    settled: bool,
-}
-
-impl DelegationReservation {
-    pub fn reserved_tokens(&self) -> u64 {
-        self.tokens
-    }
-
-    pub fn settle(mut self, actual_usd: u64, actual_tokens: Option<u64>) {
-        self.settled = true;
-        self.ledger.settle(
-            &self.token_id,
-            self.usd,
-            self.tokens,
-            actual_usd,
-            actual_tokens.unwrap_or(self.tokens),
-        );
-    }
-}
-
-impl Drop for DelegationReservation {
-    fn drop(&mut self) {
-        if !self.settled {
-            self.ledger
-                .settle(&self.token_id, self.usd, self.tokens, 0, 0);
-        }
-    }
-}
-
-impl DelegationLedger {
-    fn new(journal: Arc<Journal>) -> Self {
-        Self { journal }
-    }
-
-    fn load_state(
-        tx: &rusqlite::Transaction<'_>,
-        token_id: &str,
-    ) -> Result<Option<TokenBudgetState>, DelegationError> {
-        let raw: Option<String> = tx
-            .query_row(
-                "SELECT state FROM delegation_ledger WHERE id = ?1",
-                [token_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| DelegationError::Store(e.to_string()))?;
-        match raw {
-            Some(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
-                DelegationError::Store(format!("delegation ledger row is corrupt: {e}"))
-            }),
-            None => Ok(None),
-        }
-    }
-
-    fn save_state(
-        tx: &rusqlite::Transaction<'_>,
-        token_id: &str,
-        state: &TokenBudgetState,
-        now_ms: u64,
-    ) -> Result<(), DelegationError> {
-        let raw = serde_json::to_string(state)
-            .map_err(|e| DelegationError::Store(format!("can't encode delegation ledger: {e}")))?;
-        let updated = now_ms.min(i64::MAX as u64) as i64;
-        tx.execute(
-            "INSERT INTO delegation_ledger (id, state, updated_ms) VALUES (?1, ?2, ?3)
-             ON CONFLICT (id) DO UPDATE SET state = excluded.state, updated_ms = excluded.updated_ms",
-            rusqlite::params![token_id, raw, updated],
-        )
-        .map_err(|e| DelegationError::Store(e.to_string()))?;
-        Ok(())
-    }
-
-    fn initialize(
-        &self,
-        token_id: &str,
-        budget: &crate::federation::DelegationBudget,
-        parent_hold: Option<Reservation>,
-        now_ms: u64,
-    ) -> Result<(), DelegationError> {
-        let state = TokenBudgetState {
-            budget: budget.clone(),
-            spent_usd: 0,
-            reserved_usd: 0,
-            spent_tokens: 0,
-            reserved_tokens: 0,
-            steps: 0,
-            completed: false,
-            parent_hold,
-        };
-        self.journal
-            .delegation_transaction(|tx| {
-                let exists: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM delegation_ledger WHERE id = ?1",
-                        [token_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| DelegationError::Store(e.to_string()))?;
-                if exists.is_some() {
-                    return Err(DelegationError::Store(format!(
-                        "delegation ledger already has capability {token_id}"
-                    )));
-                }
-                Self::save_state(tx, token_id, &state, now_ms)
-            })
-            .map_err(|e| DelegationError::Store(e.to_string()))?
-    }
-
-    fn reserve(
-        self: &Arc<Self>,
-        token: &crate::federation::DelegationToken,
-        usd: u64,
-        tokens: u64,
-        now_ms: u64,
-    ) -> Result<Option<DelegationReservation>, DelegationError> {
-        let Some(budget) = &token.budget else {
-            return Ok(None);
-        };
-        if let Some(seconds) = budget.seconds {
-            let deadline = token
-                .issued_at_ms
-                .saturating_add(seconds.saturating_mul(1000));
-            if now_ms > deadline {
-                return Err(DelegationError::Budget(Exceeded {
-                    scope: format!("capability:{}", token.id),
-                    rule: "delegation".into(),
-                    limit: "seconds",
-                    limit_value: seconds,
-                    would_be: now_ms.saturating_sub(token.issued_at_ms) / 1000,
-                }));
-            }
-        }
-        let token_id = token.id.clone();
-        let budget = budget.clone();
-        let tx_result = self
-            .journal
-            .delegation_transaction(|tx| {
-                let mut state = match Self::load_state(tx, &token_id)? {
-                    Some(state) => {
-                        if state.budget != budget {
-                            return Err(DelegationError::Store(
-                                "delegation ledger budget does not match the signed capability"
-                                    .into(),
-                            ));
-                        }
-                        state
-                    }
-                    None => TokenBudgetState {
-                        budget: budget.clone(),
-                        spent_usd: 0,
-                        reserved_usd: 0,
-                        spent_tokens: 0,
-                        reserved_tokens: 0,
-                        steps: 0,
-                        completed: false,
-                        parent_hold: None,
-                    },
-                };
-                if state.completed {
-                    return Err(DelegationError::Completed);
-                }
-                let over = |limit: &'static str, value: u64, would_be: u64| {
-                    DelegationError::Budget(Exceeded {
-                        scope: format!("capability:{token_id}"),
-                        rule: "delegation".into(),
-                        limit,
-                        limit_value: value,
-                        would_be,
-                    })
-                };
-                if let Some(limit) = state.budget.usd_micros {
-                    let would_be = state
-                        .spent_usd
-                        .saturating_add(state.reserved_usd)
-                        .saturating_add(usd);
-                    if would_be > limit {
-                        return Err(over("usd", limit, would_be));
-                    }
-                }
-                if let Some(limit) = state.budget.tokens {
-                    let would_be = state
-                        .spent_tokens
-                        .saturating_add(state.reserved_tokens)
-                        .saturating_add(tokens);
-                    if would_be > limit {
-                        return Err(over("tokens", limit, would_be));
-                    }
-                }
-                if let Some(limit) = state.budget.steps {
-                    let would_be = state.steps.saturating_add(1);
-                    if would_be > limit {
-                        return Err(over("steps", limit, would_be));
-                    }
-                }
-                state.reserved_usd = state.reserved_usd.saturating_add(usd);
-                state.reserved_tokens = state.reserved_tokens.saturating_add(tokens);
-                state.steps = state.steps.saturating_add(1);
-                Self::save_state(tx, &token_id, &state, now_ms)?;
-                Ok(())
-            })
-            .map_err(|e| DelegationError::Store(e.to_string()))?;
-        tx_result?;
-        Ok(Some(DelegationReservation {
-            ledger: self.clone(),
-            token_id: token.id.clone(),
-            usd,
-            tokens,
-            settled: false,
-        }))
-    }
-
-    fn settle(
-        &self,
-        token_id: &str,
-        reserved_usd: u64,
-        reserved_tokens: u64,
-        actual_usd: u64,
-        actual_tokens: u64,
-    ) {
-        let result = self.journal.delegation_transaction(|tx| {
-            let Some(mut state) = Self::load_state(tx, token_id)? else {
-                return Ok(());
-            };
-            state.reserved_usd = state.reserved_usd.saturating_sub(reserved_usd);
-            state.reserved_tokens = state.reserved_tokens.saturating_sub(reserved_tokens);
-            state.spent_usd = state.spent_usd.saturating_add(actual_usd);
-            state.spent_tokens = state.spent_tokens.saturating_add(actual_tokens);
-            Self::save_state(tx, token_id, &state, now_ms())
-        });
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::error!(token_id, error = ?e, "settling a delegation reservation failed")
-            }
-            Err(e) => {
-                tracing::error!(token_id, error = %e, "settling a delegation reservation failed")
-            }
-        }
-    }
-
-    fn complete(
-        &self,
-        token_id: &str,
-        now_ms: u64,
-    ) -> Result<(Option<Reservation>, u64, u64, u64, u64), DelegationError> {
-        self.journal
-            .delegation_transaction(|tx| {
-                let mut state = Self::load_state(tx, token_id)?.ok_or(DelegationError::NotFound)?;
-                if state.completed {
-                    return Err(DelegationError::Completed);
-                }
-                state.completed = true;
-                let hold = state.parent_hold.take();
-                let cap = state.budget.usd_micros.unwrap_or(0);
-                let out = (
-                    hold,
-                    state.spent_usd,
-                    state.spent_tokens,
-                    state.steps,
-                    cap.saturating_sub(state.spent_usd),
-                );
-                Self::save_state(tx, token_id, &state, now_ms)?;
-                Ok(out)
-            })
-            .map_err(|e| DelegationError::Store(e.to_string()))?
     }
 }
 
@@ -903,7 +604,8 @@ impl App {
             }
             None => None,
         };
-        let delegation_ledger = Arc::new(DelegationLedger::new(journal.clone()));
+        let delegation_ledger =
+            Arc::new(DelegationLedger::connect(&config, journal.clone()).await?);
         let mut issued_keys: HashMap<blake3::Hash, KeyScope> = HashMap::new();
         if !config.auth.disabled {
             for row in journal.issued_keys(now)? {
@@ -2971,9 +2673,10 @@ async fn delegate(State(app): State<Arc<App>>, req: Request) -> Response {
                 }
             }
         }
-        if let Err(e) =
-            app.delegation_ledger
-                .initialize(&token.id, budget, parent_hold.clone(), now)
+        if let Err(e) = app
+            .delegation_ledger
+            .initialize(&token.id, budget, parent_hold.clone(), now)
+            .await
         {
             if let Some(hold) = parent_hold {
                 app.budgets.settle(&hold, 0);
@@ -3038,7 +2741,7 @@ async fn complete_delegation(
         );
     }
     let (hold, spent_usd, spent_tokens, steps, released_usd) =
-        match app.delegation_ledger.complete(&id, now_ms()) {
+        match app.delegation_ledger.complete(&id, now_ms()).await {
             Ok(result) => result,
             Err(DelegationError::NotFound) => {
                 return api_error(
@@ -4277,7 +3980,11 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             if cap.budget.is_some() {
                 let usd = bound.unwrap_or(0);
                 let tokens = input_bound.saturating_add(output_cap);
-                match app.delegation_ledger.reserve(cap, usd, tokens, started_ms) {
+                match app
+                    .delegation_ledger
+                    .reserve(cap, usd, tokens, started_ms)
+                    .await
+                {
                     Ok(r) => delegation_reservation = r,
                     Err(DelegationError::Completed) => {
                         return api_error(
