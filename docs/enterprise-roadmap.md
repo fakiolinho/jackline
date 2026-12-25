@@ -150,8 +150,10 @@ Immediate slices, in order:
    `approval_requested` alert webhooks for Slack/Teams/PagerDuty bridges are
    implemented. Still next: dedicated queue UI, quorum approvals, escalation
    policies and native chat/ticketing connectors.
-5. **Compliance evidence pack**: SIEM/OTel audit export, S3/WORM archive,
-   retention/legal hold, ISO 42001/SOC 2 control mappings, external journal
+5. **Compliance evidence pack** (in progress): offline `audit export`
+   (policy versions + admin audit actions + journal verification) is
+   implemented. Still next: SIEM/OTel audit streams, S3/WORM archive,
+   retention/legal hold, ISO 42001/SOC 2 control mappings and external journal
    anchoring.
 6. **Dynamic secret managers and cross-host delegation ledger**.
 
