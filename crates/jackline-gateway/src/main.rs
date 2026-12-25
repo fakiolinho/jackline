@@ -160,6 +160,15 @@ enum Command {
         #[arg(long, default_value = "jackline.toml")]
         config: PathBuf,
     },
+    /// Set, clear or inspect a journal legal hold (retention pauses while held).
+    Hold {
+        #[command(subcommand)]
+        command: HoldCommand,
+        #[arg(long, global = true, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long, global = true)]
+        journal: Option<PathBuf>,
+    },
     /// Review and decide tool-call approvals held by the gateway.
     Approvals {
         #[command(subcommand)]
@@ -226,6 +235,31 @@ enum AnchorCommand {
 }
 
 #[derive(Subcommand)]
+enum HoldCommand {
+    /// Place a legal hold on the journal; retention pruning is suspended.
+    Set {
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value = "local")]
+        by: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the journal legal hold.
+    Clear {
+        #[arg(long, default_value = "local")]
+        by: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the current legal hold.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum AuditCommand {
     /// Export policy versions and admin audit actions in a window, with
     /// journal verification. Exits 1 if the journal fails verification.
@@ -264,6 +298,12 @@ enum PolicyCommand {
         public_key_env: String,
         #[arg(long, default_value = "local")]
         by: String,
+        /// Optional recorded journal to simulate the candidate against before promoting.
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        /// With --journal, refuse promotion when more recorded calls would newly be refused.
+        #[arg(long, default_value_t = 0)]
+        max_new_refusals: u64,
         #[arg(long)]
         json: bool,
     },
@@ -346,6 +386,28 @@ enum PolicyCommand {
         config: PathBuf,
         #[arg(long)]
         journal: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Simulate a candidate policy over recorded gateway tool calls without
+    /// forwarding anything.
+    Simulate {
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        /// Start of the window: 2026-11-01, 2026-11-01T09:30:00Z or epoch milliseconds.
+        #[arg(long)]
+        from: Option<String>,
+        /// End of the window, not included (default: now).
+        #[arg(long)]
+        to: Option<String>,
+        /// Only calls in this scope (including nested scopes).
+        #[arg(long)]
+        scope: Option<String>,
+        /// Exit 1 when the candidate would newly refuse a previously allowed call.
+        #[arg(long)]
+        fail_on_new_refusals: bool,
         #[arg(long)]
         json: bool,
     },
@@ -678,12 +740,99 @@ fn main() -> Result<()> {
         Command::Prune { config } => {
             let config = Config::load(&config)?;
             let journal = Journal::open(&config.journal)?;
+            if journal.legal_hold()?.is_some() {
+                println!("legal hold active: retention pruning skipped");
+                return Ok(());
+            }
             let (payloads, calls) = journal.prune(server::now_ms(), |scope| {
                 let s = jackline_gateway::scope::Scope::parse(scope)
                     .unwrap_or_else(|_| jackline_gateway::scope::Scope::default_scope());
                 config.payload_policy(&s)
             })?;
             println!("pruned {payloads} payloads and {calls} calls");
+            Ok(())
+        }
+        Command::Hold {
+            command,
+            config,
+            journal,
+        } => {
+            let path = journal_path(journal, &config)?;
+            let journal = Journal::open(&path)?;
+            let now = server::now_ms();
+            match command {
+                HoldCommand::Set { reason, by, json } => {
+                    let reason = reason.trim();
+                    if reason.is_empty() || reason.len() > 512 {
+                        anyhow::bail!("legal hold reason must be 1-512 characters");
+                    }
+                    let by = by.trim();
+                    if by.is_empty() || by.len() > 256 {
+                        anyhow::bail!("legal hold actor must be 1-256 characters");
+                    }
+                    let hold = journal.set_legal_hold(reason, by, now)?;
+                    journal.record_admin_audit(
+                        now,
+                        by,
+                        "admin",
+                        "hold.set",
+                        Some("journal"),
+                        Some(reason),
+                    )?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&hold)?);
+                    } else {
+                        println!("legal hold active: {reason} (by {by})");
+                    }
+                }
+                HoldCommand::Clear { by, json } => {
+                    let cleared = journal.clear_legal_hold()?;
+                    let by = by.trim();
+                    if by.is_empty() || by.len() > 256 {
+                        anyhow::bail!("legal hold actor must be 1-256 characters");
+                    }
+                    journal.record_admin_audit(
+                        now,
+                        by,
+                        "admin",
+                        "hold.clear",
+                        Some("journal"),
+                        None,
+                    )?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "cleared": cleared, "legal_hold": null
+                            }))?
+                        );
+                    } else if cleared {
+                        println!("legal hold cleared by {by}");
+                    } else {
+                        println!("no legal hold was active");
+                    }
+                }
+                HoldCommand::Status { json } => {
+                    let hold = journal.legal_hold()?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "legal_hold": hold
+                            }))?
+                        );
+                    } else if let Some(h) = hold {
+                        println!(
+                            "legal hold active: {} (by {}, at_ms {})",
+                            h["reason"].as_str().unwrap_or("?"),
+                            h["by"].as_str().unwrap_or("?"),
+                            h["at_ms"].as_u64().unwrap_or(0)
+                        );
+                    } else {
+                        println!("no legal hold");
+                    }
+                }
+            }
             Ok(())
         }
         Command::Approvals {
@@ -895,6 +1044,8 @@ fn main() -> Result<()> {
                 store,
                 public_key_env,
                 by,
+                journal,
+                max_new_refusals,
                 json,
             } => {
                 let config_text = std::fs::read_to_string(&config)
@@ -902,14 +1053,46 @@ fn main() -> Result<()> {
                 let signature_text = std::fs::read_to_string(&signature)
                     .with_context(|| format!("can't read {}", signature.display()))?;
                 let public = jackline_gateway::secrets::required(&public_key_env)?;
-                let out = jackline_gateway::policy_store::promote(
+                let now = server::now_ms();
+                let mut simulation = None;
+                if let Some(journal_path) = journal {
+                    let candidate = Config::parse(&config_text)?;
+                    let j = Journal::open_read_only(&journal_path)?;
+                    let report = jackline_gateway::policy_simulate::simulate(
+                        &j,
+                        &candidate,
+                        &jackline_gateway::policy_simulate::Window {
+                            from_ms: 0,
+                            to_ms: now.saturating_add(1),
+                            scope: None,
+                        },
+                        now,
+                    )?;
+                    let newly_blocked = report["summary"]["newly_blocked"].as_u64().unwrap_or(0);
+                    if newly_blocked > max_new_refusals {
+                        anyhow::bail!(
+                            "promotion refused: candidate would newly refuse {newly_blocked} recorded call(s) (limit {max_new_refusals})"
+                        );
+                    }
+                    simulation = Some(serde_json::json!({
+                        "journal": journal_path.display().to_string(),
+                        "calls_evaluated": report["summary"]["calls_evaluated"],
+                        "newly_blocked": newly_blocked,
+                        "newly_requiring_approval": report["summary"]["newly_requiring_approval"],
+                        "max_new_refusals": max_new_refusals,
+                    }));
+                }
+                let mut out = jackline_gateway::policy_store::promote(
                     &store,
                     &config_text,
                     &signature_text,
                     &public,
                     &by,
-                    server::now_ms(),
+                    now,
                 )?;
+                if let Some(sim) = simulation {
+                    out["simulation"] = sim;
+                }
                 if json {
                     println!("{}", serde_json::to_string_pretty(&out)?);
                 } else {
@@ -919,6 +1102,12 @@ fn main() -> Result<()> {
                         out["previous_version"].as_str().unwrap_or("none"),
                         store.display()
                     );
+                    if let Some(sim) = out.get("simulation") {
+                        println!(
+                            "simulation: {} calls, {} newly refused (limit {})",
+                            sim["calls_evaluated"], sim["newly_blocked"], sim["max_new_refusals"]
+                        );
+                    }
                 }
                 Ok(())
             }
@@ -1097,6 +1286,51 @@ fn main() -> Result<()> {
                     );
                 }
                 if !matches {
+                    std::process::exit(1);
+                }
+                Ok(())
+            }
+            PolicyCommand::Simulate {
+                config,
+                journal,
+                from,
+                to,
+                scope,
+                fail_on_new_refusals,
+                json,
+            } => {
+                let candidate = Config::load(&config)?;
+                let path = match journal {
+                    Some(path) => path,
+                    None => candidate.journal.clone(),
+                };
+                let now = jackline_gateway::server::now_ms();
+                let from_ms = match from {
+                    Some(t) => jackline_gateway::evidence::parse_time(&t)?,
+                    None => 0,
+                };
+                let to_ms = match to {
+                    Some(t) => jackline_gateway::evidence::parse_time(&t)?,
+                    None => now.saturating_add(1),
+                };
+                let journal = Journal::open_read_only(&path)?;
+                let out = jackline_gateway::policy_simulate::simulate(
+                    &journal,
+                    &candidate,
+                    &jackline_gateway::policy_simulate::Window {
+                        from_ms,
+                        to_ms,
+                        scope,
+                    },
+                    now,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    print!("{}", jackline_gateway::policy_simulate::render_text(&out));
+                }
+                let newly_blocked = out["summary"]["newly_blocked"].as_u64().unwrap_or(0);
+                if fail_on_new_refusals && newly_blocked > 0 {
                     std::process::exit(1);
                 }
                 Ok(())

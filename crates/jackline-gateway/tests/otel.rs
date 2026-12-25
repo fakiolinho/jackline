@@ -118,9 +118,22 @@ async fn a_call_exports_a_span_events_and_logs_to_otlp() {
 
     let mut paths = Vec::new();
     for _ in 0..100 {
-        let seen = seen.lock().unwrap().clone();
-        paths = seen.iter().map(|(p, _)| p.clone()).collect();
-        if paths.contains(&"/v1/traces".to_string()) && paths.contains(&"/v1/logs".to_string()) {
+        let captured = seen.lock().unwrap().clone();
+        paths = captured.iter().map(|(p, _)| p.clone()).collect();
+        let call_logs_ready = captured.iter().any(|(path, body)| {
+            path == "/v1/logs"
+                && body["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|record| {
+                        record["body"]["stringValue"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("tool call add_to_cart")
+                    })
+        });
+        if paths.contains(&"/v1/traces".to_string()) && call_logs_ready {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -194,10 +207,16 @@ async fn a_call_exports_a_span_events_and_logs_to_otlp() {
         "{events:?}"
     );
 
-    let logs = &seen.iter().find(|(p, _)| p == "/v1/logs").unwrap().1;
-    let records = logs["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
-        .as_array()
-        .unwrap();
+    let records: Vec<Value> = seen
+        .iter()
+        .filter(|(p, _)| p == "/v1/logs")
+        .flat_map(|(_, body)| {
+            body["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
     assert!(records.iter().any(|r| r["body"]["stringValue"]
         .as_str()
         .unwrap_or("")
@@ -484,4 +503,120 @@ async fn langfuse_preset_resolves_endpoint_headers_project_and_span_attributes()
             "Langfuse payload should contain {needle:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn audit_and_policy_load_events_export_to_otel_logs() {
+    let seen: Seen = Arc::default();
+    let collector_addr = spawn(Router::new().fallback(collector).with_state(seen.clone())).await;
+    let tag = format!("{}-{}", std::process::id(), server::now_ms());
+    let dir = std::env::temp_dir().join(format!("jlgw-otel-audit-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = dir.join("journal.db");
+    let config = format!(
+        r#"
+        mode = "enforce"
+        journal = "{}"
+        [upstream]
+        base_url = "http://127.0.0.1:9/v1"
+        [otel]
+        endpoint = "http://{collector_addr}"
+        format = "json"
+        logs = false
+        audit = true
+        timeout_seconds = 2
+        "#,
+        journal.display()
+    );
+    let app = App::with_scoped_keys_and_admin(
+        Config::parse(&config).unwrap(),
+        "sk",
+        &[("gw", Some("agents/audit"), None)],
+        Some("admin-secret"),
+    )
+    .await
+    .unwrap();
+    let gateway = spawn(server::router(app)).await;
+    let client = reqwest::Client::new();
+    let action_seen = |seen: &Seen, action: &str| {
+        seen.lock().unwrap().iter().any(|(path, body)| {
+            path == "/v1/logs"
+                && body["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|record| {
+                        record["attributes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|a| {
+                                a["key"] == "jackline.audit.action"
+                                    && a["value"]["stringValue"] == action
+                            })
+                    })
+        })
+    };
+    for _ in 0..100 {
+        if action_seen(&seen, "policy.load") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        action_seen(&seen, "policy.load"),
+        "startup policy.load audit log should be exported: {:?}",
+        seen.lock().unwrap()
+    );
+    let frozen = client
+        .post(format!("http://{gateway}/jackline/v1/admin/freeze"))
+        .bearer_auth("admin-secret")
+        .json(&json!({"reason": "audit drill"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frozen.status(), 200);
+    for _ in 0..100 {
+        if action_seen(&seen, "gateway.freeze") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let records: Vec<Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == "/v1/logs")
+        .flat_map(|(_, body)| {
+            body["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    let freeze = records
+        .iter()
+        .find(|r| {
+            r["attributes"].as_array().unwrap().iter().any(|a| {
+                a["key"] == "jackline.audit.action" && a["value"]["stringValue"] == "gateway.freeze"
+            })
+        })
+        .expect("gateway.freeze audit log record");
+    let has = |key: &str, value: &str| {
+        freeze["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["key"] == key && a["value"]["stringValue"] == value)
+    };
+    assert!(has("jackline.audit.actor", "admin"));
+    assert!(has("jackline.audit.role", "admin"));
+    assert!(has("jackline.audit.detail", "audit drill"));
+    assert!(freeze["body"]["stringValue"]
+        .as_str()
+        .unwrap()
+        .contains("gateway.freeze"));
+    // No traces are exported when only an audit event happens.
+    assert!(seen.lock().unwrap().iter().all(|(p, _)| p == "/v1/logs"));
 }

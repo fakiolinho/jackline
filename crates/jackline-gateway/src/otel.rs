@@ -21,6 +21,7 @@ pub struct OtelExporter {
     project_name: String,
     format: OtelFormat,
     logs: bool,
+    audit: bool,
     headers: Vec<(String, String)>,
     resource_attrs: Vec<(String, String)>,
     langfuse_attrs: bool,
@@ -280,12 +281,15 @@ pub fn exporter_from_config(config: &OtelConfig) -> Result<Option<Arc<OtelExport
     let timeout = Duration::from_secs(config.timeout_seconds);
     let client = reqwest::Client::builder().timeout(timeout).build()?;
     let project_name = project.unwrap_or_else(|| "jackline".into());
+    let logs = config.logs.unwrap_or(logs_default);
+    let audit = config.audit.unwrap_or(logs);
     Ok(Some(Arc::new(OtelExporter {
         endpoint,
         service_name: config.resolved_service_name(),
         project_name,
         format: config.format,
-        logs: config.logs.unwrap_or(logs_default),
+        logs,
+        audit,
         headers,
         resource_attrs,
         langfuse_attrs,
@@ -668,6 +672,80 @@ impl OtelExporter {
                 exporter.post("/v1/logs", logs_payload).await;
             }
         });
+    }
+
+    /// Export one admin audit / policy-load event as an OTLP log record for a
+    /// SIEM, collector or compliance sink. Metadata only; best effort.
+    pub fn emit_audit(
+        &self,
+        at_ms: u64,
+        actor: &str,
+        role: &str,
+        action: &str,
+        target: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        if !self.audit {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let seed = format!(
+            "audit:{at_ms}:{actor}:{action}:{}",
+            target.unwrap_or_default()
+        );
+        let trace_id = blake3::hash(seed.as_bytes()).to_hex()[..32].to_string();
+        let span_id = blake3::hash(format!("{seed}:span").as_bytes()).to_hex()[..16].to_string();
+        let mut pairs = vec![
+            ("jackline.audit.kind", json!("admin_action")),
+            ("jackline.audit.actor", json!(actor)),
+            ("jackline.audit.role", json!(role)),
+            ("jackline.audit.action", json!(action)),
+            ("jackline.audit.at_ms", json!(at_ms as i64)),
+        ];
+        if let Some(target) = target {
+            pairs.push(("jackline.audit.target", json!(target)));
+        }
+        if let Some(detail) = detail {
+            pairs.push(("jackline.audit.detail", json!(detail)));
+        }
+        let audit_attrs = attrs(pairs);
+        let body = match (target, detail) {
+            (Some(t), Some(d)) => {
+                format!("admin audit {action} by {actor} ({role}) target={t} {d}")
+            }
+            (Some(t), None) => format!("admin audit {action} by {actor} ({role}) target={t}"),
+            (None, Some(d)) => format!("admin audit {action} by {actor} ({role}) {d}"),
+            (None, None) => format!("admin audit {action} by {actor} ({role})"),
+        };
+        let records = vec![log_record(at_ms, body, &trace_id, &span_id, 9, audit_attrs)];
+        let resource_attrs = attrs(self.resource_pairs());
+        let payload = json!({
+            "resourceLogs": [{
+                "resource": {"attributes": resource_attrs},
+                "scopeLogs": [{
+                    "scope": {"name": "jackline-gateway", "version": env!("CARGO_PKG_VERSION")},
+                    "logRecords": records
+                }]
+            }]
+        });
+        let exporter = self.clone_for_task();
+        handle.spawn(async move {
+            exporter.post("/v1/logs", payload).await;
+        });
+    }
+
+    fn resource_pairs(&self) -> Vec<(&str, Value)> {
+        let mut pairs = vec![
+            ("service.name", json!(self.service_name)),
+            ("service.version", json!(env!("CARGO_PKG_VERSION"))),
+            ("openinference.project.name", json!(self.project_name)),
+        ];
+        for (k, v) in &self.resource_attrs {
+            pairs.push((k.as_str(), json!(v)));
+        }
+        pairs
     }
 
     fn clone_for_task(&self) -> OtelTask {

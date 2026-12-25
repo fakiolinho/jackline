@@ -63,6 +63,18 @@ pub struct AlertsConfig {
     /// Event names to deliver; empty/unset means all known events.
     #[serde(default)]
     pub events: Vec<String>,
+    /// Payload shape: generic Jackline JSON, Slack incoming webhook or Teams card.
+    #[serde(default)]
+    pub format: AlertFormat,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertFormat {
+    #[default]
+    Generic,
+    Slack,
+    Teams,
 }
 
 impl Default for AlertsConfig {
@@ -72,6 +84,7 @@ impl Default for AlertsConfig {
             webhook_secret_env: default_alerts_secret_env(),
             timeout_seconds: default_alerts_timeout(),
             events: Vec::new(),
+            format: AlertFormat::Generic,
         }
     }
 }
@@ -162,6 +175,26 @@ pub struct ApprovalsConfig {
     /// Tiered escalation notifications for still-pending approvals.
     #[serde(default)]
     pub escalations: Vec<ApprovalEscalationConfig>,
+    /// Optional Slack interactivity endpoint: maps Slack member ids to
+    /// Jackline approver actors and verifies Slack request signatures.
+    #[serde(default)]
+    pub slack: Option<SlackApprovalsConfig>,
+}
+
+/// The `[approvals.slack]` section for deciding approvals from Slack buttons.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlackApprovalsConfig {
+    /// Environment variable (or *_FILE) with the Slack app signing secret.
+    #[serde(default = "default_slack_signing_secret_env")]
+    pub signing_secret_env: String,
+    /// Map Slack member ids (for example `U12345`) to Jackline actor names.
+    /// Only listed members may approve or deny through Slack.
+    #[serde(default)]
+    pub users: BTreeMap<String, String>,
+    /// Maximum accepted request timestamp skew in seconds (default 300).
+    #[serde(default = "default_slack_max_skew_seconds")]
+    pub max_skew_seconds: u64,
 }
 
 /// One escalation tier from `[[approvals.escalations]]`.
@@ -189,12 +222,19 @@ impl Default for ApprovalsConfig {
             timeout_seconds: default_approval_timeout(),
             required_approvals: default_required_approvals(),
             escalations: Vec::new(),
+            slack: None,
         }
     }
 }
 
 fn default_required_approvals() -> u32 {
     1
+}
+fn default_slack_signing_secret_env() -> String {
+    "JACKLINE_SLACK_SIGNING_SECRET".into()
+}
+fn default_slack_max_skew_seconds() -> u64 {
+    300
 }
 
 fn default_approval_secret_env() -> String {
@@ -372,6 +412,10 @@ pub struct OidcConfig {
     /// mapped value is authenticated but forbidden.
     #[serde(default)]
     pub role_map: BTreeMap<String, AdminRole>,
+    /// Map exact JWT `sub` values to admin roles for workload/service-account
+    /// tokens that carry no groups. The highest mapped role wins.
+    #[serde(default)]
+    pub subject_role_map: BTreeMap<String, AdminRole>,
 }
 
 /// The `[tripwires]` section: inline limits that suspend a key.
@@ -700,6 +744,10 @@ pub struct OtelConfig {
     /// backends (Phoenix, Langfuse, LangSmith, Opik, Weave, LangWatch).
     #[serde(default)]
     pub logs: Option<bool>,
+    /// Export admin audit and policy-load events to `/v1/logs` as structured
+    /// log records for a SIEM/collector. Defaults to the `logs` setting.
+    #[serde(default)]
+    pub audit: Option<bool>,
     /// Phoenix/OpenInference project name (`openinference.project.name`).
     /// Falls back to PHOENIX_PROJECT, PHOENIX_PROJECT_NAME, then `jackline`.
     #[serde(default)]
@@ -740,6 +788,7 @@ impl Default for OtelConfig {
             service_name_env: default_otel_service_env(),
             format: OtelFormat::default(),
             logs: None,
+            audit: None,
             project_name: None,
             timeout_seconds: default_otel_timeout(),
         }
@@ -1093,6 +1142,31 @@ impl Config {
                 bail!("approvals.escalations[{idx}].webhook_secret_env must not be empty");
             }
         }
+        if let Some(slack) = &raw.approvals.slack {
+            if slack.signing_secret_env.trim().is_empty() {
+                bail!("approvals.slack.signing_secret_env must not be empty");
+            }
+            if slack.max_skew_seconds == 0 || slack.max_skew_seconds > 3600 {
+                bail!("approvals.slack.max_skew_seconds must be between 1 and 3600");
+            }
+            if slack.users.is_empty() {
+                bail!("approvals.slack.users must map at least one Slack member id");
+            }
+            for (slack_id, actor) in &slack.users {
+                if slack_id.trim().is_empty()
+                    || slack_id.len() > 128
+                    || slack_id.chars().any(char::is_control)
+                {
+                    bail!("approvals.slack.users has an invalid Slack member id");
+                }
+                if actor.trim().is_empty()
+                    || actor.len() > 256
+                    || actor.chars().any(char::is_control)
+                {
+                    bail!("approvals.slack.users[{slack_id:?}] has an invalid actor name");
+                }
+            }
+        }
         if let Some(d) = &raw.delegation {
             if d.token_ttl_seconds == 0 {
                 bail!("delegation.token_ttl_seconds must be at least 1");
@@ -1143,11 +1217,18 @@ impl Config {
             if oidc.cache_seconds == 0 {
                 bail!("admin.oidc.cache_seconds must be at least 1");
             }
-            if oidc.role_map.is_empty() {
-                bail!("admin.oidc.role_map must map at least one group to a role");
+            if oidc.role_map.is_empty() && oidc.subject_role_map.is_empty() {
+                bail!("admin.oidc.role_map or subject_role_map must map at least one identity to a role");
             }
             if oidc.role_map.keys().any(|k| k.trim().is_empty()) {
                 bail!("admin.oidc.role_map keys must not be empty");
+            }
+            if oidc
+                .subject_role_map
+                .keys()
+                .any(|k| k.trim().is_empty() || k.chars().any(char::is_control))
+            {
+                bail!("admin.oidc.subject_role_map keys must be non-empty printable subjects");
             }
         }
         let burn_rate_micros_per_minute = raw
@@ -1437,6 +1518,29 @@ mod tests {
             let text = format!("journal = \"j.db\"\n[upstream]\nbase_url = \"https://x/v1\"\n{bad}");
             assert!(Config::parse(&text).is_err(), "should reject {bad}");
         }
+        let slack = Config::parse(
+            r#"
+            journal = "j.db"
+            [upstream]
+            base_url = "https://x/v1"
+            [approvals.slack]
+            signing_secret_env = "SLACK_SECRET"
+            users = { U1 = "alice" }
+            "#,
+        )
+        .unwrap();
+        let slack = slack.approvals.slack.unwrap();
+        assert_eq!(slack.users.get("U1").map(String::as_str), Some("alice"));
+        assert_eq!(slack.max_skew_seconds, 300);
+        for bad in [
+            "[approvals.slack]\nusers = {}\n",
+            "[approvals.slack]\nusers = { U1 = \"alice\" }\nmax_skew_seconds = 0\n",
+            "[approvals.slack]\nsigning_secret_env = \"\"\nusers = { U1 = \"alice\" }\n",
+        ] {
+            let text =
+                format!("journal = \"j.db\"\n[upstream]\nbase_url = \"https://x/v1\"\n{bad}");
+            assert!(Config::parse(&text).is_err(), "should reject {bad}");
+        }
     }
 
     #[test]
@@ -1466,8 +1570,15 @@ mod tests {
             .unwrap();
             assert_eq!(c.otel.project_name.as_deref(), Some("my-agent"));
             assert_eq!(c.otel.logs, Some(false));
+            assert_eq!(c.otel.audit, None);
             assert_eq!(c.otel.format, OtelFormat::Json);
         }
+        let audit = Config::parse(
+            "journal = \"j.db\"\n[upstream]\nbase_url = \"https://api.openai.com/v1\"\n[otel]\nendpoint = \"http://127.0.0.1:4318\"\naudit = true\nlogs = false\n",
+        )
+        .unwrap();
+        assert_eq!(audit.otel.audit, Some(true));
+        assert_eq!(audit.otel.logs, Some(false));
         let c = Config::parse(
             r#"
             journal = "j.db"
@@ -1639,6 +1750,19 @@ mod tests {
         assert_eq!(oidc.cache_seconds, 300);
         assert_eq!(oidc.role_map.get("admins"), Some(&AdminRole::Admin));
         assert_eq!(oidc.role_map.get("viewers"), Some(&AdminRole::Viewer));
+        let workload = Config::parse(&format!(
+            "{EXAMPLE}\n[admin.oidc]\nissuer = \"https://idp\"\naudience = \"a\"\njwks_url = \"https://idp/jwks\"\nsubject_role_map = {{ \"svc-approver\" = \"approver\" }}\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            workload
+                .admin
+                .oidc
+                .unwrap()
+                .subject_role_map
+                .get("svc-approver"),
+            Some(&AdminRole::Approver)
+        );
 
         assert!(Config::parse(&format!(
             "{EXAMPLE}\n[admin.oidc]\nissuer = \"ftp://idp\"\naudience = \"a\"\nrole_map = {{ \"g\" = \"viewer\" }}\n"

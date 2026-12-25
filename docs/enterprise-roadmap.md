@@ -139,27 +139,40 @@ Immediate slices, in order:
    actor identity on approval decisions, audit entries for every admin action,
    and `GET /jackline/v1/admin/audit`.
 2. **SSO/OIDC admin authentication** (implemented): OIDC discovery/JWKS
-   verification, group-to-role mapping and actor attribution. Still next:
-   SCIM provisioning and mTLS/workload identity for service accounts.
+   verification, group-to-role mapping, exact-`sub` role mapping for
+   workload/service-account tokens and actor attribution. Still next: SCIM
+   provisioning and built-in mTLS ingress (use a proxy cert-to-token
+   exchange in the meantime).
 3. **Policy lifecycle** (in progress): semantic policy versions, recorded
    journal history, `policy load` audit entries, `policy check` drift gates,
    `policy diff` semantic review, Ed25519 signed policy bundles with fail-closed
-   `serve --policy-signature` verification, and a local bundle store with
-   promotion/rollback history are implemented. Still next: approval workflow
-   and pre-rollout simulation.
+   `serve --policy-signature` verification, a local bundle store with
+   promotion/rollback history, `policy simulate` pre-rollout replay over full
+   or metadata-only recorded calls and a `policy promote --journal
+   --max-new-refusals` simulation gate are implemented. Still next: policy
+   promotion approval workflow.
 4. **Approval queue and integrations** (implemented core): journaled approval
    queue with admin API/CLI and RBAC guards, approvals audited, signature
-   alert webhooks, quorum approvals (`required_approvals` + `approval_votes`),
-   escalation tiers/events (`approval_escalated`), enriched queue detail APIs
-   and the DevTools **Approvals** tab with a server-side admin proxy are done.
-   Still next: native Slack/Teams/PagerDuty/Jira interactive connectors.
+   alert webhooks with Slack/Teams payload formats (`[alerts] format`), quorum
+   approvals (`required_approvals` + `approval_votes`), escalation
+   tiers/events (`approval_escalated`), enriched queue detail APIs and the
+   DevTools **Approvals** tab with a server-side admin proxy and Slack
+   interactive Approve/Deny buttons with signed requests and mapped approvers
+   are done. Still next: native interactive Teams/PagerDuty/Jira connectors.
 5. **Compliance evidence pack** (in progress): offline `audit export`
    (JSON/JSONL for SIEM) with journal verification, signed external
    `anchor export|verify` for deleted-run/head detection and
-   [compliance control maps](compliance/control-maps.md) are implemented.
-   Still next: live OTel/SIEM audit streams, S3/WORM archive integration,
-   retention/legal hold and third-party certification/audit.
-6. **Dynamic secret managers and cross-host delegation ledger**.
+   [compliance control maps](compliance/control-maps.md) are implemented,
+   and `[otel] audit = true` streams admin audit and `policy.load` events to
+   OTLP `/v1/logs` for live SIEM/collector ingestion, and journal legal holds
+   (`hold set|clear|status`, admin API, audit entries) pause retention
+   pruning. Still next: S3/WORM archive integration and third-party
+   certification/audit.
+6. **Dynamic secret managers and cross-host delegation ledger** (cross-host
+   ledger implemented): `[budget_store]` Redis/PostgreSQL now also stores
+   delegation sub-budget/step/completion/parent-hold state with atomic
+   updates across hosts. Dynamic secret-manager clients/dynamic credentials
+   beyond mounted `*_FILE` are still next.
 
 ### Phase 2 — Quality and knowledge moat
 

@@ -315,7 +315,7 @@ curl -s -X POST http://127.0.0.1:8080/jackline/v1/delegation/CAPABILITY_ID/compl
   -H "Authorization: Bearer $GATEWAY_KEY"
 ```
 
-That marks the capability completed, charges the parent scope only the child's actual spend and releases the unused hold back to the parent; later calls with the token are refused with `capability_completed`. The per-token ledger is stored in the gateway journal (the `delegation_ledger` table) inside an immediate SQLite transaction, so sub-budget usage, steps and completion survive a gateway restart and are shared by gateways using the same journal file. When several gateways run on different hosts, configure a shared `[budget_store]` (Redis or PostgreSQL) so parent-hold settlement hits the same budget counters; the journal file must be on a filesystem with working SQLite locking.
+That marks the capability completed, charges the parent scope only the child's actual spend and releases the unused hold back to the parent; later calls with the token are refused with `capability_completed`. In memory mode the per-token ledger lives in the gateway journal (the `delegation_ledger` table) inside an immediate SQLite transaction, so sub-budget usage, steps and completion survive a restart and are shared by gateways using the same journal file. When `[budget_store]` is `redis` or `postgres`, the ledger also lives in that shared store (Redis keys under the same `key_prefix` with atomic Lua reserve/settle/complete scripts and a 7-day TTL; PostgreSQL table `jackline_delegation_ledger` with per-prefix advisory-lock transactions). Gateways on different hosts with different journal files therefore share sub-budget state, step counts, completion and parent holds; configure `on_error` as for budgets.
 
 Tokens are HMAC-SHA256 protected with the shared secret; rotate the secret by issuing new tokens under a new value and keeping the old gateways on the old value until tokens expire. The gateway does not forward any `X-Jackline-*` headers upstream, including the capability header and receipt headers.
 
@@ -456,6 +456,8 @@ role_map = { "jackline-admins" = "admin", "jackline-operators" = "operator", "ja
 When `jwks_url` is omitted the gateway fetches `{issuer}/.well-known/openid-configuration` and its `jwks_uri`. Supported JWT algorithms are `RS256`, `RS384`, `RS512`, `ES256` and `ES384`; `alg = "none"` and unsupported algorithms are refused. Verification requires the exact `iss`, `aud` (string or array), a future `exp` and a valid signature (60 seconds of clock skew are allowed for `exp`/`nbf`). The actor is the first of `email`, `preferred_username` or `sub`; the token's `groups_claim` value (string or array) is intersected with `role_map`, and if several groups map to roles the strongest wins (`admin` > `operator` > `approver` > `viewer`). A valid token with no mapped group is denied with **403** `admin_forbidden`.
 
 Signing keys are fetched and validated at startup (startup fails if the provider is unreachable or returns no usable keys), cached, and refreshed when the cache expires or an unknown `kid` arrives; if a refresh fails while a cached key still matches, the cached key is used and a warning is logged. Configured `[[admin.keys]]`/`key_env` static keys and OIDC can coexist. OIDC-authenticated actors are recorded in the audit log and cannot spoof `by` on approval decisions, like named static admin keys.
+
+**Service accounts / workload identity.** Add `subject_role_map = { "svc-approver" = "approver" }` to `[admin.oidc]` to map exact JWT `sub` values to admin roles for short-lived workload/service-account tokens that carry no groups (`role_map` and `subject_role_map` can be used together; the highest mapped role wins, and at least one map must be configured). This gives non-human services scoped admin identities without static keys. For mTLS at the edge, terminate client certificates in your ingress/reverse proxy and have it exchange the certificate for a short-lived OIDC token before forwarding to the gateway (never trust an unauthenticated client-cert header); or use OIDC workload federation. Automated SCIM user/group provisioning belongs to the future control plane.
 
 ```bash
 TOKEN=$(curl -s -X POST "$IDP_TOKEN_URL" -d grant_type=client_credentials ...)
@@ -715,6 +717,28 @@ A background sweep (every second) emits a signed `approval_escalated` alert even
 
 The decision and requester details are journaled in `tool_detail` (`approval.status`, `by`, `reason`, `digest`), and the report/tool verdict is `ok` when approved, `blocked_flow` when denied or timed out. Shadow mode never calls the webhook or admin API; it records `would_block_flow`.
 
+**Slack approve/deny buttons.** With `[alerts] format = "slack"`, `approval_requested` and `approval_escalated` alerts include Approve/Deny buttons carrying the approval id. Route the Slack app's interactivity request URL to `https://<gateway>/jackline/v1/approvals/slack` and map Slack member ids to actor names:
+
+```toml
+[alerts]
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+format = "slack"
+
+[approvals]
+timeout_seconds = 120
+required_approvals = 2
+
+[approvals.slack]
+signing_secret_env = "JACKLINE_SLACK_SIGNING_SECRET"  # supports *_FILE
+max_skew_seconds = 300
+
+[approvals.slack.users]
+U_ALICE = "alice@corp.example"
+U_BOB = "bob@corp.example"
+```
+
+The endpoint verifies `x-slack-request-timestamp` and the `v0=` HMAC-SHA256 signature over the raw request (`v0:<timestamp>:<body>`) before parsing `payload=`, rejects unmapped members with 403, and records the mapped actor as an `approver` vote through the same quorum/journal/audit path as admin decisions (`approval.vote` or `approval.approve`/`approval.deny`, detail notes `via Slack`). Buttons for another approval id, tampered/stale requests, duplicate votes and quorum behaviour all follow the normal rules. Native interactive Teams/PagerDuty/Jira connectors and outbound formatting for providers beyond Slack/Teams remain future work; a generic webhook bridge can call the admin API instead.
+
 `examples/approvals/webhook.py --decision approve|deny|prompt` is a local webhook for trying this out; replace it with your own approval service (Slack, ticketing, review UI). In the library, approvals also pause and resume runs across processes (see [Approvals](../concepts/approvals.md)); the gateway holds the live HTTP request while waiting, persists the pending request, and consumes an approved decision on retry after a restart.
 
 ### Shell tools
@@ -814,7 +838,22 @@ jackline-gateway serve --config policies/current.toml \
   --policy-signature policies/current.toml.sig --policy-public-key-env JACKLINE_POLICY_PUBLIC_KEY
 ```
 
-`promote` verifies the signature and semantic version before writing `policies/bundles/<hex>/{jackline.toml,jackline.toml.sig,meta.json}`, updating `policies/current.toml`, `current.toml.sig`, `current` and appending to `policies/history.jsonl`. `rollback` verifies the stored bundle signature again before switching; tampered stored bundles, changed configs, wrong keys and unknown versions are refused. Review/approval workflow and pre-rollout simulation are the next steps in the [enterprise roadmap](../enterprise-roadmap.md).
+`promote` verifies the signature and semantic version before writing `policies/bundles/<hex>/{jackline.toml,jackline.toml.sig,meta.json}`, updating `policies/current.toml`, `current.toml.sig`, `current` and appending to `policies/history.jsonl`. `rollback` verifies the stored bundle signature again before switching; tampered stored bundles, changed configs, wrong keys and unknown versions are refused.
+
+Add `--journal gateway.db --max-new-refusals 0` to `promote` to run the pre-rollout simulation as a promotion gate: promotion is refused before any store change if the candidate would newly refuse more recorded calls than allowed, and the JSON result includes the `simulation` summary. A separate policy review/approval workflow is the remaining lifecycle step in the [enterprise roadmap](../enterprise-roadmap.md).
+
+### Pre-rollout policy simulation
+
+Before promoting a candidate policy, replay the tool calls a gateway already recorded against it without forwarding anything:
+
+```bash
+jackline-gateway policy simulate --config candidate.toml --journal gateway.db
+jackline-gateway policy simulate --config candidate.toml --journal gateway.db --json
+jackline-gateway policy simulate --config candidate.toml --journal gateway.db \
+  --from 2026-12-01 --to 2027-01-01 --scope agents/shop --fail-on-new-refusals
+```
+
+The simulation re-checks each recorded tool call against the candidate policy for the same scope/policy and recorded context labels. When the journal kept full payloads (`payload_mode = "full"`), it recovers the recorded arguments from the stored response and checks argument and shell rules too. When only hashed metadata is available, it checks grants, `requires_trusted` and data-flow rules and counts calls with argument/shell rules as **partial checks** instead of guessing. The report (`jackline-policy-simulation/1`) gives recorded vs candidate allow/approval/refuse counts, changed calls with run/tool/rule, runs that would newly be refused or need a human, and skipped calls with no matching policy. `--fail-on-new-refusals` exits 1 for CI/pre-rollout gates; the journal is opened read-only and nothing is forwarded.
 
 ## Audit evidence export
 
@@ -889,6 +928,16 @@ jackline-gateway erase --run conv-77:3 --entries
 `--entries` also deletes the calls themselves, as whole runs. Every erasure, and every retention pass, is recorded in a hash-chained log, and `verify` reports them as erasures, not tampering.
 
 Set `JACKLINE_JOURNAL_KEY` (in the gateway's environment, and wherever you run `verify`) to sign each run's head, so removing a run's last calls, or rewriting them, needs the key. See the [journal format](../reference/journal-format.md#signing-run-heads-with-a-journal-key). The gateway applies retention every hour; `jackline-gateway prune` applies it now.
+
+**Legal hold.** Place a hold to suspend retention pruning (payload expiry and whole-run expiry) while an investigation or audit is open:
+
+```bash
+jackline-gateway hold set --config jackline.toml --reason "matter-42" --by alice
+jackline-gateway hold status --config jackline.toml --json
+jackline-gateway hold clear --config jackline.toml --by alice
+```
+
+The hold is stored in the journal itself, so every process and restart sees it; `prune` and the hourly retention task do nothing while it is active. The admin API also supports `GET /jackline/v1/admin/hold`, `POST /jackline/v1/admin/hold` (`{"reason": "..."}`, operator or admin) and `POST /jackline/v1/admin/hold/clear`; setting and clearing are recorded as `hold.set`/`hold.clear` admin audit entries and `GET /jackline/v1/admin/status` includes `legal_hold`. Explicit `erase` still requires its own request (holds are not a substitute for access control or WORM storage).
 
 The gateway writes the shared Jackline run journal format (format 1): each gateway call is a kernel `run_started`/`intent`/`result` entry with `effect_kind = "gateway_call"`. That means `jackline --journal gateway.db runs`, `show RUN` and `saves` (which counts gateway refusals and blocked tool findings) and the Python/TypeScript journal readers can inspect gateway runs; `policy simulate` skips gateway runs and reports how many it skipped. `jackline-gateway verify` checks the same chains, heads and signatures. Gateway-only tables (payloads, erasures, labels, approvals, controls) share the same SQLite file.
 
@@ -1082,6 +1131,7 @@ service_name = "jackline-gateway"      # default: OTEL_SERVICE_NAME, then jackli
 project_name = "my-agent"              # OpenInference/Phoenix project; default: PHOENIX_PROJECT, then jackline
 format = "protobuf"                    # default; Phoenix requires protobuf. Use "json" for collectors that want it
 logs = true                            # set false for Phoenix, which ingests /v1/traces only
+audit = true                           # also stream admin audit and policy.load events to /v1/logs; defaults to logs
 timeout_seconds = 5
 ```
 
@@ -1096,6 +1146,8 @@ Each checked tool call is also:
 - a first-class OpenInference `TOOL` child span (parent = the model span) named after the tool, with `openinference.span.kind = "TOOL"`, `tool.name`, `tool.id`, `output.value` (the refusal reason when blocked, or "released to the framework client") and the `jackline.tool_*` attributes; blocked, denied or timed-out tools have OTel error status;
 - a span event (`tool.call` or `tool.call.checked`) with `jackline.tool`, `jackline.tool_call_id`, `jackline.tool_rule`, `jackline.tool_blocked`, `jackline.tool_message`, and `jackline.approval_status`, `jackline.approval_by`, `jackline.approval_reason` when an approval was involved;
 - a structured log record (unless `logs = false`) sent to `/v1/logs` alongside the model-call log, with the same trace and span IDs and fields.
+
+With `audit = true` (or by default when `logs = true`), every journaled admin audit action and `policy.load` change is also sent to `/v1/logs` as its own OTLP log record with `jackline.audit.kind = "admin_action"`, `jackline.audit.actor`, `jackline.audit.role`, `jackline.audit.action`, `jackline.audit.at_ms`, and optional `jackline.audit.target` / `jackline.audit.detail` attributes for live SIEM/compliance streaming. Set `audit = false` to keep only model/tool logs, or `audit = true` with `logs = false` to stream audit events without per-call log records.
 
 Export runs in the background, never blocks or changes a response, and an unavailable collector only logs a warning. The gateway does not execute tools, so the TOOL child span records the gate/release decision at the model response boundary; the CLI report's observed roundtrip is the measured tool+framework time.
 
@@ -1199,10 +1251,19 @@ webhook_url = "https://hooks.example.test/jackline"
 webhook_secret_env = "JACKLINE_ALERT_SECRET"   # optional HMAC-SHA256 signing
 timeout_seconds = 5
 events = ["call_refused", "tool_blocked", "approval_requested", "approval_denied", "tripwire", "egress_refused"]
+# format = "generic" | "slack" | "teams"  # payload shape; slack sends {"text": ...}, teams a MessageCard
 ```
 
 Events are delivered asynchronously (best effort; failures are logged and never
-change the gateway response) as JSON. `approval_requested` fires once when a
+change the gateway response) as JSON. With `format = "generic"` (the default)
+the body is the full Jackline JSON below; `format = "slack"` renders a compact
+Slack/Teams-compatible `{"text": ...}` message and `format = "teams"` renders a
+Teams `MessageCard` (HMAC signing, when configured, covers the rendered body).
+Both formatted payloads include only metadata fields and never arguments,
+labels, prompts or outputs. Slack `approval_requested` and
+`approval_escalated` payloads also include `blocks` with Approve/Deny buttons
+whose values are the approval id, ready for `[approvals.slack]` above.
+`approval_requested` fires once when a
 new exact-call approval is journaled, with `approval_id`, `run_id`, `scope`,
 `tool`, `reason` and `expires_at_ms` (never arguments, labels, prompts or
 outputs), so a Slack/Teams/PagerDuty bridge can notify an approver who decides

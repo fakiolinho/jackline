@@ -1196,6 +1196,42 @@ impl Journal {
         Ok((payloads, calls))
     }
 
+    /// The active legal hold on the journal, if any. While set, retention
+    /// pruning is suspended so evidence survives investigations/audits.
+    pub fn legal_hold(&self) -> Result<Option<serde_json::Value>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let raw: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'legal_hold'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
+    }
+
+    /// Set or replace the journal legal hold. Returns the stored record.
+    pub fn set_legal_hold(&self, reason: &str, by: &str, at_ms: u64) -> Result<serde_json::Value> {
+        let record = serde_json::json!({
+            "active": true,
+            "reason": reason,
+            "by": by,
+            "at_ms": at_ms,
+        });
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('legal_hold', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![serde_json::to_string(&record)?],
+        )?;
+        Ok(record)
+    }
+
+    /// Clear the journal legal hold. Returns whether one was active.
+    pub fn clear_legal_hold(&self) -> Result<bool> {
+        let conn = self.conn.lock().expect("journal lock");
+        let n = conn.execute("DELETE FROM meta WHERE key = 'legal_hold'", [])?;
+        Ok(n > 0)
+    }
+
     /// Apply retention: delete payloads older than their scope's
     /// `payload_ttl_days`, and whole runs whose last call is older than
     /// `entry_ttl_days`. Recorded as an erasure if anything was deleted.
@@ -1207,6 +1243,14 @@ impl Journal {
         const DAY: u64 = 86_400_000;
         let mut conn = self.conn.lock().expect("journal lock");
         let tx = conn.transaction()?;
+        let held: Option<i64> = tx
+            .query_row("SELECT 1 FROM meta WHERE key = 'legal_hold'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if held.is_some() {
+            return Ok((0, 0));
+        }
         let stored: Vec<(i64, String, i64, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT p.call_id, p.kind, p.stored_ms, c.scope FROM payloads p JOIN calls c ON c.id = p.call_id",
@@ -3396,6 +3440,14 @@ mod tests {
             payload_ttl_days: Some(1),
             entry_ttl_days: Some(2),
         };
+        let hold = j.set_legal_hold("matter-42", "alice", 100).unwrap();
+        assert_eq!(hold["reason"], "matter-42");
+        assert_eq!(hold["active"], true);
+        assert_eq!(j.legal_hold().unwrap().unwrap()["by"], "alice");
+        assert_eq!(j.prune(3 * 86_400_000, policy).unwrap(), (0, 0));
+        assert_eq!(j.rows_since(0).unwrap().len(), 2);
+        assert!(j.clear_legal_hold().unwrap());
+        assert!(j.legal_hold().unwrap().is_none());
         assert_eq!(j.prune(86_400_000 + 10, policy).unwrap(), (1, 0));
         assert_eq!(j.prune(3 * 86_400_000, policy).unwrap(), (0, 2));
         assert!(j.rows_since(0).unwrap().is_empty());

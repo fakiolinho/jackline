@@ -14,8 +14,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::StreamExt;
-use rusqlite::OptionalExtension;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::budget::{BudgetStore, Budgets, Exceeded, Reservation};
@@ -23,6 +21,7 @@ use crate::budget_postgres::PostgresBudgets;
 use crate::budget_redis::RedisBudgets;
 use crate::config::{AdminRole, Config, Mode, OnJournalError, PayloadMode, StoreKind};
 use crate::control::{ControlState, KeyInfo};
+use crate::delegation_ledger::{DelegationError, DelegationLedger, DelegationReservation};
 use crate::egress::{Egress, EgressLayer, PqMode, Tls};
 use crate::estimate::{self, Endpoint, StreamWatcher};
 use crate::journal::{ApprovalDecision, ApprovalRow, Finish, Frozen, Journal, Start, Suspension};
@@ -100,6 +99,8 @@ pub struct App {
     pub(crate) approvals: Option<Arc<crate::approvals::ApprovalService>>,
     /// Escalation tiers for pending approvals.
     pub(crate) approval_escalations: Vec<ApprovalEscalation>,
+    /// Slack interactivity runtime for approving/denying from Slack buttons.
+    pub(crate) slack_approvals: Option<Arc<SlackApprovalRuntime>>,
     /// Optional outbound incident alert webhook.
     pub(crate) alerts: Option<Arc<crate::alerts::AlertService>>,
     /// Optional OpenTelemetry OTLP/HTTP export.
@@ -119,6 +120,13 @@ pub(crate) struct ApprovalEscalation {
     pub index: u32,
     /// Tier-specific webhook; `None` uses the global `[alerts]` service.
     pub alerts: Option<Arc<crate::alerts::AlertService>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SlackApprovalRuntime {
+    pub secret: Vec<u8>,
+    pub users: HashMap<String, String>,
+    pub max_skew_seconds: u64,
 }
 
 #[derive(Clone)]
@@ -167,304 +175,6 @@ impl AdminRole {
                 matches!(capability, AdminCapability::View | AdminCapability::Operate)
             }
         }
-    }
-}
-
-pub(crate) struct DelegationLedger {
-    journal: Arc<Journal>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct TokenBudgetState {
-    budget: crate::federation::DelegationBudget,
-    spent_usd: u64,
-    reserved_usd: u64,
-    spent_tokens: u64,
-    reserved_tokens: u64,
-    steps: u64,
-    completed: bool,
-    parent_hold: Option<Reservation>,
-}
-
-#[derive(Debug)]
-pub(crate) enum DelegationError {
-    Completed,
-    NotFound,
-    Budget(Exceeded),
-    Store(String),
-}
-
-pub(crate) struct DelegationReservation {
-    ledger: Arc<DelegationLedger>,
-    token_id: String,
-    usd: u64,
-    tokens: u64,
-    settled: bool,
-}
-
-impl DelegationReservation {
-    pub fn reserved_tokens(&self) -> u64 {
-        self.tokens
-    }
-
-    pub fn settle(mut self, actual_usd: u64, actual_tokens: Option<u64>) {
-        self.settled = true;
-        self.ledger.settle(
-            &self.token_id,
-            self.usd,
-            self.tokens,
-            actual_usd,
-            actual_tokens.unwrap_or(self.tokens),
-        );
-    }
-}
-
-impl Drop for DelegationReservation {
-    fn drop(&mut self) {
-        if !self.settled {
-            self.ledger
-                .settle(&self.token_id, self.usd, self.tokens, 0, 0);
-        }
-    }
-}
-
-impl DelegationLedger {
-    fn new(journal: Arc<Journal>) -> Self {
-        Self { journal }
-    }
-
-    fn load_state(
-        tx: &rusqlite::Transaction<'_>,
-        token_id: &str,
-    ) -> Result<Option<TokenBudgetState>, DelegationError> {
-        let raw: Option<String> = tx
-            .query_row(
-                "SELECT state FROM delegation_ledger WHERE id = ?1",
-                [token_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| DelegationError::Store(e.to_string()))?;
-        match raw {
-            Some(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
-                DelegationError::Store(format!("delegation ledger row is corrupt: {e}"))
-            }),
-            None => Ok(None),
-        }
-    }
-
-    fn save_state(
-        tx: &rusqlite::Transaction<'_>,
-        token_id: &str,
-        state: &TokenBudgetState,
-        now_ms: u64,
-    ) -> Result<(), DelegationError> {
-        let raw = serde_json::to_string(state)
-            .map_err(|e| DelegationError::Store(format!("can't encode delegation ledger: {e}")))?;
-        let updated = now_ms.min(i64::MAX as u64) as i64;
-        tx.execute(
-            "INSERT INTO delegation_ledger (id, state, updated_ms) VALUES (?1, ?2, ?3)
-             ON CONFLICT (id) DO UPDATE SET state = excluded.state, updated_ms = excluded.updated_ms",
-            rusqlite::params![token_id, raw, updated],
-        )
-        .map_err(|e| DelegationError::Store(e.to_string()))?;
-        Ok(())
-    }
-
-    fn initialize(
-        &self,
-        token_id: &str,
-        budget: &crate::federation::DelegationBudget,
-        parent_hold: Option<Reservation>,
-        now_ms: u64,
-    ) -> Result<(), DelegationError> {
-        let state = TokenBudgetState {
-            budget: budget.clone(),
-            spent_usd: 0,
-            reserved_usd: 0,
-            spent_tokens: 0,
-            reserved_tokens: 0,
-            steps: 0,
-            completed: false,
-            parent_hold,
-        };
-        self.journal
-            .delegation_transaction(|tx| {
-                let exists: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM delegation_ledger WHERE id = ?1",
-                        [token_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| DelegationError::Store(e.to_string()))?;
-                if exists.is_some() {
-                    return Err(DelegationError::Store(format!(
-                        "delegation ledger already has capability {token_id}"
-                    )));
-                }
-                Self::save_state(tx, token_id, &state, now_ms)
-            })
-            .map_err(|e| DelegationError::Store(e.to_string()))?
-    }
-
-    fn reserve(
-        self: &Arc<Self>,
-        token: &crate::federation::DelegationToken,
-        usd: u64,
-        tokens: u64,
-        now_ms: u64,
-    ) -> Result<Option<DelegationReservation>, DelegationError> {
-        let Some(budget) = &token.budget else {
-            return Ok(None);
-        };
-        if let Some(seconds) = budget.seconds {
-            let deadline = token
-                .issued_at_ms
-                .saturating_add(seconds.saturating_mul(1000));
-            if now_ms > deadline {
-                return Err(DelegationError::Budget(Exceeded {
-                    scope: format!("capability:{}", token.id),
-                    rule: "delegation".into(),
-                    limit: "seconds",
-                    limit_value: seconds,
-                    would_be: now_ms.saturating_sub(token.issued_at_ms) / 1000,
-                }));
-            }
-        }
-        let token_id = token.id.clone();
-        let budget = budget.clone();
-        let tx_result = self
-            .journal
-            .delegation_transaction(|tx| {
-                let mut state = match Self::load_state(tx, &token_id)? {
-                    Some(state) => {
-                        if state.budget != budget {
-                            return Err(DelegationError::Store(
-                                "delegation ledger budget does not match the signed capability"
-                                    .into(),
-                            ));
-                        }
-                        state
-                    }
-                    None => TokenBudgetState {
-                        budget: budget.clone(),
-                        spent_usd: 0,
-                        reserved_usd: 0,
-                        spent_tokens: 0,
-                        reserved_tokens: 0,
-                        steps: 0,
-                        completed: false,
-                        parent_hold: None,
-                    },
-                };
-                if state.completed {
-                    return Err(DelegationError::Completed);
-                }
-                let over = |limit: &'static str, value: u64, would_be: u64| {
-                    DelegationError::Budget(Exceeded {
-                        scope: format!("capability:{token_id}"),
-                        rule: "delegation".into(),
-                        limit,
-                        limit_value: value,
-                        would_be,
-                    })
-                };
-                if let Some(limit) = state.budget.usd_micros {
-                    let would_be = state
-                        .spent_usd
-                        .saturating_add(state.reserved_usd)
-                        .saturating_add(usd);
-                    if would_be > limit {
-                        return Err(over("usd", limit, would_be));
-                    }
-                }
-                if let Some(limit) = state.budget.tokens {
-                    let would_be = state
-                        .spent_tokens
-                        .saturating_add(state.reserved_tokens)
-                        .saturating_add(tokens);
-                    if would_be > limit {
-                        return Err(over("tokens", limit, would_be));
-                    }
-                }
-                if let Some(limit) = state.budget.steps {
-                    let would_be = state.steps.saturating_add(1);
-                    if would_be > limit {
-                        return Err(over("steps", limit, would_be));
-                    }
-                }
-                state.reserved_usd = state.reserved_usd.saturating_add(usd);
-                state.reserved_tokens = state.reserved_tokens.saturating_add(tokens);
-                state.steps = state.steps.saturating_add(1);
-                Self::save_state(tx, &token_id, &state, now_ms)?;
-                Ok(())
-            })
-            .map_err(|e| DelegationError::Store(e.to_string()))?;
-        tx_result?;
-        Ok(Some(DelegationReservation {
-            ledger: self.clone(),
-            token_id: token.id.clone(),
-            usd,
-            tokens,
-            settled: false,
-        }))
-    }
-
-    fn settle(
-        &self,
-        token_id: &str,
-        reserved_usd: u64,
-        reserved_tokens: u64,
-        actual_usd: u64,
-        actual_tokens: u64,
-    ) {
-        let result = self.journal.delegation_transaction(|tx| {
-            let Some(mut state) = Self::load_state(tx, token_id)? else {
-                return Ok(());
-            };
-            state.reserved_usd = state.reserved_usd.saturating_sub(reserved_usd);
-            state.reserved_tokens = state.reserved_tokens.saturating_sub(reserved_tokens);
-            state.spent_usd = state.spent_usd.saturating_add(actual_usd);
-            state.spent_tokens = state.spent_tokens.saturating_add(actual_tokens);
-            Self::save_state(tx, token_id, &state, now_ms())
-        });
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::error!(token_id, error = ?e, "settling a delegation reservation failed")
-            }
-            Err(e) => {
-                tracing::error!(token_id, error = %e, "settling a delegation reservation failed")
-            }
-        }
-    }
-
-    fn complete(
-        &self,
-        token_id: &str,
-        now_ms: u64,
-    ) -> Result<(Option<Reservation>, u64, u64, u64, u64), DelegationError> {
-        self.journal
-            .delegation_transaction(|tx| {
-                let mut state = Self::load_state(tx, token_id)?.ok_or(DelegationError::NotFound)?;
-                if state.completed {
-                    return Err(DelegationError::Completed);
-                }
-                state.completed = true;
-                let hold = state.parent_hold.take();
-                let cap = state.budget.usd_micros.unwrap_or(0);
-                let out = (
-                    hold,
-                    state.spent_usd,
-                    state.spent_tokens,
-                    state.steps,
-                    cap.saturating_sub(state.spent_usd),
-                );
-                Self::save_state(tx, token_id, &state, now_ms)?;
-                Ok(out)
-            })
-            .map_err(|e| DelegationError::Store(e.to_string()))?
     }
 }
 
@@ -863,6 +573,7 @@ impl App {
                     webhook_secret_env: secret_env,
                     timeout_seconds: config.alerts.timeout_seconds.max(1),
                     events: vec!["approval_escalated".into()],
+                    format: config.alerts.format,
                 };
                 crate::alerts::AlertService::from_config(&cfg)?
             } else {
@@ -883,6 +594,23 @@ impl App {
             admin_enabled,
             alerts.clone(),
         )?;
+        let slack_approvals = match &config.approvals.slack {
+            Some(cfg) => {
+                let secret = secrets::required(&cfg.signing_secret_env).with_context(|| {
+                    "approvals.slack is configured, but its signing secret isn't set"
+                })?;
+                Some(Arc::new(SlackApprovalRuntime {
+                    secret: secret.into_bytes(),
+                    users: cfg
+                        .users
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    max_skew_seconds: cfg.max_skew_seconds,
+                }))
+            }
+            None => None,
+        };
         let otel = crate::otel::exporter_from_config(&config.otel)?;
         let delegation = match &config.delegation {
             Some(d) => {
@@ -903,7 +631,8 @@ impl App {
             }
             None => None,
         };
-        let delegation_ledger = Arc::new(DelegationLedger::new(journal.clone()));
+        let delegation_ledger =
+            Arc::new(DelegationLedger::connect(&config, journal.clone()).await?);
         let mut issued_keys: HashMap<blake3::Hash, KeyScope> = HashMap::new();
         if !config.auth.disabled {
             for row in journal.issued_keys(now)? {
@@ -944,6 +673,7 @@ impl App {
             brake_results: Mutex::new(Vec::new()),
             approvals,
             approval_escalations,
+            slack_approvals,
             alerts,
             otel,
             delegation,
@@ -952,6 +682,22 @@ impl App {
             redactor: Redactor::new(&config.redaction)?,
             config,
         });
+        if policy_change.changed {
+            let detail = format!(
+                "previous={}",
+                policy_change.previous.as_deref().unwrap_or("none")
+            );
+            if let Some(otel) = &app.otel {
+                otel.emit_audit(
+                    now,
+                    "gateway",
+                    "system",
+                    "policy.load",
+                    Some(&app.config.policy_version),
+                    Some(&detail),
+                );
+            }
+        }
         if !app.approval_escalations.is_empty() {
             spawn_approval_escalator(Arc::downgrade(&app));
         }
@@ -991,8 +737,7 @@ impl App {
                         elapsed_seconds,
                     );
                 }
-                if let Err(e) = self.journal.record_admin_audit(
-                    now,
+                self.record_audit(
                     "gateway",
                     "system",
                     "approval.escalate",
@@ -1001,9 +746,8 @@ impl App {
                         "tier={} tier_index={} elapsed_seconds={elapsed_seconds}",
                         tier.name, tier.index
                     )),
-                ) {
-                    tracing::warn!(error = %e, "recording approval escalation audit failed");
-                }
+                    now,
+                );
             }
         }
     }
@@ -1340,6 +1084,10 @@ impl App {
                 .unwrap_or("")
                 .cmp(b["key_id"].as_str().unwrap_or(""))
         });
+        let legal_hold = self.journal.legal_hold().unwrap_or_else(|e| {
+            tracing::error!(error = %e, "reading the legal hold state failed");
+            None
+        });
         json!({
             "policy_version": self.config.policy_version,
             "frozen": frozen.is_some(),
@@ -1349,6 +1097,7 @@ impl App {
             "keys": keys,
             "issued_keys": issued,
             "brakes": brake_state,
+            "legal_hold": legal_hold,
         })
     }
 
@@ -1452,20 +1201,40 @@ impl App {
         detail: Option<&str>,
         at_ms: u64,
     ) {
-        if let Err(e) = self.journal.record_admin_audit(
-            at_ms,
+        self.record_audit(
             &identity.actor,
             identity.role.as_str(),
             action,
             target,
             detail,
-        ) {
-            tracing::error!(
-                actor = %identity.actor,
+            at_ms,
+        );
+    }
+
+    fn record_audit(
+        &self,
+        actor: &str,
+        role: &str,
+        action: &str,
+        target: Option<&str>,
+        detail: Option<&str>,
+        at_ms: u64,
+    ) {
+        match self
+            .journal
+            .record_admin_audit(at_ms, actor, role, action, target, detail)
+        {
+            Ok(_) => {
+                if let Some(otel) = &self.otel {
+                    otel.emit_audit(at_ms, actor, role, action, target, detail);
+                }
+            }
+            Err(e) => tracing::error!(
+                actor = %actor,
                 action,
                 error = %e,
                 "recording an admin audit entry failed"
-            );
+            ),
         }
     }
 
@@ -1565,6 +1334,14 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/jackline/v1/admin/audit", get(admin_audit))
         .route("/jackline/v1/admin/policy", get(admin_policy))
         .route(
+            "/jackline/v1/admin/hold",
+            get(admin_hold_status).post(admin_hold_set),
+        )
+        .route(
+            "/jackline/v1/admin/hold/clear",
+            axum::routing::post(admin_hold_clear),
+        )
+        .route(
             "/jackline/v1/admin/freeze",
             axum::routing::post(admin_freeze),
         )
@@ -1600,6 +1377,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/jackline/v1/admin/approvals/{id}/deny",
             axum::routing::post(admin_deny),
+        )
+        .route(
+            "/jackline/v1/approvals/slack",
+            axum::routing::post(slack_approval_action),
         )
         .fallback(proxy)
         .with_state(app)
@@ -1953,6 +1734,88 @@ async fn admin_policy(
             "history": history,
         }))
         .into_response(),
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_hold_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = app.admin_authorized(&headers, AdminCapability::View).await {
+        return resp;
+    }
+    match app.journal.legal_hold() {
+        Ok(hold) => crate::json_response(json!({"legal_hold": hold})).into_response(),
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_hold_set(State(app): State<Arc<App>>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let identity = match app
+        .admin_authorized(&headers, AdminCapability::Operate)
+        .await
+    {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
+    let reason = match admin_reason(req, "").await {
+        Ok(r) if !r.is_empty() => r,
+        Ok(_) => {
+            return api_error(
+                Endpoint::Other,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_reason",
+                "Jackline gateway: send a non-empty legal hold reason.",
+                Value::Null,
+            )
+        }
+        Err(resp) => return resp,
+    };
+    let now = now_ms();
+    match app.journal.set_legal_hold(&reason, &identity.actor, now) {
+        Ok(hold) => {
+            app.record_admin_audit(&identity, "hold.set", Some("journal"), Some(&reason), now);
+            crate::json_response(json!({"legal_hold": hold})).into_response()
+        }
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_hold_clear(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let identity = match app
+        .admin_authorized(&headers, AdminCapability::Operate)
+        .await
+    {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
+    let now = now_ms();
+    match app.journal.clear_legal_hold() {
+        Ok(cleared) => {
+            app.record_admin_audit(&identity, "hold.clear", Some("journal"), None, now);
+            crate::json_response(json!({"cleared": cleared, "legal_hold": null})).into_response()
+        }
         Err(e) => api_error(
             Endpoint::Other,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2369,7 +2232,7 @@ async fn admin_approval_decision(
     let now = now_ms();
     let _ = app.journal.expire_pending_approvals(now);
     let required = app.config.approvals.required_approvals;
-    match app.journal.decide_approval_quorum(
+    let outcome = app.journal.decide_approval_quorum(
         &id,
         status,
         &identity.actor,
@@ -2377,7 +2240,22 @@ async fn admin_approval_decision(
         Some(&reason),
         now,
         required,
-    ) {
+    );
+    finish_approval_decision(&app, &id, status, &identity, &by, &reason, now, outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_approval_decision(
+    app: &Arc<App>,
+    id: &str,
+    status: &str,
+    identity: &AdminIdentity,
+    by: &str,
+    reason: &str,
+    now: u64,
+    outcome: anyhow::Result<ApprovalDecision>,
+) -> Response {
+    match outcome {
         Ok(ApprovalDecision::Decided(row)) => {
             app.metrics.count(if status == "approved" {
                 "admin_approve"
@@ -2385,17 +2263,17 @@ async fn admin_approval_decision(
                 "admin_deny"
             });
             app.record_admin_audit(
-                &identity,
+                identity,
                 if status == "approved" {
                     "approval.approve"
                 } else {
                     "approval.deny"
                 },
-                Some(&id),
+                Some(id),
                 Some(&format!("by={by} reason={reason}")),
                 now,
             );
-            let votes = app.journal.approval_votes(&id).unwrap_or_default();
+            let votes = app.journal.approval_votes(id).unwrap_or_default();
             let mut value = serde_json::to_value(&row).unwrap_or(Value::Null);
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("votes".into(), serde_json::json!(votes));
@@ -2409,9 +2287,9 @@ async fn admin_approval_decision(
         }) => {
             app.metrics.count("admin_approval_vote");
             app.record_admin_audit(
-                &identity,
+                identity,
                 "approval.vote",
-                Some(&id),
+                Some(id),
                 Some(&format!(
                     "by={by} reason={reason} remaining_approvals={remaining}"
                 )),
@@ -2443,6 +2321,239 @@ async fn admin_approval_decision(
             Value::Null,
         ),
     }
+}
+
+fn slack_form_payload(body: &str) -> Option<String> {
+    let raw = body
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("payload="))?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = raw.get(i + 1..i + 3)?;
+                let byte = u8::from_str_radix(hex, 16).ok()?;
+                out.push(byte);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `POST /jackline/v1/approvals/slack`: Slack interactive button actions.
+/// The request is authenticated by Slack's request signature, and the Slack
+/// member must be mapped in `[approvals.slack] users`.
+async fn slack_approval_action(State(app): State<Arc<App>>, req: Request) -> Response {
+    let endpoint = Endpoint::Other;
+    let Some(runtime) = app.slack_approvals.clone() else {
+        return api_error(
+            endpoint,
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "slack_approvals_disabled",
+            "Jackline gateway: Slack approval actions are not configured.",
+            Value::Null,
+        );
+    };
+    let headers = req.headers().clone();
+    let bytes = match axum::body::to_bytes(req.into_body(), 256 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "slack_payload_too_large",
+                "Jackline gateway: Slack payload is too large.",
+                Value::Null,
+            )
+        }
+    };
+    let body = match String::from_utf8(bytes.to_vec()) {
+        Ok(s) => s,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "slack_payload_invalid",
+                "Jackline gateway: Slack payload isn't valid UTF-8.",
+                Value::Null,
+            )
+        }
+    };
+    let timestamp = header(&headers, "x-slack-request-timestamp").unwrap_or("");
+    let Ok(ts) = timestamp.parse::<u64>() else {
+        return api_error(
+            endpoint,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "slack_signature_invalid",
+            "Jackline gateway: missing or invalid Slack request timestamp.",
+            Value::Null,
+        );
+    };
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if ts.abs_diff(now_secs) > runtime.max_skew_seconds {
+        return api_error(
+            endpoint,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "slack_signature_invalid",
+            "Jackline gateway: Slack request timestamp is outside the allowed skew.",
+            Value::Null,
+        );
+    }
+    let Some(signature) = header(&headers, "x-slack-signature")
+        .and_then(|s| s.strip_prefix("v0="))
+        .and_then(|s| hex::decode(s).ok())
+    else {
+        return api_error(
+            endpoint,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "slack_signature_invalid",
+            "Jackline gateway: missing or invalid Slack request signature.",
+            Value::Null,
+        );
+    };
+    {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&runtime.secret)
+            .expect("HMAC accepts any signing secret length");
+        mac.update(format!("v0:{timestamp}:{body}").as_bytes());
+        if mac.verify_slice(&signature).is_err() {
+            return api_error(
+                endpoint,
+                StatusCode::UNAUTHORIZED,
+                "invalid_request_error",
+                "slack_signature_invalid",
+                "Jackline gateway: Slack request signature doesn't match.",
+                Value::Null,
+            );
+        }
+    }
+    let Some(decoded) = slack_form_payload(&body) else {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "slack_payload_invalid",
+            "Jackline gateway: Slack request has no payload field.",
+            Value::Null,
+        );
+    };
+    let payload: Value = match serde_json::from_str(&decoded) {
+        Ok(v) => v,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "slack_payload_invalid",
+                "Jackline gateway: Slack payload isn't valid JSON.",
+                Value::Null,
+            )
+        }
+    };
+    if payload.get("type").and_then(Value::as_str) != Some("block_actions") {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "slack_payload_invalid",
+            "Jackline gateway: expected a Slack block_actions payload.",
+            Value::Null,
+        );
+    }
+    let slack_user = payload
+        .pointer("/user/id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(actor) = runtime.users.get(slack_user) else {
+        return api_error(
+            endpoint,
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "slack_user_forbidden",
+            "Jackline gateway: this Slack member isn't mapped to an approver.",
+            Value::Null,
+        );
+    };
+    let mut action_pair: Option<(&str, &str)> = None;
+    for action in payload
+        .get("actions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let action_id = action
+            .get("action_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let value = action.get("value").and_then(Value::as_str).unwrap_or("");
+        if !value.is_empty() && matches!(action_id, "jackline_approve" | "jackline_deny") {
+            action_pair = Some((action_id, value));
+            break;
+        }
+    }
+    let Some((action_id, approval_id)) = action_pair else {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "slack_action_invalid",
+            "Jackline gateway: expected a Jackline approve or deny button action.",
+            Value::Null,
+        );
+    };
+    let (status, reason) = if action_id == "jackline_approve" {
+        ("approved", "approved via Slack")
+    } else {
+        ("denied", "denied via Slack")
+    };
+    let identity = AdminIdentity {
+        actor: actor.clone(),
+        role: AdminRole::Approver,
+        fixed_actor: true,
+    };
+    let now = now_ms();
+    let _ = app.journal.expire_pending_approvals(now);
+    let required = app.config.approvals.required_approvals;
+    let outcome = app.journal.decide_approval_quorum(
+        approval_id,
+        status,
+        &identity.actor,
+        &identity.actor,
+        Some(reason),
+        now,
+        required,
+    );
+    finish_approval_decision(
+        &app,
+        approval_id,
+        status,
+        &identity,
+        &identity.actor,
+        reason,
+        now,
+        outcome,
+    )
 }
 
 async fn admin_approve(
@@ -2971,9 +3082,10 @@ async fn delegate(State(app): State<Arc<App>>, req: Request) -> Response {
                 }
             }
         }
-        if let Err(e) =
-            app.delegation_ledger
-                .initialize(&token.id, budget, parent_hold.clone(), now)
+        if let Err(e) = app
+            .delegation_ledger
+            .initialize(&token.id, budget, parent_hold.clone(), now)
+            .await
         {
             if let Some(hold) = parent_hold {
                 app.budgets.settle(&hold, 0);
@@ -3038,7 +3150,7 @@ async fn complete_delegation(
         );
     }
     let (hold, spent_usd, spent_tokens, steps, released_usd) =
-        match app.delegation_ledger.complete(&id, now_ms()) {
+        match app.delegation_ledger.complete(&id, now_ms()).await {
             Ok(result) => result,
             Err(DelegationError::NotFound) => {
                 return api_error(
@@ -4277,7 +4389,11 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             if cap.budget.is_some() {
                 let usd = bound.unwrap_or(0);
                 let tokens = input_bound.saturating_add(output_cap);
-                match app.delegation_ledger.reserve(cap, usd, tokens, started_ms) {
+                match app
+                    .delegation_ledger
+                    .reserve(cap, usd, tokens, started_ms)
+                    .await
+                {
                     Ok(r) => delegation_reservation = r,
                     Err(DelegationError::Completed) => {
                         return api_error(
