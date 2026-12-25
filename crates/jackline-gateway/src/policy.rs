@@ -627,6 +627,9 @@ fn check_arg(tool: &str, arg: &str, value: Option<&Value>, c: &ArgRule) -> Resul
         else {
             return fail("isn't a number".into());
         };
+        if !n.is_finite() {
+            return fail("isn't a finite number".into());
+        }
         if let Some(max) = c.at_most.filter(|m| n > *m) {
             return fail(format!("is {n}, above {max}"));
         }
@@ -1014,6 +1017,15 @@ mod tests {
                 .rule,
             "argument"
         );
+        for bad in ["NaN", "inf", "-inf", "Infinity"] {
+            assert_eq!(
+                p.check("add_to_cart", &json!({"quantity": bad}).to_string(), &none)
+                    .unwrap_err()
+                    .rule,
+                "argument",
+                "{bad} must not pass a numeric bound"
+            );
+        }
         assert_eq!(
             p.check("add_to_cart", r#"{"sku": "AB-12"}"#, &none)
                 .unwrap_err()

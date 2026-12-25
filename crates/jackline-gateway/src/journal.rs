@@ -1318,6 +1318,19 @@ impl Journal {
         Ok((payloads, calls))
     }
 
+    /// The scope recorded for a run, if any gateway call has been journaled for it.
+    pub fn run_scope(&self, run_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let scope: Option<String> = conn
+            .query_row(
+                "SELECT scope FROM calls WHERE run_id = ?1 LIMIT 1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(scope)
+    }
+
     /// Mark tool results of a run as endorsed: their labels no longer count.
     pub fn endorse(&self, run_id: &str, call_ids: &[String], now_ms: u64) -> Result<usize> {
         let conn = self.conn.lock().expect("journal lock");

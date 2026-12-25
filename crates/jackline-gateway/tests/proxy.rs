@@ -36,15 +36,25 @@ async fn echo() -> SocketAddr {
 
 /// An HTTP server that says whether it saw a Proxy-Authorization header.
 async fn web() -> SocketAddr {
-    let router = Router::new().route(
-        "/hello",
-        axum::routing::get(|h: axum::http::HeaderMap| async move {
-            format!(
-                "hello, proxy-authorization seen: {}",
-                h.contains_key("proxy-authorization")
-            )
-        }),
-    );
+    let router = Router::new()
+        .route(
+            "/hello",
+            axum::routing::get(|h: axum::http::HeaderMap| async move {
+                format!(
+                    "hello, proxy-authorization seen: {}",
+                    h.contains_key("proxy-authorization")
+                )
+            }),
+        )
+        .route(
+            "/host",
+            axum::routing::get(|h: axum::http::HeaderMap| async move {
+                h.get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string()
+            }),
+        );
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
@@ -218,6 +228,32 @@ async fn private_addresses_are_refused_even_when_listed() {
         r.detail.as_deref().unwrap().contains("private_address"),
         "{r:?}"
     );
+}
+
+#[tokio::test]
+async fn plain_http_rewrites_host_to_the_allowlisted_target() {
+    let site = web().await;
+    let env = setup(
+        "host",
+        "enforce",
+        "allow_private = true",
+        r#""127.0.0.1:*""#,
+    )
+    .await;
+    let mut s = TcpStream::connect(env.proxy).await.unwrap();
+    let req = format!(
+        "GET http://{site}/host HTTP/1.1\r\nHost: evil.example\r\nProxy-Authorization: {}\r\nProxy-Connection: close\r\n\r\n",
+        basic("agents", KEY)
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf);
+    assert!(
+        text.contains(&format!("127.0.0.1:{}", site.port())),
+        "{text}"
+    );
+    assert!(!text.contains("evil.example"), "{text}");
 }
 
 #[tokio::test]

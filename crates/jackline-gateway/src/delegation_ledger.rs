@@ -36,12 +36,19 @@ pub(crate) struct TokenBudgetState {
     pub steps: u64,
     pub completed: bool,
     pub parent_hold: Option<Reservation>,
+    /// Gateway key that minted the capability; only it may complete it.
+    #[serde(default)]
+    pub owner_key_id: Option<String>,
+    /// Absolute expiry of the signed capability (ms since the Unix epoch).
+    #[serde(default)]
+    pub expires_at_ms: u64,
 }
 
 #[derive(Debug)]
 pub(crate) enum DelegationError {
     Completed,
     NotFound,
+    Forbidden,
     Budget(Exceeded),
     Store(String),
 }
@@ -110,9 +117,11 @@ impl DelegationLedger {
         token_id: &str,
         budget: &DelegationBudget,
         parent_hold: Option<Reservation>,
+        owner_key_id: &str,
+        expires_at_ms: u64,
         now_ms: u64,
     ) -> Result<(), DelegationError> {
-        let state = new_state(budget, parent_hold);
+        let state = new_state(budget, parent_hold, owner_key_id, expires_at_ms);
         match self {
             DelegationLedger::Journal(journal) => {
                 journal_initialize(journal, token_id, &state, now_ms)
@@ -237,17 +246,27 @@ impl DelegationLedger {
     pub async fn complete(
         &self,
         token_id: &str,
+        caller_key_id: &str,
         now_ms: u64,
     ) -> Result<CompleteResult, DelegationError> {
         match self {
-            DelegationLedger::Journal(journal) => journal_complete(journal, token_id, now_ms),
-            DelegationLedger::Redis(store) => store.complete(token_id, now_ms).await,
-            DelegationLedger::Postgres(store) => store.complete(token_id, now_ms).await,
+            DelegationLedger::Journal(journal) => {
+                journal_complete(journal, token_id, caller_key_id, now_ms)
+            }
+            DelegationLedger::Redis(store) => store.complete(token_id, caller_key_id, now_ms).await,
+            DelegationLedger::Postgres(store) => {
+                store.complete(token_id, caller_key_id, now_ms).await
+            }
         }
     }
 }
 
-fn new_state(budget: &DelegationBudget, parent_hold: Option<Reservation>) -> TokenBudgetState {
+fn new_state(
+    budget: &DelegationBudget,
+    parent_hold: Option<Reservation>,
+    owner_key_id: &str,
+    expires_at_ms: u64,
+) -> TokenBudgetState {
     TokenBudgetState {
         budget: budget.clone(),
         spent_usd: 0,
@@ -257,6 +276,17 @@ fn new_state(budget: &DelegationBudget, parent_hold: Option<Reservation>) -> Tok
         steps: 0,
         completed: false,
         parent_hold,
+        owner_key_id: Some(owner_key_id.to_string()),
+        expires_at_ms,
+    }
+}
+
+/// Remaining ledger TTL (seconds) for a capability, with a small grace window.
+fn ledger_ttl_seconds(expires_at_ms: u64, now_ms: u64) -> u64 {
+    if expires_at_ms > now_ms {
+        ((expires_at_ms - now_ms) / 1000).saturating_add(60).max(1)
+    } else {
+        LEDGER_TTL_SECONDS
     }
 }
 
@@ -403,7 +433,7 @@ fn journal_reserve(
         .delegation_transaction(|tx| {
             let mut state = match journal_load_state(tx, token_id)? {
                 Some(state) => state,
-                None => new_state(budget, None),
+                None => return Err(DelegationError::NotFound),
             };
             apply_reserve(&mut state, token_id, budget, usd, tokens)?;
             journal_save_state(tx, token_id, &state, now_ms)
@@ -446,11 +476,15 @@ fn settle_journal(
 fn journal_complete(
     journal: &Journal,
     token_id: &str,
+    caller_key_id: &str,
     now_ms: u64,
 ) -> Result<CompleteResult, DelegationError> {
     journal
         .delegation_transaction(|tx| {
             let mut state = journal_load_state(tx, token_id)?.ok_or(DelegationError::NotFound)?;
+            if state.owner_key_id.as_deref() != Some(caller_key_id) {
+                return Err(DelegationError::Forbidden);
+            }
             if state.completed {
                 return Err(DelegationError::Completed);
             }
@@ -475,25 +509,22 @@ fn journal_complete(
 
 const REDIS_RESERVE: &str = r#"
 local raw = redis.call("GET", KEYS[1])
-local state
-if raw then
-  state = cjson.decode(raw)
-  local function num(v) if v == nil then return -1 end return tonumber(v) end
-  if num(state.budget.usd_micros) ~= tonumber(ARGV[2])
-    or num(state.budget.tokens) ~= tonumber(ARGV[3])
-    or num(state.budget.steps) ~= tonumber(ARGV[4])
-    or num(state.budget.seconds) ~= tonumber(ARGV[5]) then
-    return {"mismatch"}
-  end
-else
-  state = {budget = cjson.decode(ARGV[1]), spent_usd = 0, reserved_usd = 0,
-           spent_tokens = 0, reserved_tokens = 0, steps = 0,
-           completed = false, parent_hold = cjson.null}
+if not raw then return {"notfound"} end
+local state = cjson.decode(raw)
+local function num(v) if v == nil then return -1 end return tonumber(v) end
+if num(state.budget.usd_micros) ~= tonumber(ARGV[2])
+  or num(state.budget.tokens) ~= tonumber(ARGV[3])
+  or num(state.budget.steps) ~= tonumber(ARGV[4])
+  or num(state.budget.seconds) ~= tonumber(ARGV[5]) then
+  return {"mismatch"}
 end
 if state.completed then return {"completed"} end
 local usd = tonumber(ARGV[6])
 local tokens = tonumber(ARGV[7])
+local now = tonumber(ARGV[8])
 local ttl = tonumber(ARGV[9])
+local exp = tonumber(state.expires_at_ms or 0)
+if exp > 0 and exp > now then ttl = math.max(60, math.floor((exp - now) / 1000) + 60) end
 local limit = state.budget.usd_micros
 if limit ~= nil then
   local would = state.spent_usd + state.reserved_usd + usd
@@ -524,7 +555,11 @@ state.reserved_usd = math.max(0, state.reserved_usd - tonumber(ARGV[1]))
 state.reserved_tokens = math.max(0, state.reserved_tokens - tonumber(ARGV[2]))
 state.spent_usd = state.spent_usd + tonumber(ARGV[3])
 state.spent_tokens = state.spent_tokens + tonumber(ARGV[4])
-redis.call("SET", KEYS[1], cjson.encode(state), "EX", tonumber(ARGV[5]))
+local ttl = tonumber(ARGV[5])
+local now = tonumber(ARGV[6])
+local exp = tonumber(state.expires_at_ms or 0)
+if exp > 0 and exp > now then ttl = math.max(60, math.floor((exp - now) / 1000) + 60) end
+redis.call("SET", KEYS[1], cjson.encode(state), "EX", ttl)
 return 1
 "#;
 
@@ -532,6 +567,7 @@ const REDIS_COMPLETE: &str = r#"
 local raw = redis.call("GET", KEYS[1])
 if not raw then return {"notfound"} end
 local state = cjson.decode(raw)
+if state.owner_key_id ~= ARGV[2] then return {"forbidden"} end
 if state.completed then return {"completed"} end
 state.completed = true
 local hold = state.parent_hold
@@ -540,7 +576,11 @@ local cap = state.budget.usd_micros or 0
 local spent = state.spent_usd or 0
 local released = cap - spent
 if released < 0 then released = 0 end
-redis.call("SET", KEYS[1], cjson.encode(state), "EX", tonumber(ARGV[1]))
+local ttl = tonumber(ARGV[1])
+local now = tonumber(ARGV[3])
+local exp = tonumber(state.expires_at_ms or 0)
+if exp > 0 and exp > now then ttl = math.max(60, math.floor((exp - now) / 1000) + 60) end
+redis.call("SET", KEYS[1], cjson.encode(state), "EX", ttl)
 local hold_json
 if hold == nil or hold == cjson.null then hold_json = "null" else hold_json = cjson.encode(hold) end
 return {"ok", hold_json, tostring(spent), tostring(state.spent_tokens or 0), tostring(state.steps or 0), tostring(released)}
@@ -591,7 +631,7 @@ impl RedisDelegations {
             .arg(raw)
             .arg("NX")
             .arg("EX")
-            .arg(LEDGER_TTL_SECONDS)
+            .arg(ledger_ttl_seconds(state.expires_at_ms, _now_ms))
             .query_async(&mut conn)
             .await
             .map_err(|e| {
@@ -658,6 +698,7 @@ impl RedisDelegations {
                 "delegation ledger budget does not match the signed capability".into(),
             )),
             Some("completed") => Err(DelegationError::Completed),
+            Some("notfound") => Err(DelegationError::NotFound),
             Some("budget") if reply.len() >= 4 => {
                 let limit = reply[1].as_str();
                 let limit_value = reply[2].parse().unwrap_or(0);
@@ -697,7 +738,8 @@ impl RedisDelegations {
             .arg(reserved_tokens)
             .arg(actual_usd)
             .arg(actual_tokens)
-            .arg(LEDGER_TTL_SECONDS);
+            .arg(LEDGER_TTL_SECONDS)
+            .arg(crate::server::now_ms());
         let mut conn = self.conn.clone();
         let _: i64 = invocation
             .invoke_async(&mut conn)
@@ -709,16 +751,22 @@ impl RedisDelegations {
     async fn complete(
         &self,
         token_id: &str,
-        _now_ms: u64,
+        caller_key_id: &str,
+        now_ms: u64,
     ) -> Result<CompleteResult, DelegationError> {
         let mut invocation = self.complete.prepare_invoke();
-        invocation.key(self.key(token_id)).arg(LEDGER_TTL_SECONDS);
+        invocation
+            .key(self.key(token_id))
+            .arg(LEDGER_TTL_SECONDS)
+            .arg(caller_key_id)
+            .arg(now_ms);
         let mut conn = self.conn.clone();
         let reply: Vec<String> = invocation.invoke_async(&mut conn).await.map_err(|e| {
             DelegationError::Store(format!("Redis delegation complete failed: {e}"))
         })?;
         match reply.first().map(String::as_str) {
             Some("notfound") => Err(DelegationError::NotFound),
+            Some("forbidden") => Err(DelegationError::Forbidden),
             Some("completed") => Err(DelegationError::Completed),
             Some("ok") if reply.len() >= 6 => {
                 let hold: Option<Reservation> = serde_json::from_str(&reply[1]).map_err(|e| {
@@ -855,6 +903,11 @@ impl PostgresDelegations {
     ) -> Result<(), DelegationError> {
         let raw = serde_json::to_string(state)
             .map_err(|e| DelegationError::Store(format!("can't encode delegation ledger: {e}")))?;
+        let expires_ms = if state.expires_at_ms > now_ms {
+            state.expires_at_ms.saturating_add(60_000)
+        } else {
+            now_ms.saturating_add(LEDGER_TTL_MS)
+        };
         tx.execute(
             "INSERT INTO jackline_delegation_ledger (prefix, id, state, updated_ms, expires_ms)
              VALUES ($1, $2, $3, $4, $5)
@@ -866,7 +919,7 @@ impl PostgresDelegations {
                 &token_id,
                 &raw,
                 &millis(now_ms),
-                &millis(now_ms.saturating_add(LEDGER_TTL_MS)),
+                &millis(expires_ms),
             ],
         )
         .await
@@ -928,7 +981,7 @@ impl PostgresDelegations {
             .map_err(|e| DelegationError::Store(e.to_string()))?;
         let mut state = match self.load(&tx, token_id).await? {
             Some(state) => state,
-            None => new_state(budget, None),
+            None => return Err(DelegationError::NotFound),
         };
         apply_reserve(&mut state, token_id, budget, usd, tokens)?;
         self.save(&tx, token_id, &state, now_ms).await?;
@@ -976,6 +1029,7 @@ impl PostgresDelegations {
     async fn complete(
         &self,
         token_id: &str,
+        caller_key_id: &str,
         now_ms: u64,
     ) -> Result<CompleteResult, DelegationError> {
         let mut client = self.pool.get().await.map_err(|e| {
@@ -992,6 +1046,9 @@ impl PostgresDelegations {
             .load(&tx, token_id)
             .await?
             .ok_or(DelegationError::NotFound)?;
+        if state.owner_key_id.as_deref() != Some(caller_key_id) {
+            return Err(DelegationError::Forbidden);
+        }
         if state.completed {
             return Err(DelegationError::Completed);
         }
@@ -1050,7 +1107,10 @@ mod tests {
         );
         let ledger = Arc::new(DelegationLedger::new(journal));
         let now = crate::server::now_ms();
-        ledger.initialize(&id, &budget, None, now).await.unwrap();
+        ledger
+            .initialize(&id, &budget, None, "key-test", now + 60_000, now)
+            .await
+            .unwrap();
         let tok = token(&id, budget.clone());
         let res = ledger.reserve(&tok, 400, 40, now).await.unwrap().unwrap();
         res.settle(300, Some(30));
@@ -1058,13 +1118,13 @@ mod tests {
         let res2 = ledger.reserve(&tok, 900, 10, now).await;
         assert!(matches!(res2, Err(DelegationError::Budget(_))));
         let (_, spent_usd, spent_tokens, steps, released) =
-            ledger.complete(&id, now).await.unwrap();
+            ledger.complete(&id, "key-test", now).await.unwrap();
         assert_eq!(
             (spent_usd, spent_tokens, steps, released),
             (300, 30, 1, 700)
         );
         assert!(matches!(
-            ledger.complete(&id, now).await,
+            ledger.complete(&id, "key-test", now).await,
             Err(DelegationError::Completed)
         ));
     }
@@ -1093,14 +1153,16 @@ mod tests {
         };
         let id = format!("r-{}", crate::server::now_ms());
         let now = crate::server::now_ms();
-        a.initialize(&id, &budget, None, now).await.unwrap();
+        a.initialize(&id, &budget, None, "key-test", now + 60_000, now)
+            .await
+            .unwrap();
         let tok = token(&id, budget);
         assert!(b.reserve(&tok, 400, 0, now).await.unwrap().is_some());
         assert!(matches!(
             b.reserve(&tok, 700, 0, now).await,
             Err(DelegationError::Budget(_))
         ));
-        let (_, spent, _, steps, _) = b.complete(&id, now).await.unwrap();
+        let (_, spent, _, steps, _) = b.complete(&id, "key-test", now).await.unwrap();
         assert_eq!((spent, steps), (0, 1));
         assert!(matches!(
             a.reserve(&tok, 1, 0, now).await,
@@ -1132,14 +1194,16 @@ mod tests {
         };
         let id = format!("p-{}", crate::server::now_ms());
         let now = crate::server::now_ms();
-        a.initialize(&id, &budget, None, now).await.unwrap();
+        a.initialize(&id, &budget, None, "key-test", now + 60_000, now)
+            .await
+            .unwrap();
         let tok = token(&id, budget);
         assert!(b.reserve(&tok, 400, 0, now).await.unwrap().is_some());
         assert!(matches!(
             b.reserve(&tok, 700, 0, now).await,
             Err(DelegationError::Budget(_))
         ));
-        let (_, spent, _, steps, _) = b.complete(&id, now).await.unwrap();
+        let (_, spent, _, steps, _) = b.complete(&id, "key-test", now).await.unwrap();
         assert_eq!((spent, steps), (0, 1));
         assert!(matches!(
             a.reserve(&tok, 1, 0, now).await,

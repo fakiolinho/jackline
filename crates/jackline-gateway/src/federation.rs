@@ -347,6 +347,7 @@ pub fn attenuate(parent: &DelegationToken, mut child: DelegationToken) -> Result
     labels.dedup();
     child.labels = labels;
     // A child can only narrow budget limits; omitted dimensions are inherited.
+    let requested_seconds = child.budget.as_ref().and_then(|b| b.seconds);
     match (&parent.budget, &child.budget) {
         (Some(parent_budget), Some(child_budget)) => {
             let narrower = |p: Option<u64>, c: Option<u64>, name: &str| -> Result<Option<u64>> {
@@ -370,6 +371,34 @@ pub fn attenuate(parent: &DelegationToken, mut child: DelegationToken) -> Result
             child.budget = Some(parent_budget.clone());
         }
         (None, _) => {}
+    }
+    // A `seconds` budget runs from issuance, so an inherited or narrowed
+    // seconds limit must be clamped to what is left of the parent's clock.
+    if let Some(parent_seconds) = parent.budget.as_ref().and_then(|b| b.seconds) {
+        let parent_deadline = parent
+            .issued_at_ms
+            .saturating_add(parent_seconds.saturating_mul(1000));
+        if child.issued_at_ms >= parent_deadline {
+            bail!("delegated capability was issued after its parent's time budget expired");
+        }
+        let remaining_seconds = (parent_deadline - child.issued_at_ms) / 1000;
+        if remaining_seconds == 0 {
+            bail!("delegated capability would have no time left in its parent's time budget");
+        }
+        if let Some(child_budget) = child.budget.as_mut() {
+            if let Some(child_seconds) = child_budget.seconds.as_mut() {
+                if requested_seconds == Some(*child_seconds) && *child_seconds > remaining_seconds {
+                    // An explicitly requested limit longer than the parent has
+                    // left is a widening attempt, not merely inheritance.
+                    if parent.budget.as_ref().and_then(|b| b.seconds) != Some(*child_seconds) {
+                        bail!(
+                            "delegated capability budget seconds outlives its parent's time budget"
+                        );
+                    }
+                }
+                *child_seconds = (*child_seconds).min(remaining_seconds);
+            }
+        }
     }
     child.validate()?;
     Ok(child)

@@ -396,6 +396,22 @@ fn default_oidc_groups_claim() -> String {
     "groups".into()
 }
 
+/// OIDC issuer/JWKS URLs must use HTTPS; plain HTTP is allowed only for loopback
+/// (local mock providers in tests or a same-host agent).
+pub(crate) fn oidc_url_allowed(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => matches!(
+            parsed.host_str(),
+            Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]")
+        ),
+        _ => false,
+    }
+}
+
 fn default_oidc_cache_seconds() -> u64 {
     300
 }
@@ -411,6 +427,10 @@ pub struct OidcConfig {
     pub issuer: String,
     /// Expected `aud` claim (a string or one of an array of strings).
     pub audience: String,
+    /// Optional OAuth client id expected in `azp` when a token has several
+    /// audiences. Without it, `azp` is only checked when present.
+    #[serde(default)]
+    pub client_id: Option<String>,
     /// Direct JWKS URL; skips discovery when set.
     #[serde(default)]
     pub jwks_url: Option<String>,
@@ -1218,15 +1238,20 @@ impl Config {
             }
         }
         if let Some(oidc) = &raw.admin.oidc {
-            if !oidc.issuer.starts_with("http://") && !oidc.issuer.starts_with("https://") {
-                bail!("admin.oidc.issuer must start with http:// or https://");
+            if !oidc_url_allowed(&oidc.issuer) {
+                bail!("admin.oidc.issuer must be https:// (plain http is allowed only for loopback in local tests)");
             }
             if oidc.audience.trim().is_empty() {
                 bail!("admin.oidc.audience must not be empty");
             }
+            if let Some(client_id) = &oidc.client_id {
+                if client_id.trim().is_empty() || client_id.len() > 256 {
+                    bail!("admin.oidc.client_id must be 1-256 printable characters");
+                }
+            }
             if let Some(url) = &oidc.jwks_url {
-                if !url.starts_with("http://") && !url.starts_with("https://") {
-                    bail!("admin.oidc.jwks_url must start with http:// or https://");
+                if !oidc_url_allowed(url) {
+                    bail!("admin.oidc.jwks_url must be https:// (plain http is allowed only for loopback in local tests)");
                 }
             }
             if oidc.groups_claim.trim().is_empty()
