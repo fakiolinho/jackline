@@ -126,6 +126,28 @@ produces machine-readable data for incident tickets or dashboards; the report
 reads stored fields only, so gateway payload redaction/hashing rules still
 apply to what can appear in it.
 
+## From incident to regression and policy check
+
+`jackline incident RUN` runs the review loop in one command without executing
+the agent or calling a model:
+
+```bash
+jackline --journal runs.db incident RUN \
+  --annotations runs.db.annotations.jsonl \
+  --label good --note "fixed with prompt v2" --author alice --tag regression \
+  --promote incidents/cases.json \
+  --policy candidate-policy.json --since 30d \
+  --out incidents/report.json
+```
+
+It always builds the postmortem report, optionally appends an annotation,
+promotes **that run's** annotations into a versioned eval dataset
+(`--promote`), and — when `--policy` is given — simulates the candidate library
+policy over recorded runs and includes `runs_blocked`/`runs_need_human`. The
+JSON report (`jackline-incident-loop/1`) has `postmortem`, `annotation`,
+`dataset`, `policy_simulation` and suggested `next` commands; text mode prints
+a compact summary. `jl.incident.run(...)` is the Python equivalent.
+
 ## The shared loop
 
 ```

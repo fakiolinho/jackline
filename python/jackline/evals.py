@@ -827,6 +827,7 @@ def cases_from_annotations(
     annotations_path: str | Path,
     *,
     journal: Any = "jackline.db",
+    run_id: str | None = None,
     label: str | None = None,
     tag: str | None = None,
     name: str | None = None,
@@ -847,7 +848,7 @@ def cases_from_annotations(
     from . import annotations as _annotations
 
     file = Path(annotations_path)
-    rows = _annotations.all(file, label=label, tag=tag)
+    rows = _annotations.all(file, run_id=run_id, label=label, tag=tag)
     cases: list[dict[str, Any]] = []
     skipped = 0
     for ann in rows:
