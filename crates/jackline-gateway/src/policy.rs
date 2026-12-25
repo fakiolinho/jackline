@@ -399,45 +399,87 @@ impl Policy {
         arguments: &str,
         labels: &BTreeSet<String>,
     ) -> Result<(), Violation> {
+        self.check_inner(name, Some(arguments), labels).0
+    }
+
+    /// Re-check a recorded call from metadata when arguments may be absent.
+    /// Returns the verdict and whether argument/shell rules were evaluated
+    /// (`false` means the journal did not keep enough to check them).
+    pub fn check_simulated(
+        &self,
+        name: &str,
+        arguments: Option<&str>,
+        labels: &BTreeSet<String>,
+    ) -> (Result<(), Violation>, bool) {
+        self.check_inner(name, arguments, labels)
+    }
+
+    fn check_inner(
+        &self,
+        name: &str,
+        arguments: Option<&str>,
+        labels: &BTreeSet<String>,
+    ) -> (Result<(), Violation>, bool) {
+        let mut arguments_checked = true;
         if self.deny_unlisted && !self.allow.as_ref().is_some_and(|a| a.contains(name)) {
-            return Err(Violation {
-                rule: "not_granted",
-                message: format!("{name} isn't granted to this agent"),
-                class: None,
-                approval: false,
-            });
+            return (
+                Err(Violation {
+                    rule: "not_granted",
+                    message: format!("{name} isn't granted to this agent"),
+                    class: None,
+                    approval: false,
+                }),
+                arguments_checked,
+            );
         }
         let rule = self.tools.get(name).cloned().unwrap_or_default();
-        if !rule.args.is_empty() {
-            let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
-            for (arg, c) in &rule.args {
-                check_arg(name, arg, args.get(arg), c)?;
+        let needs_args = !rule.args.is_empty() || rule.shell.is_some();
+        match arguments {
+            Some(arguments) => {
+                if !rule.args.is_empty() {
+                    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+                    for (arg, c) in &rule.args {
+                        if let Err(v) = check_arg(name, arg, args.get(arg), c) {
+                            return (Err(v), arguments_checked);
+                        }
+                    }
+                }
+                if let Some(sh) = &rule.shell {
+                    if let Err(v) = check_shell(name, arguments, sh) {
+                        return (Err(v), arguments_checked);
+                    }
+                }
             }
-        }
-        if let Some(sh) = &rule.shell {
-            check_shell(name, arguments, sh)?;
+            None if needs_args => arguments_checked = false,
+            None => {}
         }
         if rule.requires_trusted && labels.contains(UNTRUSTED) {
-            return Err(Violation {
-                rule: "requires_trusted",
-                message: format!(
-                    "{name} needs a trusted context, and untrusted tool output is in it"
-                ),
-                class: None,
-                approval: rule.approve,
-            });
+            return (
+                Err(Violation {
+                    rule: "requires_trusted",
+                    message: format!(
+                        "{name} needs a trusted context, and untrusted tool output is in it"
+                    ),
+                    class: None,
+                    approval: rule.approve,
+                }),
+                arguments_checked,
+            );
         }
         for (label, tool) in &self.no_flow {
             if (tool == name || tool == "*") && labels.iter().any(|l| label_matches(label, l)) {
-                return Err(Violation {
-                    rule: "no_flow",
-                    message: format!("data labelled {label} may not flow to {name}"),
-                    class: None,
-                    approval: false,
-                });
+                return (
+                    Err(Violation {
+                        rule: "no_flow",
+                        message: format!("data labelled {label} may not flow to {name}"),
+                        class: None,
+                        approval: false,
+                    }),
+                    arguments_checked,
+                );
             }
         }
-        Ok(())
+        (Ok(()), arguments_checked)
     }
 }
 

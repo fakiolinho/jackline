@@ -49,6 +49,7 @@ pub mod otlp_proto;
 pub mod policy;
 pub mod policy_bundle;
 pub mod policy_diff;
+pub mod policy_simulate;
 pub mod policy_store;
 pub mod proxy;
 pub mod redact;

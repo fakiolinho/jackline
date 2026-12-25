@@ -144,9 +144,10 @@ Immediate slices, in order:
 3. **Policy lifecycle** (in progress): semantic policy versions, recorded
    journal history, `policy load` audit entries, `policy check` drift gates,
    `policy diff` semantic review, Ed25519 signed policy bundles with fail-closed
-   `serve --policy-signature` verification, and a local bundle store with
-   promotion/rollback history are implemented. Still next: approval workflow
-   and pre-rollout simulation.
+   `serve --policy-signature` verification, a local bundle store with
+   promotion/rollback history, and `policy simulate` pre-rollout replay over
+   full or metadata-only recorded calls are implemented. Still next: policy
+   promotion approval workflow.
 4. **Approval queue and integrations** (implemented core): journaled approval
    queue with admin API/CLI and RBAC guards, approvals audited, signature
    alert webhooks with Slack/Teams payload formats (`[alerts] format`), quorum

@@ -349,6 +349,28 @@ enum PolicyCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Simulate a candidate policy over recorded gateway tool calls without
+    /// forwarding anything.
+    Simulate {
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        /// Start of the window: 2026-11-01, 2026-11-01T09:30:00Z or epoch milliseconds.
+        #[arg(long)]
+        from: Option<String>,
+        /// End of the window, not included (default: now).
+        #[arg(long)]
+        to: Option<String>,
+        /// Only calls in this scope (including nested scopes).
+        #[arg(long)]
+        scope: Option<String>,
+        /// Exit 1 when the candidate would newly refuse a previously allowed call.
+        #[arg(long)]
+        fail_on_new_refusals: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1097,6 +1119,51 @@ fn main() -> Result<()> {
                     );
                 }
                 if !matches {
+                    std::process::exit(1);
+                }
+                Ok(())
+            }
+            PolicyCommand::Simulate {
+                config,
+                journal,
+                from,
+                to,
+                scope,
+                fail_on_new_refusals,
+                json,
+            } => {
+                let candidate = Config::load(&config)?;
+                let path = match journal {
+                    Some(path) => path,
+                    None => candidate.journal.clone(),
+                };
+                let now = jackline_gateway::server::now_ms();
+                let from_ms = match from {
+                    Some(t) => jackline_gateway::evidence::parse_time(&t)?,
+                    None => 0,
+                };
+                let to_ms = match to {
+                    Some(t) => jackline_gateway::evidence::parse_time(&t)?,
+                    None => now.saturating_add(1),
+                };
+                let journal = Journal::open_read_only(&path)?;
+                let out = jackline_gateway::policy_simulate::simulate(
+                    &journal,
+                    &candidate,
+                    &jackline_gateway::policy_simulate::Window {
+                        from_ms,
+                        to_ms,
+                        scope,
+                    },
+                    now,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    print!("{}", jackline_gateway::policy_simulate::render_text(&out));
+                }
+                let newly_blocked = out["summary"]["newly_blocked"].as_u64().unwrap_or(0);
+                if fail_on_new_refusals && newly_blocked > 0 {
                     std::process::exit(1);
                 }
                 Ok(())

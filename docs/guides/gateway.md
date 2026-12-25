@@ -814,7 +814,20 @@ jackline-gateway serve --config policies/current.toml \
   --policy-signature policies/current.toml.sig --policy-public-key-env JACKLINE_POLICY_PUBLIC_KEY
 ```
 
-`promote` verifies the signature and semantic version before writing `policies/bundles/<hex>/{jackline.toml,jackline.toml.sig,meta.json}`, updating `policies/current.toml`, `current.toml.sig`, `current` and appending to `policies/history.jsonl`. `rollback` verifies the stored bundle signature again before switching; tampered stored bundles, changed configs, wrong keys and unknown versions are refused. Review/approval workflow and pre-rollout simulation are the next steps in the [enterprise roadmap](../enterprise-roadmap.md).
+`promote` verifies the signature and semantic version before writing `policies/bundles/<hex>/{jackline.toml,jackline.toml.sig,meta.json}`, updating `policies/current.toml`, `current.toml.sig`, `current` and appending to `policies/history.jsonl`. `rollback` verifies the stored bundle signature again before switching; tampered stored bundles, changed configs, wrong keys and unknown versions are refused. A separate policy review/approval workflow is the remaining lifecycle step in the [enterprise roadmap](../enterprise-roadmap.md).
+
+### Pre-rollout policy simulation
+
+Before promoting a candidate policy, replay the tool calls a gateway already recorded against it without forwarding anything:
+
+```bash
+jackline-gateway policy simulate --config candidate.toml --journal gateway.db
+jackline-gateway policy simulate --config candidate.toml --journal gateway.db --json
+jackline-gateway policy simulate --config candidate.toml --journal gateway.db \
+  --from 2026-12-01 --to 2027-01-01 --scope agents/shop --fail-on-new-refusals
+```
+
+The simulation re-checks each recorded tool call against the candidate policy for the same scope/policy and recorded context labels. When the journal kept full payloads (`payload_mode = "full"`), it recovers the recorded arguments from the stored response and checks argument and shell rules too. When only hashed metadata is available, it checks grants, `requires_trusted` and data-flow rules and counts calls with argument/shell rules as **partial checks** instead of guessing. The report (`jackline-policy-simulation/1`) gives recorded vs candidate allow/approval/refuse counts, changed calls with run/tool/rule, runs that would newly be refused or need a human, and skipped calls with no matching policy. `--fail-on-new-refusals` exits 1 for CI/pre-rollout gates; the journal is opened read-only and nothing is forwarded.
 
 ## Audit evidence export
 
