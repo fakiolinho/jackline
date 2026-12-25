@@ -102,6 +102,45 @@ export function fields(perField: Record<string, LabelSpec>, options: { default?:
   return new LabelSpec(base.base, out, base.independentOfArgs);
 }
 
+/** Normalize a document provenance source name to the tag `source:<name>`. */
+export function sourceTag(source: string): string {
+  if (typeof source !== "string") throw new Error("document source must be a string");
+  let name = source.trim();
+  if (name.startsWith("source:")) name = name.slice("source:".length);
+  name = name.trim();
+  if (!name || name.length > 128 || [...name].some((c) => c.charCodeAt(0) < 33 || c === '"' || c === ",")) {
+    throw new Error("document source must be 1..128 printable characters without spaces, quotes or commas");
+  }
+  return `source:${name}`;
+}
+
+export interface DocumentOptions extends TrustedOptions {
+  /** Trust level for this source; default "untrusted". */
+  trust?: "trusted" | "untrusted";
+}
+
+/**
+ * Label a retrieved document with its provenance and trust level.
+ * Adds the normalized `source:<source>` tag so `noFlow`/`blockSource` can
+ * constrain where documents from that source may go.
+ */
+export function document(source: string, options: DocumentOptions = {}): LabelSpec {
+  const tag = sourceTag(source);
+  const tags = [tag, ...(options.tags ?? [])];
+  if ((options.trust ?? "untrusted") === "trusted") {
+    return trusted({ readers: options.readers, tags, independentOfArgs: options.independentOfArgs });
+  }
+  return untrusted({ readers: options.readers, tags });
+}
+
+/** Build a `no_flow` rule blocking a source's tagged data from selectors. */
+export function blockSource(source: string, options: { into: string[]; destination?: string }): Rule {
+  if (!Array.isArray(options.into) || options.into.length === 0 || options.into.some((x) => !x)) {
+    throw new Error("blockSource needs a non-empty list of tool.arg selectors");
+  }
+  return noFlow(sourceTag(source), options);
+}
+
 // ---------------------------------------------------------------- policies
 
 /** One policy rule, in the kernel's form. */

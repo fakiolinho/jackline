@@ -42,14 +42,14 @@ compliance layer is where enterprise features live.
 
 ## Gap matrix
 
-| Survey signal | Today | Enterprise gap |
+| Survey signal | Open-source core today | Team/commercial/future gap |
 |---|---|---|
-| Security/compliance is the top blocker | Strong runtime enforcement | Identity, RBAC, policy lifecycle, compliance evidence and data governance |
-| 87% run evals; only 12% trust regression detection | Replay evals, budgeted LLM judges, datasets, baseline reports | Online production evals, regression alerts, rollout gates, judge calibration |
-| 41% business logic time; 56% SME involvement | Annotations with status/assignee, policy recipes, eval promotion | Team annotation queues, SME review, policy/pack lifecycle, safe context governance |
-| Persistent, autonomous agents | Budgets, journals, approvals, capabilities | Cross-host delegation state, scale storage, approval operations, HA deployment |
-| Agents touch sensitive/customer data | Redaction, retention, labels, egress, file-backed secrets | Data classification/DLP, residency, dynamic secret managers, full evidence export |
-| Enterprise adoption | Scoped/short-lived keys, single admin key | SSO/OIDC/SAML, SCIM, teams/roles, per-actor attribution, workload identity |
+| Security/compliance is the top blocker | Strong runtime enforcement; admin RBAC/OIDC/workload roles/audit; quorum/escalation/Slack approvals; signed policy lifecycle + simulation/gates; anchors/audit export/OTel audit/legal hold/compliance maps | Multi-team/SCIM control plane, fleet policy governance, WORM/S3 archive orchestration, dynamic secret managers, third-party certification |
+| 87% run evals; only 12% trust regression detection | Replay evals, budgeted judges, online guardrail worker/alerts, calibration, A/B variant comparison/rollout gate, versioned datasets, DevTools Online evals tab, CI gate | Hosted/distributed online eval fleet, rollout traffic router/experiment registry (commercial control plane) |
+| 41% business logic time; 56% SME involvement | Annotation queues/comments/adjudication/agreement, incident review loop, policy recipes, eval promotion, RAG provenance + W6 quarantined extraction | Shared multi-user review/eval store and reviewer roles (commercial), full planner/quarantine split (future) |
+| Persistent, autonomous agents | Budgets, journals, approvals, capabilities, cross-host Redis/PostgreSQL delegation/budget state | HA/Helm/operator, scale storage, multi-tenancy (operations/commercial) |
+| Agents touch sensitive/customer data | Redaction, retention/erasure, legal hold, labels/egress, file-backed secrets, W6 extraction | Dynamic secret-manager rotation, DLP/residency/BYOK, managed WORM/retention orchestration |
+| Enterprise adoption | Scoped/short-lived keys, OIDC, workload subject roles, per-actor attribution, RBAC, audit log, Slack approvals | SCIM, multi-team workspaces, org-wide roles, central fleet governance (commercial) |
 
 ## What we miss
 
@@ -186,8 +186,10 @@ Immediate slices, in order:
    turnkey CI/CD gate, and `jl.evals.compare_variants` /
    `rollout_gate` + `jackline rollout-gate` compare A/B prompt/model/policy
    reports with regression, coverage and pass-rate gates; DevTools adds an
-   Online evals tab for online guardrail summaries and recent failures. Still
-   next: live canary/shadow traffic splitting/router and experiment registry.
+   Online evals tab for online guardrail summaries and recent failures. The
+   open-source individual workflow is complete; live fleet canary/shadow
+   traffic routing and the experiment registry belong to the commercial
+   team/control-plane layer.
 8. **Team annotation/eval workflow** (in progress): append-only annotations
    with status/assignee queues, review comments (`comment` + DevTools comment
    API), bulk workflow updates, reviewer adjudication (`adjudicate`),
@@ -196,14 +198,18 @@ Immediate slices, in order:
    deterministic golden/holdout splits (`save_dataset`/`load_dataset`/
    `split_dataset`, eval report dataset metadata) and the incident → eval →
    policy review loop (`jl.incident` / `jackline incident`, per-run promotion
-   and candidate-policy simulation) are implemented. Still next: shared
-   multi-user store and reviewer roles.
-9. **Safe context/RAG governance and quarantined extraction** (in progress):
-   quarantined extraction (W6) is implemented across the Python/TypeScript
-   libraries and gateway (`run.extract`, `POST /jackline/v1/extract`, schema-
-   constrained `untrusted_typed` fields, `allow_untrusted_typed` policy opt-in,
-   journaling and replay). Still next: document provenance labels, source
-   allow-lists, per-source trust policy and the wider planner/quarantine split.
+   and candidate-policy simulation) are implemented. The open-source
+   single-user workflow is complete; shared multi-user review store and
+   reviewer roles belong to the commercial team/control-plane layer.
+9. **Safe context/RAG governance and quarantined extraction** (open-source
+   core implemented): provenance-tagged document labels
+   (`jl.document`/`document` in TypeScript), per-source trust
+   (`trusted`/`untrusted`), source-aware `block_source`/`blockSource` flow
+   rules and quarantined extraction (W6: `run.extract`, gateway
+   `/jackline/v1/extract`, schema-constrained `untrusted_typed` fields with
+   `allow_untrusted_typed` opt-in, journaling and replay) are implemented. The
+   wider planner/quarantine split (keeping untrusted text out of the deciding
+   model entirely) remains research/future work.
 
 ### Phase 3 — Enterprise operations at scale
 

@@ -178,6 +178,23 @@ Calls to these tools from an untrusted context need a human's approval.
 
 ---
 
+## Provenance helpers (`document`, `source_tag`, `block_source`)
+
+```python
+jl.source_tag(source: str) -> str
+jl.document(source: str, *, trust: "trusted" | "untrusted" = "untrusted", readers=None, tags=(), independent_of_args=False) -> LabelSpec
+jl.block_source(source: str, into: list[str], destination: str | None = None) -> dict
+```
+
+`source_tag` normalizes `"wiki.internal"` or `"source:wiki.internal"` to
+`"source:wiki.internal"`. `document` builds the tool output label with that
+provenance tag plus the requested integrity and readers, so policies can treat
+allow-listed sources as trusted and external sources as untrusted.
+`block_source` builds a `no_flow` rule for the source tag pattern. TypeScript
+equivalents are `sourceTag`, `document(source, { trust, readers, tags })` and
+`blockSource(source, { into, destination })`. See
+[Safe RAG context](../guides/rag-context.md).
+
 ## Validation, export and review
 
 - Rules are plain dicts. They are validated when the run starts: an unknown `rule` or `otherwise` value raises `ValueError` from `jl.start`, for example ``invalid policy: unknown variant `bogus`, expected one of `requires_trusted`, `no_flow`, `approve_if_untrusted` ``.

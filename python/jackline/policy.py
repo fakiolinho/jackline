@@ -18,6 +18,8 @@ __all__ = [
     "approve_if_untrusted",
     "at_least",
     "at_most",
+    "block_source",
+    "document",
     "equals",
     "fields",
     "no_flow",
@@ -25,6 +27,7 @@ __all__ = [
     "prefix",
     "readers",
     "requires_trusted",
+    "source_tag",
     "trusted",
     "untrusted",
 ]
@@ -76,6 +79,74 @@ def trusted(
 def untrusted(readers: dict[str, Any] = readers.private, tags: Iterable[str] = ()) -> LabelSpec:
     """Output from the outside world. The default for every tool."""
     return LabelSpec(_label("untrusted", readers, tags))
+
+
+def source_tag(source: str) -> str:
+    """Normalize a document provenance source name to the tag ``source:<name>``.
+
+    Source names are labels, not instructions: keep them short, printable and
+    free of quotes/control characters. Glob wildcards (for example ``web*``)
+    are allowed for policy block patterns.
+    """
+    if not isinstance(source, str):
+        raise ValueError("document source must be a string")
+    name = source.strip()
+    if name.startswith("source:"):
+        name = name[len("source:") :]
+    name = name.strip()
+    if not name or len(name) > 128 or any(ord(c) < 33 or c in ',"' for c in name):
+        raise ValueError("document source must be 1..128 printable characters without spaces, quotes or commas")
+    return f"source:{name}"
+
+
+def document(
+    source: str,
+    *,
+    trust: Literal["trusted", "untrusted"] = "untrusted",
+    readers: dict[str, Any] | None = None,
+    tags: Iterable[str] = (),
+    independent_of_args: bool = False,
+) -> LabelSpec:
+    """Label a retrieved document with its provenance and trust level.
+
+    Use this as a tool's ``output=`` label, for example
+    ``@jl.tool(effect="read_only", output=jl.document("wiki.internal", trust="trusted"))``.
+    Every label carries the normalized tag ``source:<source>`` so ``no_flow``
+    rules (or :func:`block_source`) can constrain where documents from a given
+    source may flow. Allowed/internal sources can be marked ``trusted`` while
+    arbitrary web/external sources stay ``untrusted``; decide trust in trusted
+    code, never from text in the document or model output.
+    """
+    tag = source_tag(source)
+    all_tags = [tag, *[str(t) for t in tags if str(t).strip()]]
+    if trust == "trusted":
+        return trusted(
+            readers if readers is not None else globals()["readers"].public,
+            tags=all_tags,
+            independent_of_args=independent_of_args,
+        )
+    if trust == "untrusted":
+        return untrusted(
+            readers if readers is not None else globals()["readers"].private,
+            tags=all_tags,
+        )
+    raise ValueError("document trust must be 'trusted' or 'untrusted'")
+
+
+def block_source(
+    source: str,
+    into: list[str],
+    destination: str | None = None,
+) -> dict[str, Any]:
+    """Build a ``no_flow`` rule blocking a source's tagged data from selectors.
+
+    Example: ``jl.block_source("public-web", into=["send_email.*", "http_post.*"])``.
+    ``source`` may be a wildcard pattern (``"source:"`` is accepted/optional).
+    """
+    tag = source_tag(source)
+    if not isinstance(into, list) or not into or not all(isinstance(x, str) and x for x in into):
+        raise ValueError("block_source needs a non-empty list of tool.arg selectors")
+    return no_flow(tag, into, destination)
 
 
 def fields(default: LabelSpec | None = None, **per_field: LabelSpec) -> LabelSpec:

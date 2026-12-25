@@ -740,6 +740,21 @@ Different labels for different top-level fields of a dict result. Fields not nam
 def get_ticket(id: int) -> dict: ...
 ```
 
+### `jl.document` / `jl.source_tag` / `jl.block_source`
+
+```python
+@jl.tool(effect="read_only", output=jl.document("wiki.internal", trust="trusted", tags=["rag"]))
+def read_wiki(query: str) -> str: ...
+
+jl.Policy([jl.block_source("public-web", into=["send_email.*"])])
+jl.source_tag("wiki.internal")  # "source:wiki.internal"
+```
+
+`document(...)` labels retrieved content with a `source:<name>` provenance tag
+and trusted/untrusted integrity; `block_source(...)` builds a `no_flow` rule
+for that source tag pattern. See
+[Safe RAG context](../guides/rag-context.md).
+
 ### `jl.LabelSpec`
 
 ```python
