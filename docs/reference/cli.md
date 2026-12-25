@@ -341,7 +341,7 @@ The fixture can be replayed offline with [`jackline replay`](#jackline-replay) o
 ## `jackline ui`
 
 ```text
-jackline [--journal J] ui [--traces FILE] [--project NAME] [--port PORT] [--host 127.0.0.1] [--annotations FILE] [--eval-report FILE|DIR]... [--agent MODULE:FN] [--model MODULE:ATTR] [--playground-budget-usd N] [--status|--stop]
+jackline [--journal J] ui [--traces FILE] [--project NAME] [--port PORT] [--host 127.0.0.1] [--annotations FILE] [--eval-report FILE|DIR]... [--dataset FILE|DIR]... [--agent MODULE:FN] [--model MODULE:ATTR] [--playground-budget-usd N] [--status|--stop]
 ```
 
 Serves the local Jackline devtools UI on a loopback address: trace summaries and
@@ -350,7 +350,8 @@ journal runs and entries. The server reuses the project's running instance and
 remembered port, or picks the next free port in `8011-8100` for parallel
 projects; `--status` lists active servers and `--stop` stops the matching one. It also serves `/embed.js`, which defines a
 `<jackline-devtools>` custom element for embedding the UI in a side panel.
-`--eval-report` serves eval reports (or directories of reports) in the Evals tab.
+`--eval-report` serves eval reports (or directories of reports) in the Evals tab;
+`--dataset` serves eval datasets in the Datasets tab with a journal-backed Run eval action.
 `--agent` (optional `--model`, `--playground-budget-usd`) enables the live
 Playground card on journal runs; it executes tools/model calls under a hard cap.
 See [Local devtools UI](../guides/devtools.md).
@@ -427,8 +428,9 @@ or an ancestor of home. See [Hardened sandbox](../guides/sandbox.md).
 ## `jackline annotate` and `jackline annotations`
 
 ```text
-jackline [--journal J] annotate RUN --label LABEL [--note TEXT] [--author WHO] [--tag TAG]... [--span ID] [--trace ID] [--annotations FILE]
-jackline [--journal J] [--json] annotations [--run ID] [--span ID] [--trace ID] [--label LABEL] [--author WHO] [--tag TAG] [--promote OUT.json] [--annotations FILE]
+jackline [--journal J] annotate RUN --label LABEL [--note TEXT] [--author WHO] [--tag TAG]... [--assignee WHO] [--span ID] [--trace ID] [--annotations FILE]
+jackline [--journal J] [--json] annotations [--run ID] [--span ID] [--trace ID] [--label LABEL] [--author WHO] [--tag TAG] [--status S] [--assignee WHO] [--promote OUT.json] [--annotations FILE]
+jackline [--journal J] [--json] annotations --update ID [--status open|in_progress|resolved] [--assignee WHO] [--note TEXT] [--actor WHO] [--annotations FILE]
 ```
 
 Adds and lists local quality feedback for runs and spans. Records are JSONL in

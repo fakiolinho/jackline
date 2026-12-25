@@ -362,6 +362,36 @@ def _eval_reports(evals: Any) -> list[dict[str, Any]]:
     return [report for _, report in reports]
 
 
+def _datasets(datasets: Any) -> list[dict[str, Any]]:
+    if not datasets:
+        return []
+    from . import evals as _evals
+
+    raw_values = [datasets] if isinstance(datasets, (str, Path)) else list(datasets)
+    files: list[Path] = []
+    for raw in raw_values:
+        path = Path(raw)
+        if path.is_dir():
+            files.extend(sorted(path.glob("*.json")))
+            files.extend(sorted(path.glob("*.jsonl")))
+        elif path.is_file():
+            files.append(path)
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for file in files:
+        key = str(file.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            name, cases = _evals.load_cases(file)
+        except Exception:
+            continue
+        out.append({"name": name, "path": str(file), "total": len(cases), "cases": cases})
+    out.sort(key=lambda d: (d["name"], d["path"]))
+    return out
+
+
 def _handler(
     journal_path: str | Path | None,
     traces_path: str | Path | None,
@@ -370,6 +400,7 @@ def _handler(
     agent: Any = None,
     model: Any = None,
     playground_budget_usd: float | None = None,
+    datasets: Any = None,
 ):
     class Handler(BaseHTTPRequestHandler):
         server_version = "JacklineDevtools/1"
@@ -505,7 +536,44 @@ def _handler(
                     return
                 self._json(report, 200)
                 return
-            if parsed.path != "/api/annotations":
+            if parsed.path == "/api/datasets/run":
+                if not self._same_origin():
+                    self._json({"error": "cross-origin eval writes are not allowed"}, 403)
+                    return
+                if journal_path is None:
+                    self._json({"error": "no journal configured"}, 503)
+                    return
+                try:
+                    length = int(self.headers.get("content-length") or 0)
+                except ValueError:
+                    length = 0
+                if length <= 0 or length > 64 * 1024:
+                    self._json({"error": "body is too large or empty"}, 400)
+                    return
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._json({"error": "body must be JSON"}, 400)
+                    return
+                wanted = body.get("path") if isinstance(body, dict) else None
+                available = _datasets(datasets)
+                chosen = next(  # exact configured path only; never accept arbitrary filesystem paths
+                    (d for d in available if d["path"] == wanted or str(Path(d["path"]).resolve()) == wanted),
+                    None,
+                )
+                if chosen is None:
+                    self._json({"error": "dataset is not configured in this server"}, 404)
+                    return
+                from . import evals as _evals
+
+                try:
+                    report = _evals.run_eval(chosen["cases"], journal=journal_path, name=chosen["name"])
+                except Exception as exc:
+                    self._json({"error": f"{type(exc).__name__}: {exc}"}, 400)
+                    return
+                self._json(report)
+                return
+            if parsed.path != "/api/annotations" and not parsed.path.startswith("/api/annotations/"):
                 self._json({"error": "not found"}, 404)
                 return
             if not self._same_origin():
@@ -527,6 +595,19 @@ def _handler(
                 self._json({"error": "annotation body must be an object"}, 400)
                 return
             path = annotations_path or _annotations.default_path(journal_path)
+            if parsed.path.startswith("/api/annotations/"):
+                ann_id = unquote(parsed.path.removeprefix("/api/annotations/").strip("/"))
+                fields = {k: body[k] for k in ("status", "assignee", "note") if k in body}
+                if not fields:
+                    self._json({"error": "update needs status, assignee or note"}, 400)
+                    return
+                try:
+                    record = _annotations.update(path, ann_id, actor=body.get("actor") or "local", **fields)
+                except ValueError as exc:
+                    self._json({"error": str(exc)}, 400)
+                    return
+                self._json(record)
+                return
             try:
                 record = _annotations.add(
                     path,
@@ -539,6 +620,7 @@ def _handler(
                     span_id=body.get("span_id"),
                     trace_id=body.get("trace_id"),
                     tags=body.get("tags") if isinstance(body.get("tags"), list) else None,
+                    assignee=body.get("assignee"),
                 )
             except ValueError as exc:
                 self._json({"error": str(exc)}, 400)
@@ -555,7 +637,16 @@ def _handler(
                 self._send(200, EMBED_JS.encode("utf-8"), "application/javascript; charset=utf-8")
                 return
             if path == "/api/health":
-                self._json({"ok": True, "playground": agent is not None})
+                self._json(
+                    {
+                        "ok": True,
+                        "playground": agent is not None,
+                        "journal": journal_path is not None,
+                    }
+                )
+                return
+            if path == "/api/datasets":
+                self._json({"datasets": _datasets(datasets)})
                 return
             if path == "/api/traces":
                 spans = _load_spans(traces_path)
@@ -608,6 +699,8 @@ def _handler(
                     label=query.get("label", [None])[0],
                     author=query.get("author", [None])[0],
                     tag=query.get("tag", [None])[0],
+                    status=query.get("status", [None])[0],
+                    assignee=query.get("assignee", [None])[0],
                 )
                 self._json({"annotations": rows})
                 return
@@ -661,13 +754,14 @@ def create_server(
     agent: Any = None,
     model: Any = None,
     playground_budget_usd: float | None = None,
+    datasets: Any = None,
 ) -> ThreadingHTTPServer:
     """Bind a local devtools server (use port=0 to pick an ephemeral port)."""
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("the Jackline devtools server only binds to loopback")
     return _Server(
         (host, port),
-        _handler(journal, traces, annotations, evals, agent, model, playground_budget_usd),
+        _handler(journal, traces, annotations, evals, agent, model, playground_budget_usd, datasets),
     )
 
 
@@ -850,6 +944,7 @@ def start_devtools_server(
     agent_spec: str | None = None,
     model_spec: str | None = None,
     playground_budget_usd: float | None = None,
+    datasets: Any = None,
 ) -> tuple[ThreadingHTTPServer | None, dict[str, Any], bool]:
     """Start or reuse a devtools server and record it in the local registry.
 
@@ -864,6 +959,9 @@ def start_devtools_server(
     eval_paths = [
         str(Path(raw).resolve()) for raw in ([evals] if isinstance(evals, (str, Path)) else list(evals or []))
     ]
+    dataset_paths = [
+        str(Path(raw).resolve()) for raw in ([datasets] if isinstance(datasets, (str, Path)) else list(datasets or []))
+    ]
     with _registry_lock():
         registry = _read_registry()
         active = _prune_servers(registry.get("servers", []))
@@ -874,6 +972,7 @@ def start_devtools_server(
                     and entry.get("host") == host
                     and entry.get("annotations", annotation_path) == annotation_path
                     and entry.get("evals", []) == eval_paths
+                    and entry.get("datasets", []) == dataset_paths
                     and entry.get("agent") == agent_spec
                     and entry.get("model") == model_spec
                     and entry.get("playground_budget_usd") == playground_budget_usd
@@ -898,6 +997,7 @@ def start_devtools_server(
             agent=agent,
             model=model,
             playground_budget_usd=playground_budget_usd,
+            datasets=dataset_paths,
         )
         entry = {
             "key": key_str,
@@ -909,6 +1009,7 @@ def start_devtools_server(
             "traces": key[2],
             "annotations": annotation_path,
             "evals": eval_paths,
+            "datasets": dataset_paths,
             "agent": agent_spec,
             "model": model_spec,
             "playground_budget_usd": playground_budget_usd,
@@ -989,6 +1090,7 @@ def serve(
     agent_spec: str | None = None,
     model_spec: str | None = None,
     playground_budget_usd: float | None = None,
+    datasets: Any = None,
 ) -> None:
     server, entry, reused = start_devtools_server(
         journal=journal,
@@ -1003,6 +1105,7 @@ def serve(
         agent_spec=agent_spec,
         model_spec=model_spec,
         playground_budget_usd=playground_budget_usd,
+        datasets=datasets,
     )
     if reused or server is None:
         print(f"Jackline devtools already running for {entry.get('project')}: {entry.get('url')}")
@@ -1268,6 +1371,7 @@ pre { margin:0; padding:10px; background:#0a0f1a; border-radius:6px; overflow:au
   <button class="secondary" id="tabRuns">Journal runs</button>
   <button class="secondary" id="tabDialogue">Dialogue</button>
   <button class="secondary" id="tabEvals">Evals</button>
+  <button class="secondary" id="tabDatasets">Datasets</button>
   <button class="secondary" id="tabCompare">Compare</button>
   <input id="search" placeholder="Search…" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 8px;width:170px">
   <label class="kv" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="live"> Live</label>
@@ -1287,6 +1391,9 @@ let selectedSpan = null;
 let runs = [];
 let evalReports = [];
 let selectedReport = null;
+let datasets = [];
+let selectedDataset = null;
+let datasetReport = null;
 let selectedDialogue = null;
 let searchQuery = "";
 let compareLeft = null;
@@ -1334,6 +1441,16 @@ async function refresh() {
     else if (!compareRight && traces.length) compareRight = traces[0].trace_id;
     renderSidebar();
     renderCompareView();
+    return;
+  }
+  if (tab === "datasets") {
+    const data = await getJSON("/api/datasets");
+    datasets = data.datasets || [];
+    $("mode").textContent = `${datasets.length} dataset${datasets.length === 1 ? "" : "s"}`;
+    if (selectedDataset && !datasets.find(d => d.path === selectedDataset)) selectedDataset = null;
+    if (!selectedDataset && datasets.length) selectedDataset = datasets[0].path;
+    renderSidebar();
+    renderDataset();
     return;
   }
   if (tab === "evals") {
@@ -1385,6 +1502,16 @@ function renderSidebar() {
       <div class="meta"><span class="${t.has_error?"badge-bad":"badge-ok"}">${t.has_error?"error":"ok"}</span><span>${t.span_count} spans</span><span>${esc(t.run_id||"")}</span></div>
     </div>`).join("");
     el.querySelectorAll(".item").forEach(node => node.onclick = () => { compareLeft = node.dataset.id; renderSidebar(); renderCompareView(); });
+    return;
+  }
+  if (tab === "datasets") {
+    const visible = datasets.filter(d => matchesSearch(d.name, d.path));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No datasets</div>`; return; }
+    el.innerHTML = visible.map(d => `<div class="item ${d.path===selectedDataset?"active":""}" data-id="${esc(d.path)}">
+      <div class="title">${esc(d.name)}</div>
+      <div class="meta"><span>${d.total} cases</span></div>
+    </div>`).join("");
+    el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedDataset = node.dataset.id; datasetReport = null; renderSidebar(); renderDataset(); });
     return;
   }
   if (tab === "evals") {
@@ -1542,6 +1669,46 @@ function renderConversation(s) {
     <div class="spans">${msgs.map(m => renderBubble(m.role || m.type, messageText(m.content ?? m.text), m)).join("")}</div></div>`;
 }
 
+function renderDataset() {
+  const d = datasets.find(x => x.path === selectedDataset);
+  if (!d) { $("content").innerHTML = `<div class="empty">Configure datasets with jackline ui --dataset FILE|DIR.</div>`; return; }
+  const expectText = (c) => JSON.stringify(c.expect || {});
+  const cases = (d.cases || []).map(c => `<div style="padding:6px 0;border-bottom:1px solid var(--line)">
+    <b>${esc(c.id)}</b> <span class="kv">run ${esc(c.run_id)}</span>
+    ${c.annotation && c.annotation.label ? `<span class="pill">${esc(c.annotation.label)}</span>` : ""}
+    <div class="kv" style="margin-top:2px">expect ${esc(expectText(c))}</div>
+  </div>`).join("");
+  let reportHtml = "";
+  if (datasetReport && datasetReport.path === d.path && !datasetReport.error) {
+    const rep = datasetReport.report || datasetReport;
+    const rows = (rep.cases || []).map(c => `<div style="padding:5px 0;border-bottom:1px solid var(--line)">
+      <span class="${c.passed?"badge-ok":"badge-bad"}">${c.passed?"PASS":"FAIL"}</span> ${esc(c.id)}
+      ${(c.checks||[]).filter(x=>!x.passed).map(x=>`<span class="error-text"> · ${esc(x.name)}: ${esc(x.detail || "failed")}</span>`).join("")}
+    </div>`).join("");
+    reportHtml = `<div class="card"><div class="card-head"><span>Run result</span><span class="pill ${rep.failed?"badge-bad":"badge-ok"}">${rep.passed}/${rep.total} passed</span></div><div class="spans">${rows}</div></div>`;
+  } else if (datasetReport && datasetReport.path === d.path && datasetReport.error) {
+    reportHtml = `<div class="error-text">${esc(datasetReport.error)}</div>`;
+  }
+  $("content").innerHTML = `<div class="card"><div class="card-head"><span>${esc(d.name)}</span><span class="pill">${d.total} cases</span></div>
+    <div class="spans"><div style="display:flex;gap:8px;align-items:center"><button id="dsRun">Run eval</button><span class="kv">Evaluates recorded/replayed journal cases only; no agent or judge execution.</span></div>
+    <div id="dsReport">${reportHtml}</div></div></div>
+    <div class="card"><div class="card-head"><span>Cases</span></div><div class="spans">${cases || `<div class="empty">No cases</div>`}</div></div>`;
+  $("dsRun").onclick = async () => {
+    $("dsRun").disabled = true;
+    $("dsReport").innerHTML = `<div class="kv">Running…</div>`;
+    try {
+      const r = await fetch("/api/datasets/run", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({path:d.path})});
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || "eval failed");
+      datasetReport = {path:d.path, report:data};
+    } catch (err) {
+      datasetReport = {path:d.path, error:err.message || String(err)};
+    } finally {
+      renderDataset();
+    }
+  };
+}
+
 function renderEvalReport(r) {
   if (!r) { $("content").innerHTML = ""; return; }
   const comp = r.comparison;
@@ -1626,21 +1793,45 @@ async function loadAnnotations(panelId, payload, query) {
   let data = {annotations: []};
   try { data = await getJSON(`/api/annotations?${query}`); } catch (_) {}
   const inputStyle = "background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px 6px";
+  const rows = (data.annotations || []).map(a => `<div style="padding:6px 0;border-bottom:1px solid var(--line)">
+      <div><b>${esc(a.label)}</b> <span class="kv">${esc(a.author||"local")}</span>
+        <span class="pill">${esc(a.status || "open")}</span>
+        ${a.assignee ? `<span class="pill">@${esc(a.assignee)}</span>` : ""}
+        ${(a.tags||[]).length?` <span class="pill">${esc((a.tags||[]).join(","))}</span>`:""}
+        <span class="kv">${esc(a.id)}</span>
+      </div>
+      <div class="kv">${esc(a.note||"")}</div>
+      <div style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap">
+        <select data-ann-status="${esc(a.id)}" style="${inputStyle}">
+          ${["open","in_progress","resolved"].map(st => `<option value="${st}" ${(a.status||"open")===st?"selected":""}>${st}</option>`).join("")}
+        </select>
+        <input data-ann-assignee="${esc(a.id)}" value="${esc(a.assignee||"")}" placeholder="assignee" style="${inputStyle};width:130px">
+        <button class="secondary" data-ann-save="${esc(a.id)}">Update</button>
+      </div>
+    </div>`).join("");
   box.innerHTML = `<div class="card"><div class="card-head"><span>Annotations (${(data.annotations||[]).length})</span></div>
     <div class="spans">
-      ${(data.annotations||[]).map(a => `<div style="padding:4px 0"><b>${esc(a.label)}</b> <span class="kv">${esc(a.author||"local")}</span>${(a.tags||[]).length?` <span class="pill">${esc((a.tags||[]).join(","))}</span>`:""} ${esc(a.note||"")}</div>`).join("")}
+      ${rows}
       <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
         <input id="${panelId}-label" placeholder="label (good/bad/unsafe)" style="${inputStyle};flex:1;min-width:140px">
         <input id="${panelId}-note" placeholder="note" style="${inputStyle};flex:2;min-width:160px">
         <input id="${panelId}-tags" placeholder="tags (comma separated)" style="${inputStyle};flex:1;min-width:140px">
+        <input id="${panelId}-assignee" placeholder="assignee" style="${inputStyle};width:120px">
         <button id="${panelId}-add">Annotate</button>
       </div>
     </div></div>`;
+  box.querySelectorAll("[data-ann-save]").forEach(btn => btn.onclick = async () => {
+    const id = btn.dataset.annSave;
+    const status = box.querySelector(`[data-ann-status="${CSS.escape(id)}"]`).value;
+    const assignee = box.querySelector(`[data-ann-assignee="${CSS.escape(id)}"]`).value.trim();
+    const r = await fetch(`/api/annotations/${encodeURIComponent(id)}`, {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({status, assignee})});
+    if (r.ok) await loadAnnotations(panelId, payload, query);
+  });
   $(`${panelId}-add`).onclick = async () => {
     const label = $(`${panelId}-label`).value.trim();
     if (!label) return;
     const tags = $(`${panelId}-tags`).value.split(",").map(x => x.trim()).filter(Boolean);
-    const body = {...payload, label, note: $(`${panelId}-note`).value.trim(), tags};
+    const body = {...payload, label, note: $(`${panelId}-note`).value.trim(), tags, assignee: $(`${panelId}-assignee`).value.trim() || null};
     const r = await fetch("/api/annotations", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
     if (r.ok) await loadAnnotations(panelId, payload, query);
   };
@@ -1716,6 +1907,7 @@ $("tabTraces").onclick = () => { tab = "traces"; selectedTrace = null; selectedS
 $("tabRuns").onclick = () => { tab = "runs"; selectedTrace = null; refresh(); };
 $("tabDialogue").onclick = () => { tab = "dialogue"; selectedDialogue = null; refresh(); };
 $("tabEvals").onclick = () => { tab = "evals"; selectedReport = null; refresh(); };
+$("tabDatasets").onclick = () => { tab = "datasets"; selectedDataset = null; datasetReport = null; refresh(); };
 $("tabCompare").onclick = () => { tab = "compare"; refresh(); };
 $("refresh").onclick = () => refresh();
 $("search").oninput = (e) => { searchQuery = e.target.value.trim().toLowerCase(); renderSidebar(); };

@@ -242,3 +242,35 @@ effects and a real model costs money. Only enable `--agent` on a loopback dev
 server with a trusted local agent, use a cheap/model override, and keep the
 hard budget cap. Cross-origin POSTs are rejected. Without `--agent`,
 `/api/health` reports `playground: false` and the endpoint returns 503.
+
+
+## Annotation workflow status and assignment
+
+Annotations stay append-only, but each record now has a workflow state
+(`open`, `in_progress`, `resolved`) and optional `assignee`. Updates append an
+`annotation_update` record; reads materialize the latest state.
+
+```bash
+jackline --journal runs.db annotate RUN --label bad --assignee alice
+jackline --journal runs.db annotations --update ann-... --status resolved --assignee bob --actor carol
+jackline --journal runs.db annotations --status open --assignee alice
+```
+
+DevTools annotation cards show the status/assignee and let you update them via
+`POST /api/annotations/{id}` (`{"status":"resolved","assignee":"bob"}`), and
+`GET /api/annotations` accepts `status` and `assignee` filters.
+
+## Datasets and live eval runs
+
+Load eval datasets into DevTools with `--dataset FILE|DIR` (repeatable). The
+**Datasets** tab lists each dataset's cases and expects, and **Run eval**
+executes `jl.evals.run_eval` over the configured journal without an agent or
+judge (`POST /api/datasets/run` accepts only configured dataset paths).
+
+```bash
+jackline ui --journal runs.db --dataset tests/eval/cases.json --dataset tests/eval/smoke/
+```
+
+This is useful for checking recorded/replayed cases after new runs land; run
+with `jackline eval ... --baseline` for regression comparisons and custom
+judges.

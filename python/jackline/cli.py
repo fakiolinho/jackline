@@ -638,6 +638,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
             agent_spec=args.agent,
             model_spec=args.model,
             playground_budget_usd=args.playground_budget_usd,
+            datasets=args.dataset,
         )
     except OSError as exc:
         raise _UsageError(str(exc)) from None
@@ -733,6 +734,7 @@ def cmd_annotate(args: argparse.Namespace) -> int:
             span_id=args.span,
             trace_id=args.trace,
             tags=args.tag,
+            assignee=args.assignee,
         )
     except ValueError as exc:
         raise _UsageError(str(exc)) from None
@@ -743,6 +745,20 @@ def cmd_annotate(args: argparse.Namespace) -> int:
 def cmd_annotations(args: argparse.Namespace) -> int:
     from . import annotations
 
+    if args.update:
+        kwargs: dict[str, Any] = {}
+        if args.status is not None:
+            kwargs["status"] = args.status
+        if args.assignee is not None:
+            kwargs["assignee"] = args.assignee
+        if args.note is not None:
+            kwargs["note"] = args.note
+        try:
+            record = annotations.update(_annotations_file(args), args.update, actor=args.actor or "local", **kwargs)
+        except ValueError as exc:
+            raise _UsageError(str(exc)) from None
+        _emit(record, args.json, lambda o: print(f"{o['id']} [{o['status']}] {o.get('assignee') or 'unassigned'}"))
+        return 0
     if args.promote:
         from . import evals
 
@@ -772,6 +788,8 @@ def cmd_annotations(args: argparse.Namespace) -> int:
         label=args.label,
         author=args.author,
         tag=args.tag,
+        status=args.status,
+        assignee=args.assignee,
     )
 
     def render(rows):
@@ -781,8 +799,10 @@ def cmd_annotations(args: argparse.Namespace) -> int:
         for row in rows:
             note = f" — {row['note']}" if row.get("note") else ""
             tags = f" tags={','.join(row['tags'])}" if row.get("tags") else ""
+            status = f" status={row.get('status') or 'open'}"
+            assignee = f" assignee={row['assignee']}" if row.get("assignee") else ""
             print(
-                f"{row['id']} {row['target']}:{row['target_id']} [{row['label']}] {row.get('author') or 'local'}{tags}{note}"
+                f"{row['id']} {row['target']}:{row['target_id']} [{row['label']}] {row.get('author') or 'local'}{status}{assignee}{tags}{note}"
             )
 
     _emit(rows, args.json, render)
@@ -1334,6 +1354,11 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         help="hard per-playground-run budget in dollars (default: 0.25 / 2 minutes)",
     )
+    p.add_argument(
+        "--dataset",
+        action="append",
+        help="JSON/JSONL eval dataset file (or directory of datasets) to show in the Datasets tab (repeatable)",
+    )
     p.add_argument("--status", action="store_true", help="list active Jackline devtools servers and exit")
     p.add_argument("--stop", action="store_true", help="stop the matching project's devtools server and exit")
     p.set_defaults(fn=cmd_ui)
@@ -1355,15 +1380,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--span", help="span id to annotate (default: the run itself)")
     p.add_argument("--trace", help="trace id for span annotations")
     p.add_argument("--tag", action="append", help="tag for filtering/promoting annotations (repeatable)")
+    p.add_argument("--assignee", help="optional reviewer assigned to this annotation")
     p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
     p.set_defaults(fn=cmd_annotate)
-    p = sub.add_parser("annotations", help="list local quality annotations")
+    p = sub.add_parser("annotations", help="list or update local quality annotations")
     p.add_argument("--run")
     p.add_argument("--span")
     p.add_argument("--trace")
     p.add_argument("--label")
     p.add_argument("--author")
     p.add_argument("--tag")
+    p.add_argument("--status", help="open, in_progress or resolved (filter, or new status with --update)")
+    p.add_argument("--assignee", help="filter by assignee, or assign with --update")
+    p.add_argument("--update", metavar="ID", help="append a workflow update to this annotation id")
+    p.add_argument("--actor", help="who performed --update (default: local)")
+    p.add_argument("--note", help="replace the note with --update")
     p.add_argument("--promote", metavar="OUT.json", help="write matching annotations as an eval dataset")
     p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
     p.set_defaults(fn=cmd_annotations)
