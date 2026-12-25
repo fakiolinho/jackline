@@ -118,9 +118,22 @@ async fn a_call_exports_a_span_events_and_logs_to_otlp() {
 
     let mut paths = Vec::new();
     for _ in 0..100 {
-        let seen = seen.lock().unwrap().clone();
-        paths = seen.iter().map(|(p, _)| p.clone()).collect();
-        if paths.contains(&"/v1/traces".to_string()) && paths.contains(&"/v1/logs".to_string()) {
+        let captured = seen.lock().unwrap().clone();
+        paths = captured.iter().map(|(p, _)| p.clone()).collect();
+        let call_logs_ready = captured.iter().any(|(path, body)| {
+            path == "/v1/logs"
+                && body["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|record| {
+                        record["body"]["stringValue"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("tool call add_to_cart")
+                    })
+        });
+        if paths.contains(&"/v1/traces".to_string()) && call_logs_ready {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
