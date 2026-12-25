@@ -388,7 +388,56 @@ It uses each gateway key's stable id: the first 16 hex characters of its BLAKE3 
 - **Burn rate.** Settled call costs are kept per key in a rolling window of `window_seconds`. When the spend in the window exceeds `burn_rate_usd_per_minute` scaled to that window (at the default 60 seconds, the rate itself), enforce mode suspends the key immediately after the call settles; the next call gets **403** `jackline_key_suspended`. If the window is already over the limit when a call arrives, enforce mode suspends the key and refuses that call with **429** `jackline_burn_rate_exceeded`. Shadow mode journals the next call as `would_refuse_burn_rate` and never suspends. The window is rebuilt from the journal at startup.
 - **Kill switch.** `freeze` refuses every model call (and every egress-proxy connection) with **403** `jackline_gateway_frozen` until it is lifted. `suspend` refuses one key with **403** `jackline_key_suspended` while other keys keep working. Both are persisted in the gateway's journal, so a restart doesn't undo them, and they apply even when the gateway or request is in shadow mode. They are per gateway process: with several gateways behind a load balancer, call the admin API on each one.
 
-`JACKLINE_ADMIN_KEY` authenticates the admin API. Without it the admin routes answer **503** `admin_disabled`. Agent gateway keys can't call them.
+`JACKLINE_ADMIN_KEY` is the legacy super-admin key. Without any admin key the admin routes answer **503** `admin_disabled`. Agent gateway keys can't call them.
+
+### Admin roles, actors and audit log
+
+For least privilege, configure named keys with roles. Each key can come from the environment or a mounted `*_FILE` secret (same resolution as other secrets):
+
+```toml
+[admin]
+key_env = "JACKLINE_ADMIN_KEY"          # optional legacy super-admin (role admin, actor "admin")
+
+[[admin.keys]]
+env = "JACKLINE_VIEWER_KEY"
+role = "viewer"                           # status, approvals list, audit log
+name = "alice@corp.example"
+
+[[admin.keys]]
+env = "JACKLINE_APPROVER_KEY"
+role = "approver"                         # viewer + approve/deny pending approvals
+name = "bob@corp.example"
+
+[[admin.keys]]
+env = "JACKLINE_OPERATOR_KEY"
+role = "operator"                         # viewer + freeze/unfreeze, suspend/resume, keys, receipts
+name = "carol@corp.example"
+
+[[admin.keys]]
+env = "JACKLINE_ADMIN_KEY_2"
+role = "admin"                            # everything
+name = "dana@corp.example"
+```
+
+Roles:
+
+| Role | Can do |
+|---|---|
+| `viewer` | Read admin status, pending/recent approvals and the audit log |
+| `approver` | Viewer plus approve or deny pending approvals |
+| `operator` | Viewer plus freeze/unfreeze, suspend/resume keys, issue/revoke short-lived keys and sign receipts |
+| `admin` | Everything, including approval decisions |
+
+If `name` is omitted, the actor is derived as `admin-<key_id>`. Named admin keys cannot spoof another approver: `POST /admin/approvals/{id}/approve|deny` accepts an optional `{"by": "..."}`, but when present it must match the authenticated key's `name` (the legacy `JACKLINE_ADMIN_KEY` keeps its old override behavior).
+
+Every successful admin mutation appends an audit entry to the gateway journal (`admin_audit` table) with the authenticated actor, role, action, target, detail and timestamp. Read the newest entries with `GET /jackline/v1/admin/audit?limit=50` (1–500, default 50; requires `viewer` or above). Actions are `key.issue`, `key.revoke`, `gateway.freeze`, `gateway.unfreeze`, `key.suspend`, `key.resume`, `approval.approve`, `approval.deny` and `receipt.issue`.
+
+```bash
+curl -s "http://127.0.0.1:8080/jackline/v1/admin/audit?limit=20" \
+  -H "Authorization: Bearer $JACKLINE_VIEWER_KEY"
+```
+
+The legacy admin key and all existing admin commands keep working unchanged. See the [enterprise roadmap](../enterprise-roadmap.md) for SSO/OIDC, policy lifecycle and compliance evidence work.
 
 ```bash
 export JACKLINE_ADMIN_KEY=admin-secret

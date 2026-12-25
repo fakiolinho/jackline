@@ -148,6 +148,7 @@ nav:
       - Python API design: spec/python-api.md
       - Kernel architecture: spec/kernel-architecture.md
       - Gateway (M6 draft): spec/gateway.md
+      - Enterprise roadmap: enterprise-roadmap.md
       - Road to production: production-readiness.md
       - Dogwood interop (assessment): spec/dogwood-interop.md
       - Competitors: competitors.md

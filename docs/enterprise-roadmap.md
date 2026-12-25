@@ -1,0 +1,202 @@
+# Enterprise roadmap
+
+Jackline already provides the hard runtime controls an agent needs: budgets,
+capabilities, data-flow policy, approvals, a tamper-evident journal and one
+policy/budget/trace line from local development to production and postmortem.
+This page turns the findings of the [LangChain 2027 State of Agent
+Engineering](https://www.langchain.com/state-of-agent-engineering) survey into
+the enterprise work still ahead. The core kernel, gateway, policy engine,
+journal and local DevTools stay open source; the operational, team and
+compliance layer is where enterprise features live.
+
+## What the survey says
+
+1. **Security and compliance is the #1 blocker to production agents.** 33% of
+   respondents name it as the top blocker, up from 16% a year earlier. Agents
+   are more autonomous and closer to sensitive data, and single-layer controls
+   such as prompt instructions are no longer enough. Governance standards such
+   as ISO/IEC 42001 are pushing teams to standardise controls and evidence.
+2. **Evals are everywhere, but production regression confidence is low.** 87%
+   run evals and 70% use LLM-as-judge, yet only 12% are very confident they
+   would detect a meaningful quality regression in production. Only 31% use
+   production data to catch regressions and 23% create online evals.
+3. **Business logic and company knowledge dominate engineering time.** 41%
+   name business logic as the biggest pre-production time sink, and 56% involve
+   subject-matter experts in eval workflows. Trace annotations become the
+   standard evals measure against, and knowledge connections and memory are
+   top harness priorities.
+
+## Where Jackline fits today
+
+- **Enforcement outside the model:** hard budgets, tool grants and narrowing,
+  data-flow labels, exact-call approvals, egress policies, delegated
+  capabilities, tripwires and kill switches.
+- **One line across stages:** replay-backed evals, budgeted LLM judges,
+  datasets, annotations, OpenInference/OTLP traces, local DevTools and
+  postmortem reports over the same journal, policy and span stream.
+- **Audit substrate:** hash-chained journals, signed run heads, redaction,
+  retention/erasure, post-quantum evidence export and signed alert webhooks.
+- **Framework-agnostic adoption:** gateway for any framework/language, Python
+  and TypeScript libraries, MCP support, coding-agent sandboxes and harness
+  recipes.
+
+## Gap matrix
+
+| Survey signal | Today | Enterprise gap |
+|---|---|---|
+| Security/compliance is the top blocker | Strong runtime enforcement | Identity, RBAC, policy lifecycle, compliance evidence and data governance |
+| 87% run evals; only 12% trust regression detection | Replay evals, budgeted LLM judges, datasets, baseline reports | Online production evals, regression alerts, rollout gates, judge calibration |
+| 41% business logic time; 56% SME involvement | Annotations with status/assignee, policy recipes, eval promotion | Team annotation queues, SME review, policy/pack lifecycle, safe context governance |
+| Persistent, autonomous agents | Budgets, journals, approvals, capabilities | Cross-host delegation state, scale storage, approval operations, HA deployment |
+| Agents touch sensitive/customer data | Redaction, retention, labels, egress, file-backed secrets | Data classification/DLP, residency, dynamic secret managers, full evidence export |
+| Enterprise adoption | Scoped/short-lived keys, single admin key | SSO/OIDC/SAML, SCIM, teams/roles, per-actor attribution, workload identity |
+
+## What we miss
+
+### 1. Enterprise identity and governance
+
+- SSO/OIDC/SAML for the admin, DevTools and team UI, with SCIM provisioning.
+- Org → team → project → agent → environment tenancy and RBAC roles: owner,
+  security admin, policy author, approver, operator, viewer.
+- Per-user and per-workload attribution in the journal and audit log, not just
+  scoped gateway keys.
+- Workload identity (mTLS/SPIFFE/OIDC) and asymmetric capability tokens/JWKS
+  in addition to the shared HMAC delegation secret.
+- Separation of duties, quorum approvals, break-glass access and emergency
+  revocation.
+- An agent registry: owner, model, tools, policy version, environment, risk
+  tier and last review.
+
+### 2. Policy and compliance lifecycle
+
+- Signed, versioned policy bundles; diff review; approval; promotion from dev
+  to staging to production; rollback; drift detection; simulation against
+  production journals before rollout.
+- Compliance control packs mapping ISO/IEC 42001, SOC 2, EU AI Act and
+  GDPR/HIPAA-style controls to policy rules, approval requirements, retention
+  settings and evidence exports.
+- Full audit evidence export (decisions, refusals, approvals, budget changes,
+  policy versions and admin actions) to SIEM, S3/WORM storage and legal hold.
+- External anchoring of signed run heads so deleting a whole run is detectable,
+  and policy/version comparison on replay.
+- Data governance: classification-aware redaction/DLP, per-tenant retention and
+  erasure, residency, customer-managed keys/BYOK workflows.
+- Dynamic secret-manager integrations (Vault, AWS/GCP/Azure Secret Manager)
+  with rotation and hot reload beyond mounted `*_FILE` secrets.
+
+### 3. Production quality guardrails
+
+This is the clearest product opportunity: Jackline already sits on the runtime
+path and owns the journal/trace/eval line.
+
+- Online, sampled evals and LLM judges attached to live runs/spans, with hard
+  per-run and per-tenant budgets and async execution.
+- Quality tripwires and statistically meaningful regression alerts wired into
+  the existing alerting system.
+- Canary/shadow/A-B experiments across prompt, model and policy versions, with
+  replay/eval gates before promotion.
+- Judge operations: calibration against SME labels, agreement metrics,
+  versioned rubrics and judge cost/quality reporting.
+- Turnkey CI/CD gates (replay + evals + policy simulation + policy diff) and
+  shareable reports.
+- Scale storage for journals, traces and eval reports beyond local SQLite/JSONL
+  and loopback DevTools (e.g. Postgres/object store, retention/TTL, search).
+
+### 4. SME annotation and knowledge workflows
+
+Do not build a generic knowledge base. Build the feedback and context
+governance loop around company knowledge:
+
+- Multi-user annotation queues: shared store, comments, bulk assign/status,
+  review/adjudication, inter-annotator agreement, dataset versioning and
+  golden/holdout sets.
+- SME reviewer roles and incident → annotation → eval → policy loops.
+- Safe knowledge/RAG context: document provenance labels, source allow-lists,
+  per-source trust policy and quarantined extraction to raise useful task
+  completion without allowing prompt injection to reach effects.
+- Approval operations: built-in queue/UI, Slack/Teams/Jira/ServiceNow
+  integrations, escalation, expiry and quorum approvals.
+
+### 5. Deployment, operations and scale
+
+- Shared Redis/PostgreSQL delegation ledger for cross-host capability state.
+- Helm chart/Kubernetes operator, load-balanced gateway deployment, Prometheus
+  dashboards, runbooks, backup/restore and DR.
+- Kubernetes network policies, host egress firewall integration, image/binary
+  authorization, signed images, SBOM/attestation.
+- FinOps: team/customer cost allocation, forecasting, budget alerts and spend
+  anomaly reports.
+- External security review and SOC 2 / ISO 27001 / ISO 42001 readiness.
+
+## Build plan
+
+### Phase 1 — Enterprise adoption blockers
+
+Immediate slices, in order:
+
+1. **Admin RBAC, actor attribution and audit log** (first slice): named admin
+   keys with roles (`viewer`, `approver`, `operator`, `admin`), authenticated
+   actor identity on approval decisions, audit entries for every admin action,
+   and `GET /jackline/v1/admin/audit`.
+2. **SSO/OIDC admin authentication** with group-to-role mapping and SCIM
+   provisioning; mTLS/workload identity for service accounts.
+3. **Policy lifecycle**: signed/versioned TOML policy bundles, review and
+   approval, promotion, rollback, drift and pre-rollout simulation.
+4. **Approval queue and integrations**: UI/API, Slack/Teams, quorum and
+   escalation, full audit.
+5. **Compliance evidence pack**: SIEM/OTel audit export, S3/WORM archive,
+   retention/legal hold, ISO 42001/SOC 2 control mappings, external journal
+   anchoring.
+6. **Dynamic secret managers and cross-host delegation ledger**.
+
+### Phase 2 — Quality and knowledge moat
+
+7. **Online eval guardrails**: sampled production judges/code evals,
+   regression alerts, canary/shadow gates, judge calibration and CI/CD gates.
+8. **Team annotation/eval workflow**: shared queues, SME review, dataset and
+   experiment versioning, incident → eval → policy loop.
+9. **Safe context/RAG governance and quarantined extraction**.
+
+### Phase 3 — Enterprise operations at scale
+
+10. **Scale storage and multi-tenancy** for journals, traces and evals;
+    hosted or self-hosted enterprise control plane.
+11. **Agent inventory/risk registry**, cost showback, HA/Helm/operator,
+    Kubernetes egress/binary authorization, runbooks/dashboards, certifications
+    and outside review.
+
+## Open-source and commercial split
+
+Keep open source: kernel, gateway, native TOML policy engine, journal, local
+DevTools, Python/TypeScript libraries, CLI and core eval/annotation tooling.
+
+Enterprise control plane (commercial): SSO/SCIM/RBAC and multi-team
+workspaces; policy registry, approvals, promotion and drift; compliance
+evidence packs, SIEM/WORM export and retention/legal hold; hosted or
+self-hosted multi-tenant traces/evals and online eval guardrails; approval/SME
+integrations; support, SLA and certifications.
+
+## What not to build
+
+- Do not build another agent framework or generic observability platform;
+  export OTel/OpenInference to Phoenix, LangSmith, Langfuse, Datadog, Grafana
+  and other collectors.
+- Do not build a full knowledge base; build context governance, provenance and
+  eval feedback loops.
+- Do not lead with strict labels alone while utility is 35% versus 90%
+  undefended; pair labels with shadow mode, approvals, quarantined extraction
+  and clear policy tiers.
+- Do not chase compliance frameworks before identity, evidence export and
+  policy lifecycle exist.
+
+## Success measures
+
+- An enterprise can run a pilot with named humans/workloads, least-privilege
+  admin roles and an audited approval trail without sharing a static admin key.
+- Policy changes are reviewed, simulated and promoted with evidence.
+- A production regression is detected by an online quality guardrail and
+  alerts the owning team before users report it.
+- An auditor can verify a window of agent activity from external evidence and
+  an anchored journal.
+- The core open-source install remains a single gateway or library with no
+  enterprise control plane required.
