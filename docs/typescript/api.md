@@ -112,7 +112,7 @@ same in replay: true
 | `description` | What the model sees in `run.agent`. |
 | `effect` | `"read_only"`, `"idempotent"` or `"irreversible"` (the default). |
 | `cost` | Dollars per call, counted against the budget. |
-| `output` | The label of the result: `jl.untrusted()` (the default), `jl.trusted({ readers, tags, independentOfArgs })`, or `jl.fields({ field: spec, ... }, { default })`. |
+| `output` | The label of the result: `jl.untrusted()` (the default), `jl.trusted({ readers, tags, independentOfArgs })`, `jl.document(source, { trust, readers, tags })`, or `jl.fields({ field: spec, ... }, { default })`. |
 | `reconcile` | For irreversible tools: `(args, idempotencyKey) => jl.committed(value) \| jl.notCommitted() \| jl.unknown()`, asked after a crash. |
 | `parameters` | JSON Schema for the arguments, shown to models in `run.agent`. |
 
@@ -315,6 +315,8 @@ Deliberate differences in the TypeScript host, beyond camelCase names:
 9. **Numbers** follow the rule above; `30.0` is an integer.
 10. **Structured output** takes a JSON Schema (`output`) instead of a pydantic model. Jackline checks the answer against a common subset of JSON Schema; pass `validate` (for example a zod schema's `parse`) for more. `run.extract` also takes a JSON Schema; its validator (shared with the gateway and Python) additionally checks numeric bounds, lengths, whole-string patterns and local `$ref`s.
 11. **`EffectFailed.message`** is the full text (`TypeError at root#2: ...`); the failure's own message is `detail` (Python's `message`).
+RAG provenance helpers: `jl.document("wiki.internal", { trust: "trusted", tags: ["rag"] })` builds a source-tagged label, `jl.sourceTag("wiki.internal")` returns `source:wiki.internal`, and `jl.blockSource("public-web", { into: ["send_email.*"] })` builds a `no_flow` rule. See [Safe RAG context](../guides/rag-context.md).
+
 12. **Options objects** replace keyword arguments: `jl.approve({ by })`, `jl.deny({ reason, by })`, `jl.requiresTrusted(tools, { args, otherwise, allowUntrustedTyped })`, `jl.noFlow(tags, { into, destination })`, `jl.fields(perField, { default })`, `jl.trusted({ readers, tags, independentOfArgs })`, `run.endorse(handle, { reason, check, args })`, `run.declassify(handle, { to, reason })`, `cap.narrow({ maxCalls, args, expiresInSeconds })`, and budgets as plain objects (`{ usd, minutes, contextTokens, approvalTtlSeconds, ... }`).
 13. **Results in camelCase:** `result.runId`, `result.inDoubt` (`idempotencyKey`), `spent` and `remaining` (`inputTokens`, ...), `ApprovalRequest` (`argLabels`, `callLabel`, `expiresAt` in milliseconds). Journal entries and model results keep the shared format's snake_case keys (`stop_reason`, `tool_calls`, `effect_id`).
 14. **Models.** `costRequest` may return a value or a promise, and `costRequest` and `usage` use camelCase objects. The mock model throws a plain `Error` when it runs out of responses.

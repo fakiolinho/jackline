@@ -198,12 +198,15 @@ Immediate slices, in order:
    policy review loop (`jl.incident` / `jackline incident`, per-run promotion
    and candidate-policy simulation) are implemented. Still next: shared
    multi-user store and reviewer roles.
-9. **Safe context/RAG governance and quarantined extraction** (in progress):
-   quarantined extraction (W6) is implemented across the Python/TypeScript
-   libraries and gateway (`run.extract`, `POST /jackline/v1/extract`, schema-
-   constrained `untrusted_typed` fields, `allow_untrusted_typed` policy opt-in,
-   journaling and replay). Still next: document provenance labels, source
-   allow-lists, per-source trust policy and the wider planner/quarantine split.
+9. **Safe context/RAG governance and quarantined extraction** (open-source
+   core implemented): provenance-tagged document labels
+   (`jl.document`/`document` in TypeScript), per-source trust
+   (`trusted`/`untrusted`), source-aware `block_source`/`blockSource` flow
+   rules and quarantined extraction (W6: `run.extract`, gateway
+   `/jackline/v1/extract`, schema-constrained `untrusted_typed` fields with
+   `allow_untrusted_typed` opt-in, journaling and replay) are implemented. The
+   wider planner/quarantine split (keeping untrusted text out of the deciding
+   model entirely) remains research/future work.
 
 ### Phase 3 — Enterprise operations at scale
 

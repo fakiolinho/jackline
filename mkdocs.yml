@@ -105,6 +105,7 @@ nav:
       - Writing gateway policies: guides/policy.md
       - Policy recipes: guides/policy-recipes.md
       - Policy simulation: guides/policy-simulation.md
+      - Safe RAG context: guides/rag-context.md
       - Policy rules reference: reference/policy-rules.md
   - Guides:
       - Anthropic models: guides/anthropic.md
