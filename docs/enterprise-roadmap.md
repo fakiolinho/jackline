@@ -134,12 +134,13 @@ governance loop around company knowledge:
 
 Immediate slices, in order:
 
-1. **Admin RBAC, actor attribution and audit log** (first slice): named admin
+1. **Admin RBAC, actor attribution and audit log** (implemented): named admin
    keys with roles (`viewer`, `approver`, `operator`, `admin`), authenticated
    actor identity on approval decisions, audit entries for every admin action,
    and `GET /jackline/v1/admin/audit`.
-2. **SSO/OIDC admin authentication** with group-to-role mapping and SCIM
-   provisioning; mTLS/workload identity for service accounts.
+2. **SSO/OIDC admin authentication** (implemented): OIDC discovery/JWKS
+   verification, group-to-role mapping and actor attribution. Still next:
+   SCIM provisioning and mTLS/workload identity for service accounts.
 3. **Policy lifecycle**: signed/versioned TOML policy bundles, review and
    approval, promotion, rollback, drift and pre-rollout simulation.
 4. **Approval queue and integrations**: UI/API, Slack/Teams, quorum and
