@@ -185,10 +185,11 @@ Immediate slices, in order:
    canary/shadow/A-B rollout gates and turnkey CI/CD gates.
 8. **Team annotation/eval workflow** (in progress): append-only annotations
    with status/assignee queues, review comments (`comment` + DevTools comment
-   API), bulk workflow updates and annotation-to-eval promotion are
-   implemented. Still next: shared multi-user store, reviewer/adjudication
-   roles, inter-annotator agreement, dataset/experiment versioning and the
-   incident → eval → policy loop.
+   API), bulk workflow updates, reviewer adjudication (`adjudicate`),
+   inter-annotator agreement (pairwise percent agreement + Cohen's kappa) and
+   annotation-to-eval promotion are implemented. Still next: shared multi-user
+   store, reviewer roles, dataset/experiment versioning and the incident →
+   eval → policy loop.
 9. **Safe context/RAG governance and quarantined extraction**.
 
 ### Phase 3 — Enterprise operations at scale

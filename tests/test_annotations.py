@@ -465,3 +465,97 @@ def test_annotation_comments_and_bulk_updates(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_annotation_agreement_adjudication_cli_and_api(tmp_path):
+    path = tmp_path / "agree.jsonl"
+    labels = {
+        "alice": {"r1": "good", "r2": "good", "r3": "bad", "r4": "bad"},
+        "bob": {"r1": "good", "r2": "good", "r3": "bad", "r4": "good"},
+    }
+    ids: dict[tuple[str, str], str] = {}
+    for author, runs in labels.items():
+        for run_id, label in runs.items():
+            created = jl.annotations.add(path, target="run", target_id=run_id, label=label, author=author)
+            ids[(author, run_id)] = created["id"]
+    jl.annotations.add(path, target="run", target_id="r1", label="needs-review", author="carol")
+
+    agreement = jl.annotations.agreement(path)
+    assert agreement["type"] == "jackline-annotation-agreement/1"
+    assert agreement["targets"] == 4 and agreement["raters"] == ["alice", "bob"]
+    assert agreement["annotations_considered"] == 8 and agreement["skipped_annotations"] == 1
+    pair = agreement["pairwise"][0]
+    assert (pair["left"], pair["right"], pair["targets"]) == ("alice", "bob", 4)
+    assert pair["agreement"] == 0.75 and pair["kappa"] == 0.5
+    assert agreement["mean_agreement"] == 0.75 and agreement["mean_kappa"] == 0.5
+    assert pair["disagreements"] == [{"target": "run", "target_id": "r4", "left_label": "bad", "right_label": "good"}]
+
+    target_id = ids[("alice", "r4")]
+    adjudicated = jl.annotations.adjudicate(path, target_id, "good", note="resolved by lead", author="lead")
+    assert adjudicated["adjudicated_label"] == "good"
+    assert adjudicated["adjudication_note"] == "resolved by lead"
+    assert adjudicated["adjudicated_by"] == "lead"
+    assert adjudicated["adjudication_id"].startswith("adj-")
+    rows = {r["id"]: r for r in jl.annotations.all(path)}
+    assert rows[target_id]["adjudicated_label"] == "good"
+    assert rows[target_id]["label"] == "bad"  # original human label is preserved
+    try:
+        jl.annotations.adjudicate(path, target_id, "")
+        raise AssertionError("empty adjudication label should fail")
+    except ValueError:
+        pass
+
+    db = tmp_path / "runs.db"
+    out = _cli(
+        "--journal",
+        str(db),
+        "--json",
+        "annotations",
+        "--annotations",
+        str(path),
+        "--agreement",
+        cwd=tmp_path,
+    )
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout)["mean_kappa"] == 0.5
+    out = _cli(
+        "--journal",
+        str(db),
+        "--json",
+        "annotations",
+        "--annotations",
+        str(path),
+        "--adjudicate",
+        ids[("bob", "r4")],
+        "--label",
+        "good",
+        "--note",
+        "confirmed",
+        "--actor",
+        "lead",
+        cwd=tmp_path,
+    )
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout)["adjudicated_label"] == "good"
+
+    traces = tmp_path / "traces.jsonl"
+    traces.write_text("")
+    server = create_server(journal=db, traces=traces, annotations=path, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        req = Request(
+            f"{base}/api/annotations/{ids[('alice', 'r4')]}/adjudicate",
+            data=json.dumps({"label": "bad", "note": "API adjudication", "author": "api-lead"}).encode(),
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        result = json.loads(urlopen(req).read())
+        assert result["adjudicated_label"] == "bad" and result["adjudicated_by"] == "api-lead"
+        got = json.loads(urlopen(f"{base}/api/annotations/agreement").read())
+        assert got["type"] == "jackline-annotation-agreement/1"
+        assert got["mean_kappa"] == 0.5
+    finally:
+        server.shutdown()
+        server.server_close()

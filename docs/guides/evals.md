@@ -267,3 +267,7 @@ agent/judge execution). Annotations now carry `status` (`open`/`in_progress`/
 `--update ID --status resolved --assignee bob`. `--bulk-update ID...` applies
 the same status/assignee to several items, and `--comment ID --text ...` appends
 append-only review comments (visible as `comments` on each annotation).
+`--adjudicate ID --label ... --note ...` records a reviewer decision while
+preserving the original label, and `--agreement` reports pairwise percent
+agreement and Cohen's kappa across binary SME labels (`good`/`bad` vocabularies,
+customizable in the Python API).

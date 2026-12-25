@@ -461,8 +461,13 @@ and `resolved`. `jl.annotations.bulk_update(path, [id1, id2], status="resolved",
 applies one workflow update to several annotations atomically, and
 `jl.annotations.comment(path, annotation_id, "Missing refund total", author="sme")`
 appends a threaded review comment; materialized annotations expose `comments`
-in creation order. The DevTools API adds
-`POST /api/annotations/{id}/comment` (`{"text": "...", "author": "..."}`).
+in creation order. `jl.annotations.adjudicate(path, annotation_id, "good", note=..., author="lead")`
+records a reviewer adjudication (`adjudicated_label`/`adjudication_note`/
+`adjudicated_by`/`adjudicated_at_ms`) without changing the original label, and
+`jl.annotations.agreement(path)` computes pairwise percent agreement and Cohen's
+kappa across binary SME labels (`jackline-annotation-agreement/1`). The DevTools
+API adds `POST /api/annotations/{id}/comment`, `POST /api/annotations/{id}/adjudicate`
+and `GET /api/annotations/agreement`.
 
 ### `jl.evals.llm_judge`
 

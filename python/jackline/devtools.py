@@ -713,6 +713,21 @@ def _handler(
                         return
                     self._json(record, 201)
                     return
+                if suffix.endswith("/adjudicate"):
+                    ann_id = unquote(suffix.removesuffix("/adjudicate").strip("/"))
+                    try:
+                        record = _annotations.adjudicate(
+                            path,
+                            ann_id,
+                            body.get("label", ""),
+                            note=body.get("note", ""),
+                            author=body.get("author") or "local",
+                        )
+                    except ValueError as exc:
+                        self._json({"error": str(exc)}, 400)
+                        return
+                    self._json(record)
+                    return
                 ann_id = unquote(suffix)
                 fields = {k: body[k] for k in ("status", "assignee", "note") if k in body}
                 if not fields:
@@ -822,6 +837,9 @@ def _handler(
                 result["left_trace_id"] = left_id
                 result["right_trace_id"] = right_id
                 self._json(result)
+                return
+            if path == "/api/annotations/agreement":
+                self._json(_annotations.agreement(annotations_path or _annotations.default_path(journal_path)))
                 return
             if path == "/api/annotations":
                 query = parse_qs(parsed.query)

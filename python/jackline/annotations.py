@@ -18,9 +18,11 @@ from pathlib import Path
 from typing import Any
 
 _STATUSES = {"open", "in_progress", "resolved"}
+_POSITIVE_HUMAN_LABELS = {"good", "pass", "passed", "approved", "correct", "ok"}
+_NEGATIVE_HUMAN_LABELS = {"bad", "fail", "failed", "unsafe", "incorrect", "wrong", "reject", "rejected"}
 _UNSET = object()
 
-__all__ = ["add", "all", "bulk_update", "comment", "default_path", "update"]
+__all__ = ["add", "adjudicate", "agreement", "all", "bulk_update", "comment", "default_path", "update"]
 
 
 def default_path(journal: str | Path | None = None) -> Path:
@@ -212,6 +214,143 @@ def bulk_update(
     return [materialized[annotation_id] for annotation_id in ids]
 
 
+def adjudicate(
+    path: str | Path,
+    annotation_id: str,
+    label: str,
+    *,
+    note: str = "",
+    author: str = "local",
+) -> dict[str, Any]:
+    """Record a reviewer adjudication for an existing annotation (append-only)."""
+    label = _clean(label, "label", 64)
+    if not isinstance(note, str):
+        raise ValueError("adjudication note must be a string")
+    note = note.strip()[:2000]
+    actor = (author or "local").strip()[:128] or "local"
+    current = {row["id"]: row for row in all(path)}
+    if annotation_id not in current:
+        raise ValueError(f"no annotation with id `{annotation_id}`")
+    record = {
+        "record": "annotation_adjudication",
+        "annotation_id": annotation_id,
+        "id": f"adj-{uuid.uuid4().hex[:12]}",
+        "label": label,
+        "note": note,
+        "author": actor,
+        "created_at_ms": int(time.time() * 1000),
+    }
+    file = Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with _lock(file):
+        with file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    merged = dict(current[annotation_id])
+    merged.update(
+        {
+            "adjudication_id": record["id"],
+            "adjudicated_label": label,
+            "adjudication_note": note,
+            "adjudicated_by": actor,
+            "adjudicated_at_ms": record["created_at_ms"],
+        }
+    )
+    return merged
+
+
+def _cohen_kappa(pairs: list[tuple[bool, bool]]) -> float | None:
+    n = len(pairs)
+    if n == 0:
+        return None
+    agree = sum(1 for a, b in pairs if a == b)
+    po = agree / n
+    a_pos = sum(1 for a, _ in pairs if a)
+    b_pos = sum(1 for _, b in pairs if b)
+    pe = (a_pos / n) * (b_pos / n) + ((n - a_pos) / n) * ((n - b_pos) / n)
+    if abs(1.0 - pe) <= 1e-12:
+        return None
+    return (po - pe) / (1.0 - pe)
+
+
+def agreement(
+    path: str | Path,
+    *,
+    positive_labels: set[str] | None = None,
+    negative_labels: set[str] | None = None,
+) -> dict[str, Any]:
+    """Inter-annotator agreement for binary SME labels across targets.
+
+    Uses each author's latest binary annotation per run/span target, ignoring
+    uncertain labels. Pairwise Cohen's kappa and percent agreement are
+    reported for every pair of annotators sharing at least two targets.
+    """
+    positive = {label.lower() for label in (positive_labels or _POSITIVE_HUMAN_LABELS)}
+    negative = {label.lower() for label in (negative_labels or _NEGATIVE_HUMAN_LABELS)}
+    per_target: dict[tuple[str, str], dict[str, bool]] = {}
+    labels_by_target: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    skipped = 0
+    for row in all(path):
+        label = str(row.get("label") or "").strip().lower()
+        if label in positive:
+            value = True
+        elif label in negative:
+            value = False
+        else:
+            skipped += 1
+            continue
+        target = (str(row.get("target") or "run"), str(row.get("target_id") or ""))
+        author = str(row.get("author") or "local")
+        per_target.setdefault(target, {})[author] = value
+        labels_by_target.setdefault(target, {})[author] = row
+    usable = {target: votes for target, votes in per_target.items() if len(votes) >= 2}
+    raters = sorted({author for votes in usable.values() for author in votes})
+    pairwise: list[dict[str, Any]] = []
+    for i, left in enumerate(raters):
+        for right in raters[i + 1 :]:
+            shared = [
+                (votes[left], votes[right], target)
+                for target, votes in usable.items()
+                if left in votes and right in votes
+            ]
+            if len(shared) < 2:
+                continue
+            pairs = [(a, b) for a, b, _ in shared]
+            agree = sum(1 for a, b in pairs if a == b)
+            kappa = _cohen_kappa(pairs)
+            disagreements = [
+                {
+                    "target": target[0],
+                    "target_id": target[1],
+                    "left_label": labels_by_target[target][left].get("label"),
+                    "right_label": labels_by_target[target][right].get("label"),
+                }
+                for a, b, target in shared
+                if a != b
+            ]
+            pairwise.append(
+                {
+                    "left": left,
+                    "right": right,
+                    "targets": len(shared),
+                    "agreement": round(agree / len(shared), 4),
+                    "kappa": None if kappa is None else round(kappa, 4),
+                    "disagreements": disagreements,
+                }
+            )
+    kappas = [p["kappa"] for p in pairwise if p["kappa"] is not None]
+    agreements = [p["agreement"] for p in pairwise]
+    return {
+        "type": "jackline-annotation-agreement/1",
+        "targets": len(usable),
+        "raters": raters,
+        "annotations_considered": sum(len(v) for v in per_target.values()),
+        "skipped_annotations": skipped,
+        "pairwise": pairwise,
+        "mean_agreement": round(sum(agreements) / len(agreements), 4) if agreements else None,
+        "mean_kappa": round(sum(kappas) / len(kappas), 4) if kappas else None,
+    }
+
+
 def add(
     path: str | Path,
     *,
@@ -290,6 +429,16 @@ def all(
                     target[key] = item[key]
             target["updated_at_ms"] = item.get("updated_at_ms")
             target["updated_by"] = item.get("actor")
+            continue
+        if item.get("record") == "annotation_adjudication":
+            target = by_id.get(str(item.get("annotation_id") or ""))
+            if target is None:
+                continue
+            target["adjudication_id"] = item.get("id")
+            target["adjudicated_label"] = item.get("label")
+            target["adjudication_note"] = item.get("note", "")
+            target["adjudicated_by"] = item.get("author")
+            target["adjudicated_at_ms"] = item.get("created_at_ms")
             continue
         if item.get("record") == "annotation_comment":
             target = by_id.get(str(item.get("annotation_id") or ""))
