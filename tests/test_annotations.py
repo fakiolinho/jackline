@@ -346,6 +346,9 @@ def test_annotation_workflow_updates_filters_cli_and_devtools_api(tmp_path):
         assert [a["id"] for a in got["annotations"]] == [ann_id]
         html = urlopen(f"{base}/").read().decode()
         assert "data-ann-status" in html and "data-ann-save" in html and "tabDatasets" in html
+        assert "data-ann-comment" in html and "data-ann-comment-save" in html
+        assert "data-ann-adjudicate" in html and "data-ann-adjudicate-save" in html
+        assert "Inter-annotator:" in html and "adjudicated:" in html
     finally:
         server.shutdown()
         server.server_close()

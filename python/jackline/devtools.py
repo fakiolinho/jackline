@@ -2049,26 +2049,39 @@ async function loadAnnotations(panelId, payload, query) {
   const box = $(panelId);
   if (!box) return;
   let data = {annotations: []};
+  let agreement = null;
   try { data = await getJSON(`/api/annotations?${query}`); } catch (_) {}
+  try { agreement = await getJSON("/api/annotations/agreement"); } catch (_) {}
   const inputStyle = "background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px 6px";
+  const agreementLine = agreement && (agreement.pairwise || []).length
+    ? `<div class="kv">Inter-annotator: ${agreement.pairwise.map(p => `${esc(p.left)} vs ${esc(p.right)} · agreement ${p.agreement} · kappa ${p.kappa === null ? "n/a" : p.kappa}`).join(" · ")}</div>`
+    : "";
   const rows = (data.annotations || []).map(a => `<div style="padding:6px 0;border-bottom:1px solid var(--line)">
       <div><b>${esc(a.label)}</b> <span class="kv">${esc(a.author||"local")}</span>
         <span class="pill">${esc(a.status || "open")}</span>
         ${a.assignee ? `<span class="pill">@${esc(a.assignee)}</span>` : ""}
+        ${a.adjudicated_label ? `<span class="pill">adjudicated: ${esc(a.adjudicated_label)}${a.adjudicated_by ? ` (${esc(a.adjudicated_by)})` : ""}</span>` : ""}
         ${(a.tags||[]).length?` <span class="pill">${esc((a.tags||[]).join(","))}</span>`:""}
         <span class="kv">${esc(a.id)}</span>
       </div>
       <div class="kv">${esc(a.note||"")}</div>
+      ${a.adjudication_note ? `<div class="kv">Adjudication: ${esc(a.adjudication_note)}</div>` : ""}
+      ${(a.comments||[]).map(c => `<div class="kv">💬 ${esc(c.author||"local")}: ${esc(c.body||"")}</div>`).join("")}
       <div style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap">
         <select data-ann-status="${esc(a.id)}" style="${inputStyle}">
           ${["open","in_progress","resolved"].map(st => `<option value="${st}" ${(a.status||"open")===st?"selected":""}>${st}</option>`).join("")}
         </select>
         <input data-ann-assignee="${esc(a.id)}" value="${esc(a.assignee||"")}" placeholder="assignee" style="${inputStyle};width:130px">
         <button class="secondary" data-ann-save="${esc(a.id)}">Update</button>
+        <input data-ann-comment="${esc(a.id)}" placeholder="comment" style="${inputStyle};width:160px">
+        <button class="secondary" data-ann-comment-save="${esc(a.id)}">Comment</button>
+        <input data-ann-adjudicate="${esc(a.id)}" placeholder="adjudicated label" value="${esc(a.adjudicated_label||"")}" style="${inputStyle};width:140px">
+        <button class="secondary" data-ann-adjudicate-save="${esc(a.id)}">Adjudicate</button>
       </div>
     </div>`).join("");
   box.innerHTML = `<div class="card"><div class="card-head"><span>Annotations (${(data.annotations||[]).length})</span></div>
     <div class="spans">
+      ${agreementLine}
       ${rows}
       <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
         <input id="${panelId}-label" placeholder="label (good/bad/unsafe)" style="${inputStyle};flex:1;min-width:140px">
@@ -2083,6 +2096,20 @@ async function loadAnnotations(panelId, payload, query) {
     const status = box.querySelector(`[data-ann-status="${CSS.escape(id)}"]`).value;
     const assignee = box.querySelector(`[data-ann-assignee="${CSS.escape(id)}"]`).value.trim();
     const r = await fetch(`/api/annotations/${encodeURIComponent(id)}`, {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({status, assignee})});
+    if (r.ok) await loadAnnotations(panelId, payload, query);
+  });
+  box.querySelectorAll("[data-ann-comment-save]").forEach(btn => btn.onclick = async () => {
+    const id = btn.dataset.annCommentSave;
+    const text = box.querySelector(`[data-ann-comment="${CSS.escape(id)}"]`).value.trim();
+    if (!text) return;
+    const r = await fetch(`/api/annotations/${encodeURIComponent(id)}/comment`, {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({text})});
+    if (r.ok) await loadAnnotations(panelId, payload, query);
+  });
+  box.querySelectorAll("[data-ann-adjudicate-save]").forEach(btn => btn.onclick = async () => {
+    const id = btn.dataset.annAdjudicateSave;
+    const label = box.querySelector(`[data-ann-adjudicate="${CSS.escape(id)}"]`).value.trim();
+    if (!label) return;
+    const r = await fetch(`/api/annotations/${encodeURIComponent(id)}/adjudicate`, {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({label})});
     if (r.ok) await loadAnnotations(panelId, payload, query);
   });
   $(`${panelId}-add`).onclick = async () => {

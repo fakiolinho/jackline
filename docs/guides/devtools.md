@@ -329,7 +329,9 @@ and `GET /api/annotations` accepts `status` and `assignee` filters;
 `GET /api/annotations/agreement` returns pairwise agreement and Cohen's kappa.
 CLI `--bulk-update ID...` moves several annotations together, `--comment ID --text`
 appends comments and `--adjudicate ID --label ...` records reviewer decisions;
-materialized annotations include their `comments` and adjudication fields.
+materialized annotations include their `comments` and adjudication fields. The
+annotation panel in the UI shows comments/adjudication pills plus inter-annotator
+agreement, and has **Comment** / **Adjudicate** controls backed by those APIs.
 
 ## Datasets and live eval runs
 
