@@ -59,7 +59,11 @@ key server-side; the agent gets only a scoped gateway key. Jackline helps by:
 - classifying shell reads of `~/.ssh`, `.env`, cloud credentials and similar
   paths as `destructive`;
 - scoping gateway keys to a budget path, with approval and kill-switch
-  controls if one leaks.
+  controls if one leaks;
+- minting short-lived scoped task keys through the admin API
+  (`jackline-gateway keys issue --scope agents/task:1 --run task-1 --ttl-seconds 3600`)
+  so agents never need a long-lived gateway key, and revoking them when the
+  task ends.
 
 ## 4. Watch outbound traffic and unknown binaries
 

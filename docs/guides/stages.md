@@ -79,6 +79,11 @@ jackline-gateway report --config jackline.toml --since 7d --scope agents/task:*
 jackline ui --journal /var/lib/jackline/journal.db --traces gateway-traces.jsonl
 ```
 
+The gateway holds `OPENAI_API_KEY` from the host environment; the agent receives
+only a scoped gateway key, which a broker can mint short-lived and bound to one
+scope/run (`POST /jackline/v1/admin/keys/issue`, `jackline-gateway keys issue`)
+and revoke when the task ends.
+
 The local DevTools server accepts `POST /v1/traces` OTLP JSON when started with
 `--traces`, so production gateway spans can appear in the same trace/dialogue
 UI while the gateway keeps exporting to Phoenix. For out-of-band incident

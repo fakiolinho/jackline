@@ -73,8 +73,10 @@ pub struct App {
     anthropic_key: Option<String>,
     gemini_key: Option<String>,
     bedrock: Option<BedrockAuth>,
-    /// Each gateway key's hash, and the scope and run it stands for.
+    /// Each configured gateway key's hash, and the scope and run it stands for.
     gateway_keys: HashMap<blake3::Hash, KeyScope>,
+    /// Short-lived keys issued through the admin API (hash only), by hash.
+    issued_keys: Mutex<HashMap<blake3::Hash, KeyScope>>,
     /// The configured keys, without their secrets, for the admin status API.
     known_keys: Vec<KeyInfo>,
     /// The admin key's hash, when the controls API is configured.
@@ -420,6 +422,8 @@ pub struct KeyScope {
     pub key_id: String,
     pub scope: Option<Scope>,
     pub run: Option<String>,
+    /// When set (short-lived issued keys), requests after this instant are refused.
+    pub expires_ms: Option<u64>,
 }
 
 impl KeyScope {
@@ -492,6 +496,7 @@ impl App {
                         key_id: key_id_for(&hash),
                         scope: Some(Scope::parse(&sk.scope)?),
                         run: sk.run.clone(),
+                        expires_ms: None,
                     },
                 );
             }
@@ -758,6 +763,23 @@ impl App {
             None => None,
         };
         let delegation_ledger = Arc::new(DelegationLedger::new(journal.clone()));
+        let mut issued_keys: HashMap<blake3::Hash, KeyScope> = HashMap::new();
+        if !config.auth.disabled {
+            for row in journal.issued_keys(now)? {
+                if let Ok(hash) = blake3::Hash::from_hex(&row.key_hash) {
+                    let scope = row.scope.as_deref().map(Scope::parse).transpose()?;
+                    issued_keys.insert(
+                        hash,
+                        KeyScope {
+                            key_id: row.key_id,
+                            scope,
+                            run: row.run,
+                            expires_ms: Some(row.expires_ms),
+                        },
+                    );
+                }
+            }
+        }
         Ok(Arc::new(App {
             metrics: Metrics::default(),
             egress,
@@ -770,6 +792,7 @@ impl App {
             gemini_key,
             bedrock,
             gateway_keys,
+            issued_keys: Mutex::new(issued_keys),
             known_keys,
             admin_key,
             controls,
@@ -838,7 +861,7 @@ impl App {
         format!("gw-{}", &h.to_hex()[..16])
     }
 
-    /// What `token` stands for, if it's a gateway key.
+    /// What `token` stands for, if it's a configured or issued gateway key.
     pub(crate) fn key_for(&self, token: &str) -> Option<KeyScope> {
         if self.config.auth.disabled {
             return Some(KeyScope {
@@ -846,9 +869,25 @@ impl App {
                 ..KeyScope::default()
             });
         }
-        self.gateway_keys
-            .get(&blake3::hash(token.trim().as_bytes()))
-            .cloned()
+        let hash = blake3::hash(token.trim().as_bytes());
+        if let Some(scope) = self.gateway_keys.get(&hash) {
+            return Some(scope.clone());
+        }
+        let mut issued = self.issued_keys.lock().expect("issued keys lock");
+        let scope = issued.get(&hash).cloned()?;
+        if scope.expires_ms.is_some_and(|expires| now_ms() >= expires) {
+            issued.remove(&hash);
+            return None;
+        }
+        Some(scope)
+    }
+
+    fn issued_key_known(&self, key_id: &str) -> bool {
+        self.issued_keys
+            .lock()
+            .expect("issued keys lock")
+            .values()
+            .any(|k| k.key_id == key_id)
     }
 
     /// Like `with_keys`, with keys that stand for a scope: (key, scope, run).
@@ -876,6 +915,7 @@ impl App {
                     key_id: key_id_for(&hash),
                     scope: scope.map(Scope::parse).transpose()?,
                     run: run.map(str::to_string),
+                    expires_ms: None,
                 },
             );
         }
@@ -903,6 +943,7 @@ impl App {
                     key_id: key_id_for(&hash),
                     scope: scope.map(Scope::parse).transpose()?,
                     run: run.map(str::to_string),
+                    expires_ms: None,
                 },
             );
         }
@@ -934,6 +975,7 @@ impl App {
                     key_id: key_id_for(&hash),
                     scope: scope.map(Scope::parse).transpose()?,
                     run: run.map(str::to_string),
+                    expires_ms: None,
                 },
             );
         }
@@ -1078,12 +1120,37 @@ impl App {
                 "last_results": [],
             }),
         };
+        let mut issued: Vec<Value> = self
+            .issued_keys
+            .lock()
+            .expect("issued keys lock")
+            .values()
+            .map(|k| {
+                let s = self.controls.suspension(&k.key_id);
+                json!({
+                    "key_id": k.key_id,
+                    "scope": k.scope.as_ref().map(Scope::as_string),
+                    "run": k.run,
+                    "expires_at_ms": k.expires_ms,
+                    "suspended": s.is_some(),
+                    "reason": s.as_ref().map(|x| x.reason.clone()),
+                    "suspended_at_ms": s.as_ref().map(|x| x.at_ms),
+                })
+            })
+            .collect();
+        issued.sort_by(|a, b| {
+            a["key_id"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["key_id"].as_str().unwrap_or(""))
+        });
         json!({
             "frozen": frozen.is_some(),
             "frozen_at_ms": frozen.as_ref().map(|f| f.at_ms),
             "frozen_reason": frozen.as_ref().map(|f| f.reason.clone()),
             "suspended": suspended,
             "keys": keys,
+            "issued_keys": issued,
             "brakes": brake_state,
         })
     }
@@ -1154,9 +1221,7 @@ impl App {
                     .and_then(|cred| cred.split('/').next())
             });
         let token = bearer.or(api_key).or(sigv4_key)?;
-        self.gateway_keys
-            .get(&blake3::hash(token.trim().as_bytes()))
-            .cloned()
+        self.key_for(token)
     }
 }
 
@@ -1209,6 +1274,14 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/jackline/v1/admin/unfreeze",
             axum::routing::post(admin_unfreeze),
+        )
+        .route(
+            "/jackline/v1/admin/keys/issue",
+            axum::routing::post(admin_issue_key),
+        )
+        .route(
+            "/jackline/v1/admin/keys/{id}/revoke",
+            axum::routing::post(admin_revoke_key),
         )
         .route(
             "/jackline/v1/admin/keys/{id}/suspend",
@@ -1296,6 +1369,219 @@ async fn admin_reason(req: Request, default: &str) -> Result<String, Response> {
     Ok(reason)
 }
 
+/// `POST /jackline/v1/admin/keys/issue`: mint a short-lived scoped gateway key.
+/// The secret is returned once; the journal stores only its hash.
+async fn admin_issue_key(State(app): State<Arc<App>>, req: Request) -> Response {
+    let endpoint = Endpoint::Other;
+    let headers = req.headers().clone();
+    if let Err(resp) = app.admin_authorized(&headers) {
+        return resp;
+    }
+    if app.config.auth.disabled {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "auth_disabled",
+            "Jackline gateway: auth is disabled; issued keys are not needed.",
+            Value::Null,
+        );
+    }
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_key_request",
+                "Jackline gateway: key request body is too large.",
+                Value::Null,
+            )
+        }
+    };
+    let v: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            _ => return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_key_request",
+                "Jackline gateway: send a JSON object with optional scope, run and ttl_seconds.",
+                Value::Null,
+            ),
+        }
+    };
+    let scope = match v.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if text.trim().is_empty() => None,
+        Some(Value::String(text)) => match Scope::parse(text.trim()) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_scope",
+                    &format!("Jackline gateway: bad scope: {e}"),
+                    Value::Null,
+                )
+            }
+        },
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_scope",
+                "Jackline gateway: scope must be a string.",
+                Value::Null,
+            )
+        }
+    };
+    let run = match v.get("run") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if text.trim().is_empty() => None,
+        Some(Value::String(text)) => {
+            let text = text.trim().to_string();
+            if text.len() > 256 || text.chars().any(char::is_control) {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_run",
+                    "Jackline gateway: run must be at most 256 printable characters.",
+                    Value::Null,
+                );
+            }
+            Some(text)
+        }
+        Some(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_run",
+                "Jackline gateway: run must be a string.",
+                Value::Null,
+            )
+        }
+    };
+    const MAX_TTL_SECONDS: u64 = 7 * 24 * 3600;
+    let ttl = match v.get("ttl_seconds") {
+        None | Some(Value::Null) => 3600,
+        Some(n) => match n.as_u64() {
+            Some(t) if (1..=MAX_TTL_SECONDS).contains(&t) => t,
+            _ => {
+                return api_error(
+                    endpoint,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_ttl",
+                    &format!(
+                        "Jackline gateway: ttl_seconds must be between 1 and {MAX_TTL_SECONDS}."
+                    ),
+                    Value::Null,
+                )
+            }
+        },
+    };
+    let mut random = [0u8; 32];
+    if let Err(e) = getrandom::getrandom(&mut random) {
+        return api_error(
+            endpoint,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "random_unavailable",
+            &format!("Jackline gateway: can't generate a key: {e}"),
+            Value::Null,
+        );
+    }
+    let key = format!("gw-{}", hex::encode(random));
+    let hash = blake3::hash(key.as_bytes());
+    let key_id = key_id_for(&hash);
+    let now = now_ms();
+    let expires = now.saturating_add(ttl.saturating_mul(1000));
+    let scope_text = scope.as_ref().map(Scope::as_string);
+    if let Err(e) = app.journal.issue_key(
+        &key_id,
+        hash.to_hex().as_ref(),
+        scope_text.as_deref(),
+        run.as_deref(),
+        now,
+        expires,
+    ) {
+        return api_error(
+            endpoint,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: can't persist the issued key: {e}"),
+            Value::Null,
+        );
+    }
+    app.issued_keys.lock().expect("issued keys lock").insert(
+        hash,
+        KeyScope {
+            key_id: key_id.clone(),
+            scope,
+            run: run.clone(),
+            expires_ms: Some(expires),
+        },
+    );
+    app.metrics.count("admin_issue_key");
+    crate::json_response(json!({
+        "key": key,
+        "key_id": key_id,
+        "scope": scope_text,
+        "run": run,
+        "created_at_ms": now,
+        "expires_at_ms": expires,
+    }))
+    .into_response()
+}
+
+/// `POST /jackline/v1/admin/keys/{id}/revoke`: immediately revoke an issued key.
+async fn admin_revoke_key(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let endpoint = Endpoint::Other;
+    if let Err(resp) = app.admin_authorized(&headers) {
+        return resp;
+    }
+    let now = now_ms();
+    match app.journal.revoke_key(&id, now) {
+        Ok(true) => {
+            let mut issued = app.issued_keys.lock().expect("issued keys lock");
+            issued.retain(|_, v| v.key_id != id);
+            drop(issued);
+            app.metrics.count("admin_revoke_key");
+            crate::json_response(json!({"key_id": id, "revoked": true})).into_response()
+        }
+        Ok(false) => api_error(
+            endpoint,
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "unknown_key",
+            &format!("Jackline gateway: no active issued key has id {id}."),
+            Value::Null,
+        ),
+        Err(e) => api_error(
+            endpoint,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: can't revoke the key: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
 async fn admin_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if let Err(resp) = app.admin_authorized(&headers) {
         return resp;
@@ -1364,7 +1650,7 @@ async fn admin_suspend(
     if let Err(resp) = app.admin_authorized(&headers) {
         return resp;
     }
-    if !app.known_keys.iter().any(|k| k.key_id == id) {
+    if !app.known_keys.iter().any(|k| k.key_id == id) && !app.issued_key_known(&id) {
         return api_error(
             Endpoint::Other,
             StatusCode::NOT_FOUND,
