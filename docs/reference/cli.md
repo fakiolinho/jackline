@@ -359,14 +359,15 @@ See [Local devtools UI](../guides/devtools.md).
 ## `jackline eval`
 
 ```text
-jackline [--journal J] [--json] eval CASES [--agent MODULE:FUNCTION] [--judge MODULE:FUNCTION | --judge-model MODULE:MODEL [--rubric TEXT] [--judge-budget-usd N]] [--out REPORT.json] [--baseline REPORT.json]
+jackline [--journal J] [--json] eval CASES [--agent MODULE:FUNCTION] [--judge MODULE:FUNCTION | --judge-model MODULE:MODEL [--rubric TEXT] [--judge-budget-usd N]] [--out REPORT.json] [--baseline REPORT.json] [--calibrate ANNOTATIONS.jsonl]
 ```
 
 Runs labelled eval cases over a journal. Cases are JSON, JSONL, or an object
 with `cases`; see [Evals and regression runs](../guides/evals.md) for the case
 format and judges. `--out` writes the JSON report, and `--baseline` compares it
 with a previous experiment, reporting regressions and exiting 1 on a failure or
-regression.
+regression. `--calibrate` adds `judge_calibration` comparing the judge check
+with SME labels from annotations (`jl.evals.calibrate_judge`).
 
 ## `jackline online-evals`
 

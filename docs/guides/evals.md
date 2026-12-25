@@ -226,6 +226,37 @@ This is the first online guardrail slice: the local worker records quality
 signals and alerts without agent-side latency. Canary/shadow/A-B rollout gates,
 baseline dataset comparisons and distributed scale storage are follow-ups.
 
+## Judge calibration against SME labels
+
+An LLM judge is only a guardrail if its verdicts agree with human reviewers.
+`jl.evals.calibrate_judge` (and `jackline eval --calibrate ANNOTATIONS.jsonl`)
+compares the report's `judge` check on each case with SME annotations for the
+same `run_id`:
+
+```bash
+jackline --journal runs.db eval cases.json \
+  --judge-model myapp.models:cheap_judge --rubric "Pass when the answer is accurate." \
+  --calibrate runs.db.annotations.jsonl --json
+```
+
+```python
+report = jl.evals.run_eval(cases, journal="runs.db", judge=judge)
+calibration = jl.evals.calibrate_judge(report, "runs.db.annotations.jsonl")
+```
+
+The latest annotation per run is used; positive labels (`good`, `pass`,
+`passed`, `approved`, `correct`, `ok`) mean SME pass and negative labels
+(`bad`, `fail`, `failed`, `unsafe`, `incorrect`, `wrong`, `reject`,
+`rejected`) mean SME fail. Other labels and annotations without a judge check
+are counted as unlabeled and skipped, never guessed; `positive_labels` /
+`negative_labels` override the vocabularies. The result
+(`jackline-judge-calibration/1`) includes confusion counts (`tp`, `fp`, `tn`,
+`fn`), `accuracy`/`agreement`, `precision`, `recall`, `f1`, Cohen's `kappa`
+(`null` when undefined) and a `disagreements` list with case/run, judge reason
+and human label for review. When `--judge-model` is used, eval reports also
+record the judge `model`, `rubric` and `budget_usd` for experiment versioning;
+calibration is reporting only and does not change eval exit status.
+
 ## Datasets and workflow in DevTools
 
 Start `jackline ui --journal runs.db --dataset tests/eval/cases.json` to browse
