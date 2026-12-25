@@ -141,8 +141,10 @@ Immediate slices, in order:
 2. **SSO/OIDC admin authentication** (implemented): OIDC discovery/JWKS
    verification, group-to-role mapping and actor attribution. Still next:
    SCIM provisioning and mTLS/workload identity for service accounts.
-3. **Policy lifecycle**: signed/versioned TOML policy bundles, review and
-   approval, promotion, rollback, drift and pre-rollout simulation.
+3. **Policy lifecycle** (in progress): semantic policy versions, recorded
+   journal history, `policy load` audit entries and `policy check` drift gates
+   are implemented. Still next: signed bundles, review/approval workflow,
+   promotion/rollback and pre-rollout simulation.
 4. **Approval queue and integrations**: UI/API, Slack/Teams, quorum and
    escalation, full audit.
 5. **Compliance evidence pack**: SIEM/OTel audit export, S3/WORM archive,

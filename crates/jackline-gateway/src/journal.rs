@@ -203,6 +203,21 @@ pub struct AdminAuditRow {
     pub detail: Option<String>,
 }
 
+/// One recorded policy version in the journal's history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PolicyVersionRow {
+    pub id: i64,
+    pub version: String,
+    pub recorded_ms: u64,
+}
+
+/// The result of recording the gateway's policy version at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyVersionChange {
+    pub previous: Option<String>,
+    pub changed: bool,
+}
+
 /// An active upstream brake, persisted so a restart can still restore it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BrakeRow {
@@ -485,6 +500,11 @@ impl Journal {
                 action      TEXT    NOT NULL,
                 target      TEXT,
                 detail      TEXT
+             );
+             CREATE TABLE IF NOT EXISTS policy_versions (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                version     TEXT    NOT NULL,
+                recorded_ms INTEGER NOT NULL
              );",
         )?;
         conn.execute(
@@ -858,6 +878,65 @@ impl Journal {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Record a policy version at startup if it differs from the latest one.
+    /// Returns the previous version (if any) and whether a new row was added.
+    pub fn record_policy_version(&self, version: &str, at_ms: u64) -> Result<PolicyVersionChange> {
+        let mut conn = self.conn.lock().expect("journal lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT version FROM policy_versions ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if previous.as_deref() == Some(version) {
+            tx.commit()?;
+            return Ok(PolicyVersionChange {
+                previous,
+                changed: false,
+            });
+        }
+        tx.execute(
+            "INSERT INTO policy_versions (version, recorded_ms) VALUES (?1, ?2)",
+            params![version, at_ms.min(i64::MAX as u64) as i64],
+        )?;
+        tx.commit()?;
+        Ok(PolicyVersionChange {
+            previous,
+            changed: true,
+        })
+    }
+
+    /// Recorded policy versions, newest first.
+    pub fn policy_history(&self, limit: usize) -> Result<Vec<PolicyVersionRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, version, recorded_ms
+             FROM policy_versions ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(PolicyVersionRow {
+                id: r.get(0)?,
+                version: r.get(1)?,
+                recorded_ms: r.get::<_, i64>(2)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The latest recorded policy version, if the journal has one.
+    pub fn latest_policy_version(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("journal lock");
+        Ok(conn
+            .query_row(
+                "SELECT version FROM policy_versions ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     pub fn brake(&self, provider: &str, target: &str) -> Result<Option<BrakeRow>> {
