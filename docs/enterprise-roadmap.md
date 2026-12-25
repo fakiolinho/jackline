@@ -185,8 +185,9 @@ Immediate slices, in order:
    combines evals, calibration thresholds and library policy simulation as a
    turnkey CI/CD gate, and `jl.evals.compare_variants` /
    `rollout_gate` + `jackline rollout-gate` compare A/B prompt/model/policy
-   reports with regression, coverage and pass-rate gates. Still next: live
-   canary/shadow traffic splitting/router and experiment registry.
+   reports with regression, coverage and pass-rate gates; DevTools adds an
+   Online evals tab for online guardrail summaries and recent failures. Still
+   next: live canary/shadow traffic splitting/router and experiment registry.
 8. **Team annotation/eval workflow** (in progress): append-only annotations
    with status/assignee queues, review comments (`comment` + DevTools comment
    API), bulk workflow updates, reviewer adjudication (`adjudicate`),

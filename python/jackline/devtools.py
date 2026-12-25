@@ -390,6 +390,79 @@ def _eval_reports(evals: Any) -> list[dict[str, Any]]:
     return [report for _, report in reports]
 
 
+def _online_evals(online_evals: Any) -> dict[str, Any]:
+    if not online_evals:
+        return {"rules": [], "records": [], "total": 0, "files": []}
+    raw_values = [online_evals] if isinstance(online_evals, (str, Path)) else list(online_evals)
+    files: list[Path] = []
+    for raw in raw_values:
+        path = Path(raw)
+        if path.is_dir():
+            files.extend(sorted(path.glob("*.jsonl")))
+        elif path.is_file():
+            files.append(path)
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for file in files:
+        key = str(file.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            lines = file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(record, dict) and record.get("type") == "jackline.online_eval/1":
+                item = dict(record)
+                item["source"] = str(file)
+                records.append(item)
+    records.sort(key=lambda r: int(r.get("at_ms") or 0), reverse=True)
+    rules: dict[tuple[str, str], dict[str, Any]] = {}
+    for record in records:
+        rule_set = str(record.get("rule_set") or "")
+        rule_id = str(record.get("rule_id") or "?")
+        entry = rules.setdefault(
+            (rule_set, rule_id),
+            {
+                "rule_set": rule_set,
+                "rule_id": rule_id,
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "last_at_ms": 0,
+                "last_run_id": None,
+            },
+        )
+        entry["total"] += 1
+        if record.get("passed"):
+            entry["passed"] += 1
+        else:
+            entry["failed"] += 1
+        at_ms = int(record.get("at_ms") or 0)
+        if at_ms >= entry["last_at_ms"]:
+            entry["last_at_ms"] = at_ms
+            entry["last_run_id"] = record.get("run_id")
+    summaries = []
+    for entry in rules.values():
+        entry["pass_rate"] = round(entry["passed"] / entry["total"], 4) if entry["total"] else 0.0
+        summaries.append(entry)
+    summaries.sort(key=lambda e: (-e["failed"], e["rule_set"], e["rule_id"]))
+    return {
+        "rules": summaries,
+        "records": records[:200],
+        "total": len(records),
+        "files": [str(f) for f in files],
+    }
+
+
 def _datasets(datasets: Any) -> list[dict[str, Any]]:
     if not datasets:
         return []
@@ -425,6 +498,7 @@ def _handler(
     traces_path: str | Path | None,
     annotations_path: str | Path | None = None,
     evals: Any = None,
+    online_evals: Any = None,
     agent: Any = None,
     model: Any = None,
     playground_budget_usd: float | None = None,
@@ -775,6 +849,7 @@ def _handler(
                         "playground": agent is not None,
                         "journal": journal_path is not None,
                         "approvals": gateway_url is not None,
+                        "online_evals": bool(online_evals),
                     }
                 )
                 return
@@ -859,6 +934,9 @@ def _handler(
             if path == "/api/evals":
                 self._json({"reports": _eval_reports(evals)})
                 return
+            if path == "/api/online-evals":
+                self._json(_online_evals(online_evals))
+                return
             if path.startswith("/api/postmortem/"):
                 run_id = unquote(path.removeprefix("/api/postmortem/").strip("/"))
                 if journal_path is None:
@@ -903,6 +981,7 @@ def create_server(
     port: int = 8011,
     annotations: str | Path | None = None,
     evals: Any = None,
+    online_evals: Any = None,
     agent: Any = None,
     model: Any = None,
     playground_budget_usd: float | None = None,
@@ -921,6 +1000,7 @@ def create_server(
             traces,
             annotations,
             evals,
+            online_evals,
             agent,
             model,
             playground_budget_usd,
@@ -1105,6 +1185,7 @@ def start_devtools_server(
     reuse: bool = True,
     annotations: str | Path | None = None,
     evals: Any = None,
+    online_evals: Any = None,
     agent: Any = None,
     model: Any = None,
     agent_spec: str | None = None,
@@ -1131,6 +1212,10 @@ def start_devtools_server(
     dataset_paths = [
         str(Path(raw).resolve()) for raw in ([datasets] if isinstance(datasets, (str, Path)) else list(datasets or []))
     ]
+    online_eval_paths = [
+        str(Path(raw).resolve())
+        for raw in ([online_evals] if isinstance(online_evals, (str, Path)) else list(online_evals or []))
+    ]
     with _registry_lock():
         registry = _read_registry()
         active = _prune_servers(registry.get("servers", []))
@@ -1141,6 +1226,7 @@ def start_devtools_server(
                     and entry.get("host") == host
                     and entry.get("annotations", annotation_path) == annotation_path
                     and entry.get("evals", []) == eval_paths
+                    and entry.get("online_evals", []) == online_eval_paths
                     and entry.get("datasets", []) == dataset_paths
                     and entry.get("agent") == agent_spec
                     and entry.get("model") == model_spec
@@ -1165,6 +1251,7 @@ def start_devtools_server(
             port=chosen,
             annotations=annotation_path,
             evals=eval_paths,
+            online_evals=online_eval_paths,
             agent=agent,
             model=model,
             playground_budget_usd=playground_budget_usd,
@@ -1182,6 +1269,7 @@ def start_devtools_server(
             "traces": key[2],
             "annotations": annotation_path,
             "evals": eval_paths,
+            "online_evals": online_eval_paths,
             "datasets": dataset_paths,
             "agent": agent_spec,
             "model": model_spec,
@@ -1260,6 +1348,7 @@ def serve(
     project: str | None = None,
     annotations: str | Path | None = None,
     evals: Any = None,
+    online_evals: Any = None,
     agent: Any = None,
     model: Any = None,
     agent_spec: str | None = None,
@@ -1277,6 +1366,7 @@ def serve(
         project=project,
         annotations=annotations,
         evals=evals,
+        online_evals=online_evals,
         agent=agent,
         model=model,
         agent_spec=agent_spec,
@@ -1550,6 +1640,7 @@ pre { margin:0; padding:10px; background:#0a0f1a; border-radius:6px; overflow:au
   <button class="secondary" id="tabRuns">Journal runs</button>
   <button class="secondary" id="tabDialogue">Dialogue</button>
   <button class="secondary" id="tabEvals">Evals</button>
+  <button class="secondary" id="tabOnlineEvals">Online evals</button>
   <button class="secondary" id="tabDatasets">Datasets</button>
   <button class="secondary" id="tabApprovals">Approvals</button>
   <button class="secondary" id="tabCompare">Compare</button>
@@ -1571,6 +1662,7 @@ let selectedSpan = null;
 let runs = [];
 let evalReports = [];
 let selectedReport = null;
+let onlineEvalsData = {rules: [], records: [], total: 0};
 let datasets = [];
 let selectedDataset = null;
 let datasetReport = null;
@@ -1658,6 +1750,14 @@ async function refresh() {
     else $("content").innerHTML = `<div class="empty">No eval reports. Run <code>jackline eval cases.json --out report.json</code> and start <code>jackline ui --eval-report report.json</code>.</div>`;
     return;
   }
+  if (tab === "online-evals") {
+    onlineEvalsData = await getJSON("/api/online-evals");
+    const n = onlineEvalsData.total || 0;
+    $("mode").textContent = `${n} online eval${n === 1 ? "" : "s"}`;
+    renderSidebar();
+    renderOnlineEvals();
+    return;
+  }
   if (tab === "traces") {
     const data = await getJSON("/api/traces");
     traces = data.traces || [];
@@ -1728,6 +1828,15 @@ function renderSidebar() {
       <div class="meta"><span class="${r.failed?"badge-bad":"badge-ok"}">${r.passed}/${r.total} passed</span><span>${r.failed} failed</span></div>
     </div>`).join("");
     el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedReport = node.dataset.id; renderSidebar(); renderEvalReport(evalReports.find(r => r.path === selectedReport)); });
+    return;
+  }
+  if (tab === "online-evals") {
+    const visible = (onlineEvalsData.rules || []).filter(r => matchesSearch(r.rule_set, r.rule_id, r.last_run_id));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No online evals</div>`; return; }
+    el.innerHTML = visible.map(r => `<div class="item">
+      <div class="title">${esc((r.rule_set ? r.rule_set + " / " : "") + r.rule_id)}</div>
+      <div class="meta"><span class="${r.failed ? "badge-bad" : "badge-ok"}">${r.passed}/${r.total} passed</span><span>${r.failed} failed</span></div>
+    </div>`).join("");
     return;
   }
   if (tab === "traces") {
@@ -2122,6 +2231,30 @@ async function loadAnnotations(panelId, payload, query) {
   };
 }
 
+function renderOnlineEvals() {
+  const data = onlineEvalsData || {rules: [], records: [], total: 0};
+  const rules = data.rules || [];
+  if (!rules.length) {
+    $("content").innerHTML = `<div class="empty">No online eval results. Run <code>jackline online-evals --rules rules.json --out online.jsonl</code> and start <code>jackline ui --online-eval online.jsonl</code>.</div>`;
+    return;
+  }
+  const cards = rules.map(r => `<div class="card"><div class="card-head">
+      <span>${esc((r.rule_set ? r.rule_set + " / " : "") + r.rule_id)}</span>
+      <span class="pill ${r.failed ? "badge-bad" : "badge-ok"}">${r.passed}/${r.total} passed (${Math.round((r.pass_rate || 0) * 100)}%)</span>
+    </div><div class="spans"><div class="kv">failed ${r.failed} · last run ${esc(r.last_run_id || "—")} · ${fmtTime(r.last_at_ms)}</div></div></div>`).join("");
+  const rows = (data.records || []).slice(0, 50).map(rec => {
+    const failed = (rec.checks || []).filter(c => !c.passed).map(c => `${esc(c.name)}: ${esc(c.detail || "failed")}`).join(" · ");
+    return `<div style="padding:5px 0;border-bottom:1px solid var(--line)">
+      <span class="${rec.passed ? "badge-ok" : "badge-bad"}">${rec.passed ? "PASS" : "FAIL"}</span>
+      <b>${esc((rec.rule_set ? rec.rule_set + " / " : "") + rec.rule_id)}</b>
+      <span class="kv">${esc(rec.run_id || "")} · ${fmtTime(rec.at_ms)}</span>
+      ${rec.passed ? "" : `<div class="kv">${failed || "failed"}</div>`}
+    </div>`;
+  }).join("");
+  $("content").innerHTML = cards + `<div class="card"><div class="card-head"><span>Recent online evals (${(data.records || []).length})</span></div>
+    <div class="spans">${rows || '<div class="empty">No records</div>'}</div></div>`;
+}
+
 async function loadRun(runId) {
   const data = await getJSON(`/api/journal/runs/${encodeURIComponent(runId)}`);
   const entries = data.entries || [];
@@ -2192,6 +2325,7 @@ $("tabTraces").onclick = () => { tab = "traces"; selectedTrace = null; selectedS
 $("tabRuns").onclick = () => { tab = "runs"; selectedTrace = null; refresh(); };
 $("tabDialogue").onclick = () => { tab = "dialogue"; selectedDialogue = null; refresh(); };
 $("tabEvals").onclick = () => { tab = "evals"; selectedReport = null; refresh(); };
+$("tabOnlineEvals").onclick = () => { tab = "online-evals"; refresh(); };
 $("tabDatasets").onclick = () => { tab = "datasets"; selectedDataset = null; datasetReport = null; refresh(); };
 $("tabApprovals").onclick = () => { tab = "approvals"; selectedApproval = null; refresh(); };
 $("tabCompare").onclick = () => { tab = "compare"; refresh(); };
