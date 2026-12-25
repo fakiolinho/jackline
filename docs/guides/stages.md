@@ -81,7 +81,10 @@ jackline ui --journal /var/lib/jackline/journal.db --traces gateway-traces.jsonl
 
 The local DevTools server accepts `POST /v1/traces` OTLP JSON when started with
 `--traces`, so production gateway spans can appear in the same trace/dialogue
-UI while the gateway keeps exporting to Phoenix. Gateway journals are readable
+UI while the gateway keeps exporting to Phoenix. For out-of-band incident
+notifications, configure `[alerts] webhook_url` with the event names above;
+the gateway posts signed JSON metadata asynchronously on refusals, blocked
+tools, denied approvals, tripwires and PQ egress refusals. Gateway journals are readable
 by DevTools for run timelines, search, annotations and postmortem cards; the
 live toggle refreshes while a task runs. Delegated capabilities propagate
 labels and lineage through signed headers and a journal-backed sub-budget

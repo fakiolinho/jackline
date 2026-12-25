@@ -37,6 +37,50 @@ pub enum OnJournalError {
     Open,
 }
 
+/// Events delivered to the optional `[alerts]` webhook.
+pub const ALERT_EVENTS: &[&str] = &[
+    "call_refused",
+    "tool_blocked",
+    "approval_denied",
+    "tripwire",
+    "egress_refused",
+];
+
+/// The `[alerts]` section: best-effort outbound incident webhooks.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertsConfig {
+    /// Webhook URL receiving alert JSON events. Unset disables alerts.
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    /// Environment variable with an optional HMAC-SHA256 signing secret.
+    #[serde(default = "default_alerts_secret_env")]
+    pub webhook_secret_env: String,
+    #[serde(default = "default_alerts_timeout")]
+    pub timeout_seconds: u64,
+    /// Event names to deliver; empty/unset means all known events.
+    #[serde(default)]
+    pub events: Vec<String>,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        AlertsConfig {
+            webhook_url: None,
+            webhook_secret_env: default_alerts_secret_env(),
+            timeout_seconds: default_alerts_timeout(),
+            events: Vec::new(),
+        }
+    }
+}
+
+fn default_alerts_secret_env() -> String {
+    "JACKLINE_ALERT_SECRET".into()
+}
+fn default_alerts_timeout() -> u64 {
+    5
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
@@ -90,6 +134,8 @@ struct RawConfig {
     brakes: crate::brake::BrakesConfig,
     #[serde(default)]
     approvals: ApprovalsConfig,
+    #[serde(default)]
+    alerts: AlertsConfig,
     #[serde(default)]
     otel: OtelConfig,
     #[serde(default)]
@@ -729,6 +775,7 @@ pub struct Config {
     pub tripwires: TripwiresConfig,
     pub brakes: crate::brake::BrakesConfig,
     pub approvals: ApprovalsConfig,
+    pub alerts: AlertsConfig,
     pub otel: OtelConfig,
     pub delegation: Option<DelegationConfig>,
 }
@@ -859,6 +906,22 @@ impl Config {
         if raw.approvals.timeout_seconds == 0 {
             bail!("approvals.timeout_seconds must be at least 1");
         }
+        if let Some(url) = raw.alerts.webhook_url.as_deref() {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                bail!("alerts.webhook_url must start with http:// or https://");
+            }
+        }
+        if raw.alerts.timeout_seconds == 0 {
+            bail!("alerts.timeout_seconds must be at least 1");
+        }
+        for event in &raw.alerts.events {
+            if !ALERT_EVENTS.contains(&event.as_str()) {
+                bail!(
+                    "alerts.events entry {event:?} must be one of: {}",
+                    ALERT_EVENTS.join(", ")
+                );
+            }
+        }
         if let Some(url) = raw.otel.endpoint.as_deref() {
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 bail!("otel.endpoint must start with http:// or https://");
@@ -933,6 +996,7 @@ impl Config {
             },
             brakes: raw.brakes,
             approvals: raw.approvals,
+            alerts: raw.alerts,
             otel: raw.otel,
             delegation: raw.delegation,
         })

@@ -24,6 +24,7 @@ pub fn json_response<T: Serialize>(value: T) -> Response {
     }
 }
 
+pub mod alerts;
 pub mod approvals;
 pub mod brake;
 pub mod budget;

@@ -985,3 +985,49 @@ features (shell classification, argument constraints, receipts, egress
 allow-lists, context-label `no_flow`, daily/rate limits, output labels) are
 returned in `cfg.warnings` rather than silently ignored. `jl.Policy.load` and
 `jackline policy simulate --policy jackline.toml` also accept gateway TOML.
+
+
+## Incident alert webhooks
+
+Add an optional `[alerts]` webhook to push production incidents to Slack,
+PagerDuty, a ticketing bridge or an incident collector without blocking calls:
+
+```toml
+[alerts]
+webhook_url = "https://hooks.example.test/jackline"
+webhook_secret_env = "JACKLINE_ALERT_SECRET"   # optional HMAC-SHA256 signing
+timeout_seconds = 5
+events = ["call_refused", "tool_blocked", "approval_denied", "tripwire", "egress_refused"]
+```
+
+Events are delivered asynchronously (best effort; failures are logged and never
+change the gateway response) as JSON:
+
+```json
+{
+  "type": "jackline.alert",
+  "event": "call_refused",
+  "at_ms": 1798150534103,
+  "run_id": "support-42",
+  "scope": "platform/org:1/team:2",
+  "key_id": "0123456789abcdef",
+  "endpoint": "responses",
+  "model": "gpt-test",
+  "verdict": "refused_budget",
+  "status": 402,
+  "cost_micros": null,
+  "tool_verdict": null,
+  "tool_findings": null,
+  "note": "refused before reaching the provider",
+  "egress": null
+}
+```
+
+Supported event names: `call_refused` (any `refused_*` verdict), `tool_blocked`
+(`blocked_tool`/`blocked_flow`), `approval_denied` (denied/timed-out/error
+approval result), `tripwire` (unapproved model or burn-rate tripwire verdict)
+and `egress_refused` (`refused_not_pq`). An empty `events` list enables all.
+When the secret env var is set, the exact request body is signed with
+HMAC-SHA256 and sent in `x-jackline-signature: sha256=<hex>` so your receiver
+can verify it before paging. Alert payloads contain metadata only — never
+prompts or model/tool outputs.
