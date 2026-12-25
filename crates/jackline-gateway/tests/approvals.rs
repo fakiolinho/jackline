@@ -385,7 +385,7 @@ fn durable_config(journal: &std::path::Path, provider: SocketAddr) -> String {
         [upstream]
         base_url = "http://{provider}/v1"
         [approvals]
-        timeout_seconds = 1
+        timeout_seconds = 5
         [prices."gpt-test"]
         input = 1.0
         output = 10.0

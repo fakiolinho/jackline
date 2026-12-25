@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use jackline_gateway::journal::Erase;
 use jackline_gateway::redact::Redactor;
 use jackline_gateway::replay::{Replay, Source};
-use jackline_gateway::{audit, config::Config, evidence, journal::Journal, report, server};
+use jackline_gateway::{anchor, audit, config::Config, evidence, journal::Journal, report, server};
 
 #[derive(Parser)]
 #[command(
@@ -86,6 +86,11 @@ enum Command {
         /// The policy to describe (default: the one a request on this scope gets).
         #[arg(long)]
         policy: Option<String>,
+    },
+    /// External journal run-head anchors.
+    Anchor {
+        #[command(subcommand)]
+        command: AnchorCommand,
     },
     /// Audit evidence: policy versions and admin actions in a time window.
     Audit {
@@ -191,6 +196,36 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum AnchorCommand {
+    /// Export a signed manifest of every run head for off-host storage.
+    Export {
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        /// Environment variable (or *_FILE) with the HMAC anchor key.
+        #[arg(long, default_value = "JACKLINE_ANCHOR_KEY")]
+        key_env: String,
+        /// Write the anchor JSON to this file (default: stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify a journal against a stored anchor, detecting deleted/rewritten runs.
+    Verify {
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        anchor: PathBuf,
+        #[arg(long, default_value = "JACKLINE_ANCHOR_KEY")]
+        key_env: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum AuditCommand {
     /// Export policy versions and admin audit actions in a window, with
     /// journal verification. Exits 1 if the journal fails verification.
@@ -208,6 +243,9 @@ enum AuditCommand {
         /// JSON instead of text.
         #[arg(long)]
         json: bool,
+        /// One JSON event per line for SIEM ingestion.
+        #[arg(long, conflicts_with = "json")]
+        jsonl: bool,
     },
 }
 
@@ -770,6 +808,55 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Anchor { command } => match command {
+            AnchorCommand::Export {
+                journal,
+                config,
+                key_env,
+                out,
+            } => {
+                let path = journal_path(journal, &config)?;
+                let j = Journal::open_read_only(&path)?;
+                let secret = jackline_gateway::secrets::required(&key_env)?;
+                let doc = anchor::export(&j, &secret, server::now_ms())?;
+                let rendered = format!("{}\n", serde_json::to_string_pretty(&doc)?);
+                if let Some(out) = out {
+                    std::fs::write(&out, rendered)
+                        .with_context(|| format!("can't write {}", out.display()))?;
+                    eprintln!(
+                        "wrote anchor for {} runs to {}",
+                        doc["runs"].as_array().map(|a| a.len()).unwrap_or(0),
+                        out.display()
+                    );
+                } else {
+                    print!("{rendered}");
+                }
+                Ok(())
+            }
+            AnchorCommand::Verify {
+                journal,
+                config,
+                anchor: anchor_path,
+                key_env,
+                json,
+            } => {
+                let path = journal_path(journal, &config)?;
+                let j = Journal::open_read_only(&path)?;
+                let secret = jackline_gateway::secrets::required(&key_env)?;
+                let text = std::fs::read_to_string(&anchor_path)
+                    .with_context(|| format!("can't read {}", anchor_path.display()))?;
+                let report = anchor::verify(&j, &text, &secret, server::now_ms())?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", anchor::render_verify_text(&report));
+                }
+                if report["ok"].as_bool() != Some(true) {
+                    std::process::exit(1);
+                }
+                Ok(())
+            }
+        },
         Command::Audit {
             command:
                 AuditCommand::Export {
@@ -778,6 +865,7 @@ fn main() -> Result<()> {
                     from,
                     to,
                     json,
+                    jsonl,
                 },
         } => {
             let window = audit::Window {
@@ -787,7 +875,9 @@ fn main() -> Result<()> {
             let path = journal_path(journal, &config)?;
             let j = Journal::open_read_only(&path)?;
             let e = audit::build(&j, &window, server::now_ms())?;
-            if json {
+            if jsonl {
+                print!("{}", audit::render_jsonl(&e));
+            } else if json {
                 println!("{}", serde_json::to_string_pretty(&e)?);
             } else {
                 print!("{}", audit::render_text(&e));

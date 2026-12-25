@@ -352,7 +352,7 @@ Set the key when you create the journal. With a key set, a run without a signed 
 
 ### What verification does not detect
 
-- **A deleted run.** Removing all of a run's rows, its head included, removes it without trace. Copy run heads to storage the agent's host can't write (an audit log, a signed record) to detect that; anchoring heads outside the journal isn't built in.
+- **A deleted run.** Removing all of a run's rows, its head included, removes it without trace inside the journal. Export a signed anchor manifest off-host with `jackline-gateway anchor export` and verify with `jackline-gateway anchor verify` (see the [gateway guide](../guides/gateway.md#external-run-head-anchors)) to detect whole-run deletion.
 - **Without a key, a rewritten head.** Someone who can write the file can cut a run short and update its head to match, or rewrite the whole chain. The run then looks crashed (`jackline runs` shows `crashed or running`). The head alone stops accidental damage and naive edits; the key stops deliberate ones.
 - **Encryption.** Journals aren't encrypted: they hold prompts, tool arguments and results in plain text.
 
