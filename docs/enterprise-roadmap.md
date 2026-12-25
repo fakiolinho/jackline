@@ -186,10 +186,12 @@ Immediate slices, in order:
 8. **Team annotation/eval workflow** (in progress): append-only annotations
    with status/assignee queues, review comments (`comment` + DevTools comment
    API), bulk workflow updates, reviewer adjudication (`adjudicate`),
-   inter-annotator agreement (pairwise percent agreement + Cohen's kappa) and
-   annotation-to-eval promotion are implemented. Still next: shared multi-user
-   store, reviewer roles, dataset/experiment versioning and the incident →
-   eval → policy loop.
+   inter-annotator agreement (pairwise percent agreement + Cohen's kappa),
+   annotation-to-eval promotion and content-hash dataset versioning with
+   deterministic golden/holdout splits (`save_dataset`/`load_dataset`/
+   `split_dataset`, eval report dataset metadata) are implemented. Still next:
+   shared multi-user store, reviewer roles and the incident → eval → policy
+   loop.
 9. **Safe context/RAG governance and quarantined extraction**.
 
 ### Phase 3 — Enterprise operations at scale

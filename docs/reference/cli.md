@@ -367,7 +367,8 @@ with `cases`; see [Evals and regression runs](../guides/evals.md) for the case
 format and judges. `--out` writes the JSON report, and `--baseline` compares it
 with a previous experiment, reporting regressions and exiting 1 on a failure or
 regression. `--calibrate` adds `judge_calibration` comparing the judge check
-with SME labels from annotations (`jl.evals.calibrate_judge`).
+with SME labels from annotations (`jl.evals.calibrate_judge`). Reports include
+the loaded dataset's `name`, `version` and `content_sha256` under `dataset`.
 
 ## `jackline online-evals`
 

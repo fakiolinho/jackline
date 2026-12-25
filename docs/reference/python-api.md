@@ -469,6 +469,21 @@ kappa across binary SME labels (`jackline-annotation-agreement/1`). The DevTools
 API adds `POST /api/annotations/{id}/comment`, `POST /api/annotations/{id}/adjudicate`
 and `GET /api/annotations/agreement`.
 
+### `jl.evals.save_dataset` / `load_dataset` / `split_dataset`
+
+```python
+saved = jl.evals.save_dataset("cases.json", cases, name="support", version="2026-12")
+dataset = jl.evals.load_dataset("cases.json")   # verifies content_sha256
+split = jl.evals.split_dataset(cases, holdout=0.2, seed="golden")
+digest = jl.evals.dataset_digest(cases)
+```
+
+Writes/reads `jackline-eval-dataset/1` JSON with content-hash versioning and
+optional metadata; `load_dataset` rejects tampered hashes. `split_dataset`
+returns deterministic golden/holdout case lists with no overlap. CLI eval
+reports include the loaded dataset metadata under `dataset`. See
+[Dataset and experiment versioning](../guides/evals.md#dataset-and-experiment-versioning).
+
 ### `jl.evals.llm_judge`
 
 ```python

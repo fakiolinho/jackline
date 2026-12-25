@@ -257,6 +257,36 @@ and human label for review. When `--judge-model` is used, eval reports also
 record the judge `model`, `rubric` and `budget_usd` for experiment versioning;
 calibration is reporting only and does not change eval exit status.
 
+## Dataset and experiment versioning
+
+Eval datasets can carry content-hash versions and golden/holdout splits so an
+experiment is reproducible:
+
+```python
+cases = [...]  # list of eval cases
+jl.evals.save_dataset(
+    "datasets/support-v1.json", cases, name="support", version="2026-12",
+    metadata={"owner": "support-sme"},
+)
+dataset = jl.evals.load_dataset("datasets/support-v1.json")
+# dataset has type, name, version, created_at_ms, content_sha256, metadata, cases
+
+split = jl.evals.split_dataset(cases, holdout=0.2, seed="support-2026")
+jl.evals.save_dataset("datasets/support-golden.json", split["golden"], name="support-golden", version="1")
+jl.evals.save_dataset("datasets/support-holdout.json", split["holdout"], name="support-holdout", version="1")
+```
+
+`content_sha256` hashes canonical cases independently of case order; changing
+a case changes the hash. `load_dataset` refuses a dataset whose declared
+`content_sha256` no longer matches its cases, and a missing version falls back
+to `sha256:<first 16 hex>`. `split_dataset` assigns cases by
+`sha256("<seed>:<case id>")` so reruns are deterministic, with no overlap and
+full coverage; `golden` and `holdout` counts are reported. `jackline eval`
+reports the loaded dataset's `name`, `version` and `content_sha256` under
+`dataset` alongside `judge` metadata, making reports traceable to a dataset +
+rubric + judge experiment. Annotation promotion from `jackline annotations
+--promote` now emits the same versioned dataset envelope.
+
 ## Datasets and workflow in DevTools
 
 Start `jackline ui --journal runs.db --dataset tests/eval/cases.json` to browse
