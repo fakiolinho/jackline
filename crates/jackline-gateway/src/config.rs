@@ -412,6 +412,10 @@ pub struct OidcConfig {
     /// mapped value is authenticated but forbidden.
     #[serde(default)]
     pub role_map: BTreeMap<String, AdminRole>,
+    /// Map exact JWT `sub` values to admin roles for workload/service-account
+    /// tokens that carry no groups. The highest mapped role wins.
+    #[serde(default)]
+    pub subject_role_map: BTreeMap<String, AdminRole>,
 }
 
 /// The `[tripwires]` section: inline limits that suspend a key.
@@ -1213,11 +1217,18 @@ impl Config {
             if oidc.cache_seconds == 0 {
                 bail!("admin.oidc.cache_seconds must be at least 1");
             }
-            if oidc.role_map.is_empty() {
-                bail!("admin.oidc.role_map must map at least one group to a role");
+            if oidc.role_map.is_empty() && oidc.subject_role_map.is_empty() {
+                bail!("admin.oidc.role_map or subject_role_map must map at least one identity to a role");
             }
             if oidc.role_map.keys().any(|k| k.trim().is_empty()) {
                 bail!("admin.oidc.role_map keys must not be empty");
+            }
+            if oidc
+                .subject_role_map
+                .keys()
+                .any(|k| k.trim().is_empty() || k.chars().any(char::is_control))
+            {
+                bail!("admin.oidc.subject_role_map keys must be non-empty printable subjects");
             }
         }
         let burn_rate_micros_per_minute = raw
@@ -1739,6 +1750,19 @@ mod tests {
         assert_eq!(oidc.cache_seconds, 300);
         assert_eq!(oidc.role_map.get("admins"), Some(&AdminRole::Admin));
         assert_eq!(oidc.role_map.get("viewers"), Some(&AdminRole::Viewer));
+        let workload = Config::parse(&format!(
+            "{EXAMPLE}\n[admin.oidc]\nissuer = \"https://idp\"\naudience = \"a\"\njwks_url = \"https://idp/jwks\"\nsubject_role_map = {{ \"svc-approver\" = \"approver\" }}\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            workload
+                .admin
+                .oidc
+                .unwrap()
+                .subject_role_map
+                .get("svc-approver"),
+            Some(&AdminRole::Approver)
+        );
 
         assert!(Config::parse(&format!(
             "{EXAMPLE}\n[admin.oidc]\nissuer = \"ftp://idp\"\naudience = \"a\"\nrole_map = {{ \"g\" = \"viewer\" }}\n"

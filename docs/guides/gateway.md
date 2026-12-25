@@ -457,6 +457,8 @@ When `jwks_url` is omitted the gateway fetches `{issuer}/.well-known/openid-conf
 
 Signing keys are fetched and validated at startup (startup fails if the provider is unreachable or returns no usable keys), cached, and refreshed when the cache expires or an unknown `kid` arrives; if a refresh fails while a cached key still matches, the cached key is used and a warning is logged. Configured `[[admin.keys]]`/`key_env` static keys and OIDC can coexist. OIDC-authenticated actors are recorded in the audit log and cannot spoof `by` on approval decisions, like named static admin keys.
 
+**Service accounts / workload identity.** Add `subject_role_map = { "svc-approver" = "approver" }` to `[admin.oidc]` to map exact JWT `sub` values to admin roles for short-lived workload/service-account tokens that carry no groups (`role_map` and `subject_role_map` can be used together; the highest mapped role wins, and at least one map must be configured). This gives non-human services scoped admin identities without static keys. For mTLS at the edge, terminate client certificates in your ingress/reverse proxy and have it exchange the certificate for a short-lived OIDC token before forwarding to the gateway (never trust an unauthenticated client-cert header); or use OIDC workload federation. Automated SCIM user/group provisioning belongs to the future control plane.
+
 ```bash
 TOKEN=$(curl -s -X POST "$IDP_TOKEN_URL" -d grant_type=client_credentials ...)
 curl -s http://127.0.0.1:8080/jackline/v1/admin/status \

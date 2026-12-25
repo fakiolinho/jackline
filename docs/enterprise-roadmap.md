@@ -139,8 +139,10 @@ Immediate slices, in order:
    actor identity on approval decisions, audit entries for every admin action,
    and `GET /jackline/v1/admin/audit`.
 2. **SSO/OIDC admin authentication** (implemented): OIDC discovery/JWKS
-   verification, group-to-role mapping and actor attribution. Still next:
-   SCIM provisioning and mTLS/workload identity for service accounts.
+   verification, group-to-role mapping, exact-`sub` role mapping for
+   workload/service-account tokens and actor attribution. Still next: SCIM
+   provisioning and built-in mTLS ingress (use a proxy cert-to-token
+   exchange in the meantime).
 3. **Policy lifecycle** (in progress): semantic policy versions, recorded
    journal history, `policy load` audit entries, `policy check` drift gates,
    `policy diff` semantic review, Ed25519 signed policy bundles with fail-closed

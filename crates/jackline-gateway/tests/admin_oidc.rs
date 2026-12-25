@@ -116,6 +116,7 @@ async fn oidc_tokens_authenticate_admin_roles_and_record_actors() {
         audience = "jackline-admin"
         groups_claim = "groups"
         role_map = {{ "jl-admins" = "admin", "jl-operators" = "operator", "jl-approvers" = "approver", "jl-viewers" = "viewer" }}
+        subject_role_map = {{ "svc-approver" = "approver" }}
         [prices."gpt-test"]
         input = 1.0
         output = 10.0
@@ -171,6 +172,9 @@ async fn oidc_tokens_authenticate_admin_roles_and_record_actors() {
             None,
         ),
     );
+    let mut service_claims = claims(vec![], Some("svc@corp.example"), None);
+    service_claims["sub"] = json!("svc-approver");
+    let service = token(&key, &rng, "oidc-test", service_claims);
 
     let get = |path: &str, token: &str| {
         client
@@ -388,4 +392,20 @@ async fn oidc_tokens_authenticate_admin_roles_and_record_actors() {
         std::env::remove_var(name);
     }
     let _ = std::fs::remove_dir_all(&dir);
+    // A workload token with no groups maps by its exact subject.
+    let service_list = client
+        .get(format!("{base}/jackline/v1/admin/approvals"))
+        .bearer_auth(&service)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(service_list.status(), 200);
+    let service_freeze = client
+        .post(format!("{base}/jackline/v1/admin/freeze"))
+        .bearer_auth(&service)
+        .json(&json!({"reason": "should be forbidden"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(service_freeze.status(), 403);
 }

@@ -116,6 +116,7 @@ pub struct OidcVerifier {
     groups_claim: String,
     cache_seconds: u64,
     role_map: HashMap<String, AdminRole>,
+    subject_role_map: HashMap<String, AdminRole>,
     client: reqwest::Client,
     keys: RwLock<KeyCache>,
 }
@@ -142,6 +143,11 @@ impl OidcVerifier {
             cache_seconds: config.cache_seconds,
             role_map: config
                 .role_map
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            subject_role_map: config
+                .subject_role_map
                 .iter()
                 .map(|(k, v)| (k.clone(), *v))
                 .collect(),
@@ -285,12 +291,16 @@ impl OidcVerifier {
         if actor.len() > 256 || actor.chars().any(char::is_control) {
             return Err(OidcError::Invalid("JWT actor claim is invalid".into()));
         }
+        let mut role: Option<AdminRole> = obj
+            .get("sub")
+            .and_then(Value::as_str)
+            .and_then(|sub| self.subject_role_map.get(sub))
+            .copied();
         let groups: Vec<&str> = match obj.get(&self.groups_claim) {
             Some(Value::String(s)) => vec![s.as_str()],
             Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
         };
-        let mut role: Option<AdminRole> = None;
         for group in groups {
             if let Some(mapped) = self.role_map.get(group) {
                 role = Some(match role {
