@@ -348,6 +348,26 @@ fn approval_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
     })
 }
 
+fn admin_audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AdminAuditRow> {
+    Ok(AdminAuditRow {
+        id: r.get(0)?,
+        at_ms: r.get::<_, i64>(1)? as u64,
+        actor: r.get(2)?,
+        role: r.get(3)?,
+        action: r.get(4)?,
+        target: r.get(5)?,
+        detail: r.get(6)?,
+    })
+}
+
+fn policy_version_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PolicyVersionRow> {
+    Ok(PolicyVersionRow {
+        id: r.get(0)?,
+        version: r.get(1)?,
+        recorded_ms: r.get::<_, i64>(2)? as u64,
+    })
+}
+
 impl Journal {
     /// Open the journal; run heads are signed with `JACKLINE_JOURNAL_KEY` if it is set.
     pub fn open(path: &Path) -> Result<Self> {
@@ -866,17 +886,26 @@ impl Journal {
             "SELECT id, at_ms, actor, role, action, target, detail
              FROM admin_audit ORDER BY id DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
-            Ok(AdminAuditRow {
-                id: r.get(0)?,
-                at_ms: r.get::<_, i64>(1)? as u64,
-                actor: r.get(2)?,
-                role: r.get(3)?,
-                action: r.get(4)?,
-                target: r.get(5)?,
-                detail: r.get(6)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![limit as i64], admin_audit_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Admin audit entries in `[from_ms, to_ms)`, oldest first.
+    pub fn admin_audit_between(&self, from_ms: u64, to_ms: u64) -> Result<Vec<AdminAuditRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, at_ms, actor, role, action, target, detail
+             FROM admin_audit
+             WHERE at_ms >= ?1 AND at_ms < ?2
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                from_ms.min(i64::MAX as u64) as i64,
+                to_ms.min(i64::MAX as u64) as i64
+            ],
+            admin_audit_row,
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -917,13 +946,30 @@ impl Journal {
             "SELECT id, version, recorded_ms
              FROM policy_versions ORDER BY id DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
-            Ok(PolicyVersionRow {
-                id: r.get(0)?,
-                version: r.get(1)?,
-                recorded_ms: r.get::<_, i64>(2)? as u64,
-            })
-        })?;
+        let rows = stmt.query_map(params![limit as i64], policy_version_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Policy versions recorded in `[from_ms, to_ms)`, oldest first.
+    pub fn policy_history_between(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<PolicyVersionRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, version, recorded_ms
+             FROM policy_versions
+             WHERE recorded_ms >= ?1 AND recorded_ms < ?2
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                from_ms.min(i64::MAX as u64) as i64,
+                to_ms.min(i64::MAX as u64) as i64
+            ],
+            policy_version_row,
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 

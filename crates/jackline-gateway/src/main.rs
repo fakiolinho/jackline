@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use jackline_gateway::journal::Erase;
 use jackline_gateway::redact::Redactor;
 use jackline_gateway::replay::{Replay, Source};
-use jackline_gateway::{config::Config, evidence, journal::Journal, report, server};
+use jackline_gateway::{audit, config::Config, evidence, journal::Journal, report, server};
 
 #[derive(Parser)]
 #[command(
@@ -80,6 +80,11 @@ enum Command {
         /// The policy to describe (default: the one a request on this scope gets).
         #[arg(long)]
         policy: Option<String>,
+    },
+    /// Audit evidence: policy versions and admin actions in a time window.
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
     },
     /// Policy version, recorded history and drift check for a config.
     Policy {
@@ -176,6 +181,27 @@ enum Command {
         /// Environment variable holding the admin key.
         #[arg(long, global = true, default_value = "JACKLINE_ADMIN_KEY")]
         admin_key_env: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCommand {
+    /// Export policy versions and admin audit actions in a window, with
+    /// journal verification. Exits 1 if the journal fails verification.
+    Export {
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        /// Start of the window: 2026-11-01, 2026-11-01T09:30:00Z or epoch milliseconds.
+        #[arg(long)]
+        from: String,
+        /// End of the window, not included.
+        #[arg(long)]
+        to: String,
+        /// JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -632,6 +658,34 @@ fn main() -> Result<()> {
                 "{}",
                 jackline_gateway::describe::describe(&config, &scope, policy.as_deref())?
             );
+            Ok(())
+        }
+        Command::Audit {
+            command:
+                AuditCommand::Export {
+                    journal,
+                    config,
+                    from,
+                    to,
+                    json,
+                },
+        } => {
+            let window = audit::Window {
+                from_ms: evidence::parse_time(&from)?,
+                to_ms: evidence::parse_time(&to)?,
+            };
+            let path = journal_path(journal, &config)?;
+            let j = Journal::open_read_only(&path)?;
+            let e = audit::build(&j, &window, server::now_ms())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&e)?);
+            } else {
+                print!("{}", audit::render_text(&e));
+            }
+            if e["journal"]["intact"].as_bool() != Some(true) {
+                eprintln!("the journal failed verification; see the journal section");
+                std::process::exit(1);
+            }
             Ok(())
         }
         Command::Policy { command } => match command {

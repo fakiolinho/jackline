@@ -740,6 +740,19 @@ jackline-gateway policy check --config jackline.toml --journal gateway.db --json
 
 At startup the gateway records a new `policy_versions` row only when the version differs from the last one in that journal, logs it, and writes a `policy.load` entry to the admin audit log (`actor="gateway"`, `role="system"`, detail includes `previous=...`). `GET /jackline/v1/admin/status` includes `policy_version`; `GET /jackline/v1/admin/policy?limit=50` returns the current version plus recorded history (requires `viewer` or above). That gives reviewers a durable record of which policy version a gateway ran with and lets CI catch configuration drift before deployment. Signed bundles, review/promotion workflow and rollback are the next steps in the [enterprise roadmap](../enterprise-roadmap.md).
 
+## Audit evidence export
+
+For compliance and SIEM/WORM workflows, export the policy-version history and admin audit actions in a half-open time window together with journal verification:
+
+```bash
+jackline-gateway audit export --config jackline.toml \
+  --from 2026-12-01 --to 2027-01-01 --json > audit-evidence.json
+```
+
+`--from`/`--to` accept dates, UTC/offset times or epoch milliseconds like `evidence export`. The JSON contains `type = "jackline-audit-evidence/1"`, `version`, the window, `current_policy_version`, `journal` verification (`intact`, `problems`), `policy_versions` recorded in the window, `admin_audit` actions in the window (oldest first, with actor, role, action, target, detail) and counts. Without `--json` it prints a short text report. The command opens the journal read-only and exits 1 when journal verification finds a problem.
+
+Limits: `admin_audit` and `policy_versions` are gateway tables and aren't part of the call hash chain; the `journal` section verifies recorded calls, erasures and signed run heads. Pair this export with `JACKLINE_JOURNAL_KEY`, external anchoring and the journal's own retention/erasure rules for a full audit trail.
+
 ## Payloads, redaction and retention
 
 By default the journal keeps hashes of each prompt and output, never their text. Choose per scope:
