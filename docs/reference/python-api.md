@@ -457,7 +457,12 @@ rows = jl.annotations.all(path, run_id="r1", label="good")
 `jl.annotations.update(path, annotation_id, status="resolved", assignee="bob", note=..., actor="carol")`
 appends a workflow update; `jl.annotations.all(..., status=..., assignee=...)`
 materializes latest state and filters. Status values are `open`, `in_progress`
-and `resolved`.
+and `resolved`. `jl.annotations.bulk_update(path, [id1, id2], status="resolved", assignee="dana", actor="carol")`
+applies one workflow update to several annotations atomically, and
+`jl.annotations.comment(path, annotation_id, "Missing refund total", author="sme")`
+appends a threaded review comment; materialized annotations expose `comments`
+in creation order. The DevTools API adds
+`POST /api/annotations/{id}/comment` (`{"text": "...", "author": "..."}`).
 
 ### `jl.evals.llm_judge`
 

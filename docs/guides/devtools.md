@@ -269,8 +269,11 @@ jackline --journal runs.db annotations --status open --assignee alice
 ```
 
 DevTools annotation cards show the status/assignee and let you update them via
-`POST /api/annotations/{id}` (`{"status":"resolved","assignee":"bob"}`), and
-`GET /api/annotations` accepts `status` and `assignee` filters.
+`POST /api/annotations/{id}` (`{"status":"resolved","assignee":"bob"}`),
+`POST /api/annotations/{id}/comment` (`{"text":"needs a refund total","author":"sme"}`)
+and `GET /api/annotations` accepts `status` and `assignee` filters. CLI
+`--bulk-update ID...` moves several annotations together and `--comment ID --text`
+appends comments; materialized annotations include their `comments` list.
 
 ## Datasets and live eval runs
 

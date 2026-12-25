@@ -349,3 +349,119 @@ def test_annotation_workflow_updates_filters_cli_and_devtools_api(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_annotation_comments_and_bulk_updates(tmp_path):
+    path = tmp_path / "notes.jsonl"
+    first = jl.annotations.add(path, target="run", target_id="r1", label="bad", author="alice")
+    second = jl.annotations.add(path, target="run", target_id="r2", label="bad", author="bob")
+    cmt = jl.annotations.comment(path, first["id"], "Missing the refund total", author="sme")
+    assert (
+        cmt["id"].startswith("cmt-")
+        and cmt["annotation_id"] == first["id"]
+        and cmt["body"] == "Missing the refund total"
+    )
+    rows = {r["id"]: r for r in jl.annotations.all(path)}
+    assert rows[first["id"]]["comments"] == [
+        {
+            "id": cmt["id"],
+            "body": "Missing the refund total",
+            "author": "sme",
+            "created_at_ms": cmt["created_at_ms"],
+        }
+    ]
+    assert rows[second["id"]]["comments"] == []
+    try:
+        jl.annotations.comment(path, first["id"], "")
+        raise AssertionError("empty comment should fail")
+    except ValueError:
+        pass
+    try:
+        jl.annotations.comment(path, "ann-missing", "hi")
+        raise AssertionError("missing id should fail")
+    except ValueError:
+        pass
+
+    updated = jl.annotations.bulk_update(
+        path, [first["id"], second["id"], first["id"]], status="in_progress", assignee="dana", actor="carol"
+    )
+    assert [r["id"] for r in updated] == [first["id"], second["id"]]
+    assert all(r["status"] == "in_progress" and r["assignee"] == "dana" and r["updated_by"] == "carol" for r in updated)
+    assert [r["id"] for r in jl.annotations.all(path, assignee="dana")] == [first["id"], second["id"]]
+    assert jl.annotations.all(path, status="open") == []
+    try:
+        jl.annotations.bulk_update(path, [])
+        raise AssertionError("empty bulk update should fail")
+    except ValueError:
+        pass
+    try:
+        jl.annotations.bulk_update(path, [first["id"], "ann-missing"], status="resolved")
+        raise AssertionError("missing bulk id should fail")
+    except ValueError:
+        pass
+
+    # CLI comment and bulk update, then DevTools comment API.
+    db = tmp_path / "runs.db"
+    out = _cli(
+        "--journal",
+        str(db),
+        "--json",
+        "annotations",
+        "--annotations",
+        str(path),
+        "--comment",
+        first["id"],
+        "--text",
+        "CLI note",
+        "--actor",
+        "bob",
+        cwd=tmp_path,
+    )
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout)["body"] == "CLI note"
+    out = _cli(
+        "--journal",
+        str(db),
+        "--json",
+        "annotations",
+        "--annotations",
+        str(path),
+        "--bulk-update",
+        first["id"],
+        second["id"],
+        "--status",
+        "resolved",
+        "--assignee",
+        "erin",
+        "--actor",
+        "carol",
+        cwd=tmp_path,
+    )
+    assert out.returncode == 0, out.stderr
+    rows = json.loads(out.stdout)
+    assert len(rows) == 2 and all(r["status"] == "resolved" and r["assignee"] == "erin" for r in rows)
+
+    traces = tmp_path / "traces.jsonl"
+    traces.write_text("")
+    server = create_server(journal=db, traces=traces, annotations=path, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        req = Request(
+            f"{base}/api/annotations/{first['id']}/comment",
+            data=json.dumps({"text": "API note", "author": "ui"}).encode(),
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        created = json.loads(urlopen(req).read())
+        assert created["body"] == "API note" and created["author"] == "ui"
+        got = json.loads(urlopen(f"{base}/api/annotations?run_id=r1").read())
+        assert [c["body"] for c in got["annotations"][0]["comments"]] == [
+            "Missing the refund total",
+            "CLI note",
+            "API note",
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()

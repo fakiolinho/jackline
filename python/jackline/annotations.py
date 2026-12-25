@@ -20,7 +20,7 @@ from typing import Any
 _STATUSES = {"open", "in_progress", "resolved"}
 _UNSET = object()
 
-__all__ = ["add", "all", "default_path", "update"]
+__all__ = ["add", "all", "bulk_update", "comment", "default_path", "update"]
 
 
 def default_path(journal: str | Path | None = None) -> Path:
@@ -124,6 +124,94 @@ def update(
     return merged
 
 
+def _clean_comment(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("annotation comment must be a string")
+    value = value.strip()
+    if not value or len(value) > 2000 or any(ord(c) < 32 and c not in "\n\r\t" for c in value):
+        raise ValueError("annotation comment must be 1..2000 printable characters")
+    return value
+
+
+def comment(path: str | Path, annotation_id: str, body: str, *, author: str = "local") -> dict[str, Any]:
+    """Append a comment to an existing annotation (append-only)."""
+    text = _clean_comment(body)
+    current = {row["id"] for row in all(path)}
+    if annotation_id not in current:
+        raise ValueError(f"no annotation with id `{annotation_id}`")
+    record = {
+        "record": "annotation_comment",
+        "annotation_id": annotation_id,
+        "id": f"cmt-{uuid.uuid4().hex[:12]}",
+        "body": text,
+        "author": (author or "local").strip()[:128] or "local",
+        "created_at_ms": int(time.time() * 1000),
+    }
+    file = Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with _lock(file):
+        with file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return {
+        "id": record["id"],
+        "annotation_id": annotation_id,
+        "body": text,
+        "author": record["author"],
+        "created_at_ms": record["created_at_ms"],
+    }
+
+
+def bulk_update(
+    path: str | Path,
+    annotation_ids: list[str],
+    *,
+    status: Any = _UNSET,
+    assignee: Any = _UNSET,
+    note: Any = _UNSET,
+    actor: str = "local",
+) -> list[dict[str, Any]]:
+    """Append the same workflow update to several annotations atomically."""
+    if not annotation_ids:
+        raise ValueError("bulk update needs at least one annotation id")
+    if status is not _UNSET and status not in _STATUSES:
+        raise ValueError(f"annotation status must be one of: {', '.join(sorted(_STATUSES))}")
+    if assignee is not _UNSET:
+        assignee = _clean_assignee(assignee)
+    if note is not _UNSET:
+        if not isinstance(note, str):
+            raise ValueError("annotation note must be a string")
+        note = note.strip()[:2000]
+    if status is _UNSET and assignee is _UNSET and note is _UNSET:
+        raise ValueError("annotation update needs a status, assignee or note")
+    ids = list(dict.fromkeys(str(i) for i in annotation_ids))
+    current = {row["id"] for row in all(path)}
+    missing = [i for i in ids if i not in current]
+    if missing:
+        raise ValueError(f"no annotation with id `{missing[0]}`")
+    now = int(time.time() * 1000)
+    actor_name = (actor or "local").strip()[:128] or "local"
+    file = Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with _lock(file):
+        with file.open("a", encoding="utf-8") as fh:
+            for annotation_id in ids:
+                update_record: dict[str, Any] = {
+                    "record": "annotation_update",
+                    "annotation_id": annotation_id,
+                    "actor": actor_name,
+                    "updated_at_ms": now,
+                }
+                if status is not _UNSET:
+                    update_record["status"] = status
+                if assignee is not _UNSET:
+                    update_record["assignee"] = assignee
+                if note is not _UNSET:
+                    update_record["note"] = note
+                fh.write(json.dumps(update_record, ensure_ascii=False) + "\n")
+    materialized = {row["id"]: row for row in all(path)}
+    return [materialized[annotation_id] for annotation_id in ids]
+
+
 def add(
     path: str | Path,
     *,
@@ -203,11 +291,25 @@ def all(
             target["updated_at_ms"] = item.get("updated_at_ms")
             target["updated_by"] = item.get("actor")
             continue
+        if item.get("record") == "annotation_comment":
+            target = by_id.get(str(item.get("annotation_id") or ""))
+            if target is None:
+                continue
+            target.setdefault("comments", []).append(
+                {
+                    "id": item.get("id"),
+                    "body": item.get("body"),
+                    "author": item.get("author"),
+                    "created_at_ms": item.get("created_at_ms"),
+                }
+            )
+            continue
         if not item.get("id"):
             continue
         item = dict(item)
         item.setdefault("status", "open")
         item.setdefault("assignee", None)
+        item.setdefault("comments", [])
         by_id[str(item["id"])] = item
         order.append(str(item["id"]))
     out = []

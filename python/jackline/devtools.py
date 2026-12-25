@@ -698,7 +698,22 @@ def _handler(
                 return
             path = annotations_path or _annotations.default_path(journal_path)
             if parsed.path.startswith("/api/annotations/"):
-                ann_id = unquote(parsed.path.removeprefix("/api/annotations/").strip("/"))
+                suffix = parsed.path.removeprefix("/api/annotations/").strip("/")
+                if suffix.endswith("/comment"):
+                    ann_id = unquote(suffix.removesuffix("/comment").strip("/"))
+                    try:
+                        record = _annotations.comment(
+                            path,
+                            ann_id,
+                            body.get("text") if "text" in body else body.get("body"),
+                            author=body.get("author") or "local",
+                        )
+                    except ValueError as exc:
+                        self._json({"error": str(exc)}, 400)
+                        return
+                    self._json(record, 201)
+                    return
+                ann_id = unquote(suffix)
                 fields = {k: body[k] for k in ("status", "assignee", "note") if k in body}
                 if not fields:
                     self._json({"error": "update needs status, assignee or note"}, 400)
