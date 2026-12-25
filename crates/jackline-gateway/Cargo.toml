@@ -37,7 +37,7 @@ redis = { version = "1.8.3", default-features = false, features = ["tokio-comp",
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2"] }
 ring = "0.17.14"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 # `prefer-post-quantum`, which reqwest leaves off, makes upstream TLS offer
 # X25519MLKEM768 before X25519.
 rustls = { version = "0.23.47", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
