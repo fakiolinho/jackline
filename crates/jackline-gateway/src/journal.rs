@@ -191,6 +191,18 @@ pub struct IssuedKey {
     pub expires_ms: u64,
 }
 
+/// One authenticated admin action recorded for enterprise audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdminAuditRow {
+    pub id: i64,
+    pub at_ms: u64,
+    pub actor: String,
+    pub role: String,
+    pub action: String,
+    pub target: Option<String>,
+    pub detail: Option<String>,
+}
+
 /// An active upstream brake, persisted so a restart can still restore it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BrakeRow {
@@ -464,6 +476,15 @@ impl Journal {
                 created_ms  INTEGER NOT NULL,
                 expires_ms  INTEGER NOT NULL,
                 revoked_ms  INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS admin_audit (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                at_ms       INTEGER NOT NULL,
+                actor       TEXT    NOT NULL,
+                role        TEXT    NOT NULL,
+                action      TEXT    NOT NULL,
+                target      TEXT,
+                detail      TEXT
              );",
         )?;
         conn.execute(
@@ -790,6 +811,53 @@ impl Journal {
             params![at_ms.min(i64::MAX as u64) as i64, key_id],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Append one admin audit entry. Returns its row id.
+    pub fn record_admin_audit(
+        &self,
+        at_ms: u64,
+        actor: &str,
+        role: &str,
+        action: &str,
+        target: Option<&str>,
+        detail: Option<&str>,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute(
+            "INSERT INTO admin_audit (at_ms, actor, role, action, target, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                at_ms.min(i64::MAX as u64) as i64,
+                actor,
+                role,
+                action,
+                target,
+                detail
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Recent admin audit entries, newest first.
+    pub fn admin_audit(&self, limit: usize) -> Result<Vec<AdminAuditRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, at_ms, actor, role, action, target, detail
+             FROM admin_audit ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(AdminAuditRow {
+                id: r.get(0)?,
+                at_ms: r.get::<_, i64>(1)? as u64,
+                actor: r.get(2)?,
+                role: r.get(3)?,
+                action: r.get(4)?,
+                target: r.get(5)?,
+                detail: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn brake(&self, provider: &str, target: &str) -> Result<Option<BrakeRow>> {

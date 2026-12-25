@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use crate::budget::{BudgetStore, Budgets, Exceeded, Reservation};
 use crate::budget_postgres::PostgresBudgets;
 use crate::budget_redis::RedisBudgets;
-use crate::config::{Config, Mode, OnJournalError, PayloadMode, StoreKind};
+use crate::config::{AdminRole, Config, Mode, OnJournalError, PayloadMode, StoreKind};
 use crate::control::{ControlState, KeyInfo};
 use crate::egress::{Egress, EgressLayer, PqMode, Tls};
 use crate::estimate::{self, Endpoint, StreamWatcher};
@@ -81,8 +81,8 @@ pub struct App {
     issued_keys: Mutex<HashMap<blake3::Hash, KeyScope>>,
     /// The configured keys, without their secrets, for the admin status API.
     known_keys: Vec<KeyInfo>,
-    /// The admin key's hash, when the controls API is configured.
-    admin_key: Option<blake3::Hash>,
+    /// Named/legacy admin keys by hash, with their roles and actors.
+    admin_keys: HashMap<blake3::Hash, AdminIdentity>,
     /// The freeze, suspensions and recent spend of each gateway key.
     pub(crate) controls: ControlState,
     /// Optional provider-side brake hooks, with their admin keys loaded.
@@ -113,6 +113,47 @@ pub(crate) struct DelegationRuntime {
     pub ttl_seconds: u64,
     pub max_token_bytes: usize,
     pub receipt_ttl_seconds: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AdminIdentity {
+    actor: String,
+    role: AdminRole,
+    /// Named `[[admin.keys]]` identities cannot be overridden by a request's
+    /// `by` field; the legacy shared key keeps the old override behaviour.
+    fixed_actor: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdminCapability {
+    View,
+    Approve,
+    Operate,
+}
+
+impl AdminCapability {
+    fn label(self) -> &'static str {
+        match self {
+            AdminCapability::View => "view the admin API",
+            AdminCapability::Approve => "decide approvals",
+            AdminCapability::Operate => "operate gateway controls and keys",
+        }
+    }
+}
+
+impl AdminRole {
+    fn allows(self, capability: AdminCapability) -> bool {
+        match self {
+            AdminRole::Admin => true,
+            AdminRole::Viewer => matches!(capability, AdminCapability::View),
+            AdminRole::Approver => {
+                matches!(capability, AdminCapability::View | AdminCapability::Approve)
+            }
+            AdminRole::Operator => {
+                matches!(capability, AdminCapability::View | AdminCapability::Operate)
+            }
+        }
+    }
 }
 
 pub(crate) struct DelegationLedger {
@@ -417,6 +458,20 @@ fn key_id_for(hash: &blake3::Hash) -> String {
     hash.to_hex()[..16].to_string()
 }
 
+fn legacy_admin_map(key: &str) -> HashMap<blake3::Hash, AdminIdentity> {
+    let hash = blake3::hash(key.as_bytes());
+    let mut map = HashMap::new();
+    map.insert(
+        hash,
+        AdminIdentity {
+            actor: "admin".into(),
+            role: AdminRole::Admin,
+            fixed_actor: false,
+        },
+    );
+    map
+}
+
 /// What a gateway key stands for: nothing (any scope), or a scope and run.
 #[derive(Debug, Clone, Default)]
 pub struct KeyScope {
@@ -506,13 +561,38 @@ impl App {
             ),
             None => None,
         };
-        let admin_key = secrets::value(&config.admin.key_env)?.map(|k| blake3::hash(k.as_bytes()));
+        let mut admin_keys = HashMap::new();
+        if let Some(key) = secrets::value(&config.admin.key_env)? {
+            admin_keys.extend(legacy_admin_map(&key));
+        }
+        for ak in &config.admin.keys {
+            let key = secrets::required(&ak.env)
+                .with_context(|| format!("the admin key for role {} isn't set", ak.role))?;
+            let hash = blake3::hash(key.as_bytes());
+            let actor = match &ak.name {
+                Some(name) => name.trim().to_string(),
+                None => format!("admin-{}", key_id_for(&hash)),
+            };
+            if admin_keys
+                .insert(
+                    hash,
+                    AdminIdentity {
+                        actor,
+                        role: ak.role,
+                        fixed_actor: true,
+                    },
+                )
+                .is_some()
+            {
+                anyhow::bail!("the admin key in {} is configured more than once", ak.env);
+            }
+        }
         Self::build(
             config,
             upstream_key,
             anthropic_key,
             gateway_keys,
-            admin_key,
+            admin_keys,
             None,
         )
         .await
@@ -543,7 +623,7 @@ impl App {
             upstream_key.to_string(),
             anthropic_key.map(str::to_string),
             keys,
-            None,
+            HashMap::new(),
             None,
         )
         .await
@@ -575,7 +655,7 @@ impl App {
             upstream_key.to_string(),
             anthropic_key.map(str::to_string),
             keys,
-            Some(blake3::hash(admin_key.as_bytes())),
+            legacy_admin_map(admin_key),
             None,
         )
         .await
@@ -587,7 +667,7 @@ impl App {
         upstream_key: String,
         anthropic_key: Option<String>,
         gateway_keys: HashMap<blake3::Hash, KeyScope>,
-        admin_key: Option<blake3::Hash>,
+        admin_keys: HashMap<blake3::Hash, AdminIdentity>,
         delegation_secret: Option<String>,
     ) -> anyhow::Result<Arc<Self>> {
         // Load the tokenizers in the background, so the first call that
@@ -722,7 +802,7 @@ impl App {
             &config.approvals,
             brake_client.clone(),
             journal.clone(),
-            admin_key.is_some(),
+            !admin_keys.is_empty(),
         )?;
         let otel = crate::otel::exporter_from_config(&config.otel)?;
         let alerts = crate::alerts::AlertService::from_config(&config.alerts)?;
@@ -777,7 +857,7 @@ impl App {
             gateway_keys,
             issued_keys: Mutex::new(issued_keys),
             known_keys,
-            admin_key,
+            admin_keys,
             controls,
             brakes,
             brake_client,
@@ -902,10 +982,10 @@ impl App {
                 },
             );
         }
-        let admin = admin_key
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .map(|k| blake3::hash(k.as_bytes()));
+        let admin = match admin_key.map(str::trim).filter(|k| !k.is_empty()) {
+            Some(key) => legacy_admin_map(key),
+            None => HashMap::new(),
+        };
         Self::build(config, upstream_key.to_string(), None, map, admin, None).await
     }
 
@@ -935,7 +1015,7 @@ impl App {
             upstream_key.to_string(),
             None,
             map,
-            None,
+            HashMap::new(),
             Some(delegation_secret.to_string()),
         )
         .await
@@ -962,13 +1042,12 @@ impl App {
                 },
             );
         }
-        let admin = Some(blake3::hash(admin_key.as_bytes()));
         Self::build(
             config,
             upstream_key.to_string(),
             None,
             map,
-            admin,
+            legacy_admin_map(admin_key),
             Some(delegation_secret.to_string()),
         )
         .await
@@ -1138,17 +1217,17 @@ impl App {
         })
     }
 
-    fn admin_authorized(&self, headers: &HeaderMap) -> Result<(), Response> {
-        let Some(expected) = self.admin_key else {
+    fn admin_actor(&self, headers: &HeaderMap) -> Result<AdminIdentity, Response> {
+        if self.admin_keys.is_empty() {
             return Err(api_error(
                 Endpoint::Other,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "jackline_admin_disabled",
                 "admin_disabled",
-                "Jackline gateway: the admin API is disabled; set the admin key environment variable.",
+                "Jackline gateway: the admin API is disabled; set the admin key environment variable or configure [[admin.keys]].",
                 Value::Null,
             ));
-        };
+        }
         let direct = headers
             .get("x-jackline-admin-key")
             .and_then(|v| v.to_str().ok());
@@ -1157,8 +1236,11 @@ impl App {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
         let token = direct.or(bearer).map(str::trim);
-        if token.is_some_and(|t| blake3::hash(t.as_bytes()) == expected) {
-            Ok(())
+        if let Some(identity) = token
+            .map(|t| blake3::hash(t.as_bytes()))
+            .and_then(|hash| self.admin_keys.get(&hash).cloned())
+        {
+            Ok(identity)
         } else {
             Err(api_error(
                 Endpoint::Other,
@@ -1168,6 +1250,55 @@ impl App {
                 "Jackline gateway: missing or wrong admin key.",
                 Value::Null,
             ))
+        }
+    }
+
+    fn admin_authorized(
+        &self,
+        headers: &HeaderMap,
+        capability: AdminCapability,
+    ) -> Result<AdminIdentity, Response> {
+        let identity = self.admin_actor(headers)?;
+        if identity.role.allows(capability) {
+            Ok(identity)
+        } else {
+            Err(api_error(
+                Endpoint::Other,
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "admin_forbidden",
+                &format!(
+                    "Jackline gateway: admin role `{}` cannot {}.",
+                    identity.role,
+                    capability.label()
+                ),
+                Value::Null,
+            ))
+        }
+    }
+
+    fn record_admin_audit(
+        &self,
+        identity: &AdminIdentity,
+        action: &str,
+        target: Option<&str>,
+        detail: Option<&str>,
+        at_ms: u64,
+    ) {
+        if let Err(e) = self.journal.record_admin_audit(
+            at_ms,
+            &identity.actor,
+            identity.role.as_str(),
+            action,
+            target,
+            detail,
+        ) {
+            tracing::error!(
+                actor = %identity.actor,
+                action,
+                error = %e,
+                "recording an admin audit entry failed"
+            );
         }
     }
 
@@ -1250,6 +1381,7 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/jackline/v1/budget", get(budget_left))
         .route("/jackline/v1/admin/status", get(admin_status))
+        .route("/jackline/v1/admin/audit", get(admin_audit))
         .route(
             "/jackline/v1/admin/freeze",
             axum::routing::post(admin_freeze),
@@ -1357,9 +1489,10 @@ async fn admin_reason(req: Request, default: &str) -> Result<String, Response> {
 async fn admin_issue_key(State(app): State<Arc<App>>, req: Request) -> Response {
     let endpoint = Endpoint::Other;
     let headers = req.headers().clone();
-    if let Err(resp) = app.admin_authorized(&headers) {
-        return resp;
-    }
+    let identity = match app.admin_authorized(&headers, AdminCapability::Operate) {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
     if app.config.auth.disabled {
         return api_error(
             endpoint,
@@ -1516,6 +1649,17 @@ async fn admin_issue_key(State(app): State<Arc<App>>, req: Request) -> Response 
         },
     );
     app.metrics.count("admin_issue_key");
+    app.record_admin_audit(
+        &identity,
+        "key.issue",
+        Some(&key_id),
+        Some(&format!(
+            "scope={} run={} expires_at_ms={expires}",
+            scope_text.as_deref().unwrap_or("*"),
+            run.as_deref().unwrap_or("*")
+        )),
+        now,
+    );
     crate::json_response(json!({
         "key": key,
         "key_id": key_id,
@@ -1534,9 +1678,10 @@ async fn admin_revoke_key(
     headers: HeaderMap,
 ) -> Response {
     let endpoint = Endpoint::Other;
-    if let Err(resp) = app.admin_authorized(&headers) {
-        return resp;
-    }
+    let identity = match app.admin_authorized(&headers, AdminCapability::Operate) {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
     let now = now_ms();
     match app.journal.revoke_key(&id, now) {
         Ok(true) => {
@@ -1544,6 +1689,7 @@ async fn admin_revoke_key(
             issued.retain(|_, v| v.key_id != id);
             drop(issued);
             app.metrics.count("admin_revoke_key");
+            app.record_admin_audit(&identity, "key.revoke", Some(&id), None, now);
             crate::json_response(json!({"key_id": id, "revoked": true})).into_response()
         }
         Ok(false) => api_error(
@@ -1566,17 +1712,47 @@ async fn admin_revoke_key(
 }
 
 async fn admin_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = app.admin_authorized(&headers) {
+    if let Err(resp) = app.admin_authorized(&headers, AdminCapability::View) {
         return resp;
     }
     crate::json_response(app.status_json()).into_response()
 }
 
-async fn admin_freeze(State(app): State<Arc<App>>, req: Request) -> Response {
-    let headers = req.headers().clone();
-    if let Err(resp) = app.admin_authorized(&headers) {
+fn audit_limit(query: &std::collections::HashMap<String, String>) -> usize {
+    query
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 500)
+}
+
+async fn admin_audit(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = app.admin_authorized(&headers, AdminCapability::View) {
         return resp;
     }
+    match app.journal.admin_audit(audit_limit(&query)) {
+        Ok(entries) => crate::json_response(json!({"entries": entries})).into_response(),
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_freeze(State(app): State<Arc<App>>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let identity = match app.admin_authorized(&headers, AdminCapability::Operate) {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
     let reason = match admin_reason(req, "emergency kill switch").await {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -1585,6 +1761,13 @@ async fn admin_freeze(State(app): State<Arc<App>>, req: Request) -> Response {
     match app.freeze_gateway(&reason, now) {
         Ok(_) => {
             app.metrics.count("admin_freeze");
+            app.record_admin_audit(
+                &identity,
+                "gateway.freeze",
+                Some("gateway"),
+                Some(&reason),
+                now,
+            );
             let outcomes = app.trip_freeze_brakes(now).await;
             let mut status = app.status_json();
             status["brake_results"] = json!(outcomes);
@@ -1602,12 +1785,20 @@ async fn admin_freeze(State(app): State<Arc<App>>, req: Request) -> Response {
 }
 
 async fn admin_unfreeze(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = app.admin_authorized(&headers) {
-        return resp;
-    }
+    let identity = match app.admin_authorized(&headers, AdminCapability::Operate) {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
     match app.unfreeze_gateway() {
         Ok(_) => {
             app.metrics.count("admin_unfreeze");
+            app.record_admin_audit(
+                &identity,
+                "gateway.unfreeze",
+                Some("gateway"),
+                None,
+                now_ms(),
+            );
             let outcomes = app.restore_freeze_brakes().await;
             let mut status = app.status_json();
             status["brake_results"] = json!(outcomes);
@@ -1630,9 +1821,10 @@ async fn admin_suspend(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    if let Err(resp) = app.admin_authorized(&headers) {
-        return resp;
-    }
+    let identity = match app.admin_authorized(&headers, AdminCapability::Operate) {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
     if !app.known_keys.iter().any(|k| k.key_id == id) && !app.issued_key_known(&id) {
         return api_error(
             Endpoint::Other,
@@ -1651,6 +1843,7 @@ async fn admin_suspend(
     match app.suspend_key(&id, &reason, now) {
         Ok(_) => {
             app.metrics.count("admin_suspend");
+            app.record_admin_audit(&identity, "key.suspend", Some(&id), Some(&reason), now);
             let outcomes = app.trip_key_brakes(&id, now).await;
             let mut status = app.status_json();
             status["brake_results"] = json!(outcomes);
@@ -1672,12 +1865,14 @@ async fn admin_resume(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = app.admin_authorized(&headers) {
-        return resp;
-    }
+    let identity = match app.admin_authorized(&headers, AdminCapability::Operate) {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
     match app.resume_key(&id) {
         Ok(_) => {
             app.metrics.count("admin_resume");
+            app.record_admin_audit(&identity, "key.resume", Some(&id), None, now_ms());
             let outcomes = app.restore_key_brakes(&id).await;
             let mut status = app.status_json();
             status["brake_results"] = json!(outcomes);
@@ -1695,7 +1890,7 @@ async fn admin_resume(
 }
 
 async fn admin_approvals(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = app.admin_authorized(&headers) {
+    if let Err(resp) = app.admin_authorized(&headers, AdminCapability::View) {
         return resp;
     }
     let now = now_ms();
@@ -1719,6 +1914,7 @@ async fn admin_approvals(State(app): State<Arc<App>>, headers: HeaderMap) -> Res
 async fn admin_decision_body(
     req: Request,
     default_reason: &str,
+    identity: &AdminIdentity,
 ) -> Result<(String, String), Response> {
     let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
         Ok(b) => b,
@@ -1749,13 +1945,26 @@ async fn admin_decision_body(
                 )),
             }
         };
-    let by = v
+    let provided_by = v
         .get("by")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("admin")
-        .to_string();
+        .filter(|s| !s.is_empty());
+    let by = if identity.fixed_actor {
+        if provided_by.is_some_and(|by| by != identity.actor) {
+            return Err(api_error(
+                Endpoint::Other,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_decision",
+                "Jackline gateway: by must match the authenticated admin identity.",
+                Value::Null,
+            ));
+        }
+        identity.actor.clone()
+    } else {
+        provided_by.unwrap_or("admin").to_string()
+    };
     let reason = v
         .get("reason")
         .and_then(Value::as_str)
@@ -1783,15 +1992,16 @@ async fn admin_approval_decision(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    if let Err(resp) = app.admin_authorized(&headers) {
-        return resp;
-    }
+    let identity = match app.admin_authorized(&headers, AdminCapability::Approve) {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
     let default_reason = if status == "approved" {
         "approved by admin"
     } else {
         "denied by admin"
     };
-    let (by, reason) = match admin_decision_body(req, default_reason).await {
+    let (by, reason) = match admin_decision_body(req, default_reason, &identity).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -1807,6 +2017,17 @@ async fn admin_approval_decision(
             } else {
                 "admin_deny"
             });
+            app.record_admin_audit(
+                &identity,
+                if status == "approved" {
+                    "approval.approve"
+                } else {
+                    "approval.deny"
+                },
+                Some(&id),
+                Some(&format!("by={by} reason={reason}")),
+                now,
+            );
             crate::json_response(row).into_response()
         }
         Ok(None) => api_error(
@@ -2489,9 +2710,10 @@ async fn complete_delegation(
 async fn admin_issue_receipt(State(app): State<Arc<App>>, req: Request) -> Response {
     let endpoint = Endpoint::Other;
     let headers = req.headers().clone();
-    if let Err(resp) = app.admin_authorized(&headers) {
-        return resp;
-    }
+    let identity = match app.admin_authorized(&headers, AdminCapability::Operate) {
+        Ok(identity) => identity,
+        Err(resp) => return resp,
+    };
     let Some(runtime) = app.delegation.clone() else {
         return api_error(
             endpoint,
@@ -2638,6 +2860,9 @@ async fn admin_issue_receipt(State(app): State<Arc<App>>, req: Request) -> Respo
         completed_at_ms: now,
         expires_at_ms: now.saturating_add(ttl_seconds.saturating_mul(1000)),
     };
+    let audit_id = receipt.id.clone();
+    let audit_tool = receipt.tool.clone();
+    let audit_run = receipt.run_id.clone();
     let wire = match crate::federation::sign_receipt(&runtime.secret, &receipt) {
         Ok(w) => w,
         Err(e) => {
@@ -2651,6 +2876,13 @@ async fn admin_issue_receipt(State(app): State<Arc<App>>, req: Request) -> Respo
             )
         }
     };
+    app.record_admin_audit(
+        &identity,
+        "receipt.issue",
+        Some(&audit_id),
+        Some(&format!("tool={audit_tool} run_id={audit_run}")),
+        now,
+    );
     crate::json_response(json!({
         "token": wire,
         "id": receipt.id,

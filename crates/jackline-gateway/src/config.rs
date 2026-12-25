@@ -232,20 +232,70 @@ fn default_receipt_ttl() -> u64 {
     86_400
 }
 
+/// One named admin key from `[[admin.keys]]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminKeyConfig {
+    /// The environment variable (or `*_FILE` secret) holding the key.
+    pub env: String,
+    /// Role checked by the admin API.
+    pub role: AdminRole,
+    /// Actor recorded in the audit log and used for approval decisions.
+    /// Defaults to `admin-<key id>`.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// The operations an admin key may perform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminRole {
+    /// Read status, pending/recent approvals and the audit log.
+    Viewer,
+    /// Viewer plus approve or deny pending approvals.
+    Approver,
+    /// Viewer plus freeze/unfreeze, suspend/resume, issue/revoke keys and
+    /// sign completion receipts. Cannot decide approvals.
+    Operator,
+    /// Everything, including approval decisions.
+    Admin,
+}
+
+impl AdminRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AdminRole::Viewer => "viewer",
+            AdminRole::Approver => "approver",
+            AdminRole::Operator => "operator",
+            AdminRole::Admin => "admin",
+        }
+    }
+}
+
+impl std::fmt::Display for AdminRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The `[admin]` section: authentication for the controls API.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
-    /// The environment variable holding the admin key. Without it the
-    /// controls API is disabled; the gateway still runs.
+    /// The environment variable holding the legacy super-admin key. Without
+    /// any admin key the controls API is disabled; the gateway still runs.
     #[serde(default = "default_admin_key_env")]
     pub key_env: String,
+    /// Named admin keys with least-privilege roles.
+    #[serde(default)]
+    pub keys: Vec<AdminKeyConfig>,
 }
 
 impl Default for AdminConfig {
     fn default() -> Self {
         AdminConfig {
             key_env: default_admin_key_env(),
+            keys: Vec::new(),
         }
     }
 }
@@ -944,6 +994,24 @@ impl Config {
                 bail!("delegation.receipt_ttl_seconds must be at least 1");
             }
         }
+        let mut admin_names = std::collections::HashSet::new();
+        for key in &raw.admin.keys {
+            if key.env.trim().is_empty() {
+                bail!("admin.keys[].env must not be empty");
+            }
+            if let Some(name) = &key.name {
+                let name = name.trim();
+                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+                    bail!(
+                        "admin.keys[].name must be 1-128 printable characters (for {})",
+                        key.env
+                    );
+                }
+                if !admin_names.insert(name.to_string()) {
+                    bail!("admin.keys[].name {name:?} is used more than once");
+                }
+            }
+        }
         let burn_rate_micros_per_minute = raw
             .tripwires
             .burn_rate_usd_per_minute
@@ -1273,5 +1341,33 @@ mod tests {
         ))
         .is_err());
         assert!(Config::parse(&format!("{EXAMPLE}\n[tripwires]\nwindow_seconds = 0\n")).is_err());
+        assert!(empty.admin.keys.is_empty());
+    }
+
+    #[test]
+    fn parses_admin_roles_and_rejects_bad_admin_keys() {
+        let c = Config::parse(&format!(
+            "{EXAMPLE}\n[admin]\n[[admin.keys]]\nenv = \"ALICE_KEY\"\nrole = \"viewer\"\nname = \"alice\"\n[[admin.keys]]\nenv = \"BOB_KEY\"\nrole = \"approver\"\n"
+        ))
+        .unwrap();
+        assert_eq!(c.admin.keys.len(), 2);
+        assert_eq!(c.admin.keys[0].role, AdminRole::Viewer);
+        assert_eq!(c.admin.keys[0].name.as_deref(), Some("alice"));
+        assert_eq!(c.admin.keys[1].role, AdminRole::Approver);
+        assert_eq!(c.admin.keys[1].name, None);
+        assert_eq!(AdminRole::Operator.to_string(), "operator");
+
+        assert!(Config::parse(&format!(
+            "{EXAMPLE}\n[admin]\n[[admin.keys]]\nenv = \"K\"\nrole = \"root\"\n"
+        ))
+        .is_err());
+        assert!(Config::parse(&format!(
+            "{EXAMPLE}\n[admin]\n[[admin.keys]]\nenv = \"\"\nrole = \"viewer\"\n"
+        ))
+        .is_err());
+        assert!(Config::parse(&format!(
+            "{EXAMPLE}\n[admin]\n[[admin.keys]]\nenv = \"K1\"\nrole = \"viewer\"\nname = \"same\"\n[[admin.keys]]\nenv = \"K2\"\nrole = \"operator\"\nname = \"same\"\n"
+        ))
+        .is_err());
     }
 }
