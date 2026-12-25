@@ -368,3 +368,75 @@ async def test_eval_cli_calibrates_judge_against_sme_annotations(tmp_path):
     assert cal["confusion"] == {"tp": 1, "fp": 1, "tn": 0, "fn": 0}
     assert cal["accuracy"] == 0.5 and cal["kappa"] == 0.0
     assert [d["id"] for d in cal["disagreements"]] == ["blocked"]
+
+
+def test_dataset_versioning_hashing_and_golden_holdout_splits(tmp_path):
+    cases = [{"id": f"case-{i}", "run_id": f"run-{i}", "expect": {"status": "completed"}} for i in range(5)]
+    path = tmp_path / "support.json"
+    saved = jl.evals.save_dataset(path, cases, name="support", version="2026-12", metadata={"owner": "sme"})
+    assert saved["type"] == "jackline-eval-dataset/1"
+    assert saved["name"] == "support" and saved["version"] == "2026-12"
+    assert len(saved["content_sha256"]) == 64
+    assert saved["metadata"] == {"owner": "sme"}
+    loaded = jl.evals.load_dataset(path)
+    assert loaded["name"] == "support" and loaded["version"] == "2026-12"
+    assert loaded["content_sha256"] == saved["content_sha256"]
+    assert loaded["metadata"] == {"owner": "sme"}
+    assert jl.evals.dataset_digest(cases) == saved["content_sha256"]
+    # Hashing is insensitive to case order but changes when case content changes.
+    assert jl.evals.dataset_digest(list(reversed(cases))) == saved["content_sha256"]
+    changed = json.loads(json.dumps(cases))
+    changed[0]["expect"]["status"] = "failed"
+    assert jl.evals.dataset_digest(changed) != saved["content_sha256"]
+
+    # Auto version label and content-hash tamper detection.
+    auto_path = tmp_path / "auto.json"
+    auto = jl.evals.save_dataset(auto_path, cases)
+    assert auto["version"] == f"sha256:{auto['content_sha256'][:16]}"
+    tampered = json.loads(auto_path.read_text())
+    tampered["cases"][0]["expect"]["max_effects"] = 1
+    auto_path.write_text(json.dumps(tampered))
+    try:
+        jl.evals.load_dataset(auto_path)
+        raise AssertionError("tampered dataset hash should fail")
+    except ValueError as exc:
+        assert "content_sha256" in str(exc)
+
+    # Deterministic golden/holdout split with no overlap and full coverage.
+    split = jl.evals.split_dataset(cases, holdout=0.4, seed="v1")
+    assert split["type"] == "jackline-eval-split/1"
+    assert split["counts"] == {"golden": 3, "holdout": 2}
+    assert split["content_sha256"] == saved["content_sha256"]
+    ids_golden = [c["id"] for c in split["golden"]]
+    ids_holdout = [c["id"] for c in split["holdout"]]
+    assert set(ids_golden) | set(ids_holdout) == {c["id"] for c in cases}
+    assert not set(ids_golden) & set(ids_holdout)
+    assert jl.evals.split_dataset(cases, holdout=0.4, seed="v1") == split
+    for bad in (0, 1, -0.1, 1.5):
+        try:
+            jl.evals.split_dataset(cases, holdout=bad)
+            raise AssertionError("bad holdout fraction should fail")
+        except ValueError:
+            pass
+    try:
+        jl.evals.split_dataset([{"id": "x", "run_id": "r"}, {"id": "x", "run_id": "r2"}])
+        raise AssertionError("duplicate ids should fail")
+    except ValueError:
+        pass
+
+
+async def test_eval_cli_records_versioned_dataset_metadata(tmp_path):
+    db = tmp_path / "runs.db"
+    await _record(db)
+    path = tmp_path / "smoke.json"
+    cases = [{"id": "good", "run_id": "good-run", "expect": {"status": "completed"}}]
+    saved = jl.evals.save_dataset(path, cases, name="smoke", version="1.0")
+    res = _cli("--journal", str(db), "--json", "eval", str(path), cwd=tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    report = json.loads(res.stdout)
+    assert report["passed"] == 1
+    assert report["dataset"] == {
+        "name": "smoke",
+        "version": "1.0",
+        "content_sha256": saved["content_sha256"],
+    }

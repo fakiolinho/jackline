@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import threading
@@ -19,10 +20,14 @@ __all__ = [
     "calibrate_judge",
     "cases_from_annotations",
     "compare_reports",
+    "dataset_digest",
     "evaluate_case",
     "llm_judge",
     "load_cases",
+    "load_dataset",
     "run_eval",
+    "save_dataset",
+    "split_dataset",
 ]
 
 
@@ -54,6 +59,152 @@ def load_cases(path: str | Path) -> tuple[str, list[dict[str, Any]]]:
         if not case.get("id"):
             case["id"] = str(case["run_id"])
     return name, cases
+
+
+def _canonical_cases(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        cases,
+        key=lambda c: (
+            str(c.get("id") or c.get("run_id") or ""),
+            json.dumps(c, sort_keys=True, ensure_ascii=False, default=str),
+        ),
+    )
+
+
+def dataset_digest(cases: list[dict[str, Any]]) -> str:
+    """Content hash of an eval dataset, independent of case ordering."""
+    if not isinstance(cases, list) or not all(isinstance(c, dict) for c in cases):
+        raise ValueError("eval dataset cases must be a list of objects")
+    encoded = json.dumps(
+        _canonical_cases(cases), sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def save_dataset(
+    path: str | Path,
+    cases: list[dict[str, Any]],
+    *,
+    name: str | None = None,
+    version: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write a versioned eval dataset with a content hash.
+
+    ``version`` labels the experiment/dataset (for example ``"2026-12"``); when
+    omitted it defaults to ``sha256:<first 16 hex>`` of the canonical cases.
+    """
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("eval dataset needs a non-empty list of cases")
+    normalized = []
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict) or not case.get("run_id"):
+            raise ValueError(f"dataset case {index} needs a run_id")
+        item = dict(case)
+        item.setdefault("id", str(item["run_id"]))
+        normalized.append(item)
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValueError("dataset metadata must be an object")
+    if version is not None:
+        if not isinstance(version, str) or not version.strip():
+            raise ValueError("dataset version must be a non-empty string")
+        version = version.strip()
+    digest = dataset_digest(normalized)
+    chosen_version = version or f"sha256:{digest[:16]}"
+    dataset: dict[str, Any] = {
+        "type": "jackline-eval-dataset/1",
+        "name": (name or Path(path).stem).strip() or Path(path).stem,
+        "version": chosen_version,
+        "content_sha256": digest,
+        "created_at_ms": int(time.time() * 1000),
+        "cases": normalized,
+    }
+    if metadata:
+        dataset["metadata"] = metadata
+    file = Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps(dataset, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
+    return dataset
+
+
+def load_dataset(path: str | Path) -> dict[str, Any]:
+    """Load an eval dataset and verify its declared content hash when present."""
+    file = Path(path)
+    parsed: Any = None
+    try:
+        parsed = json.loads(file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        parsed = None
+    name, cases = load_cases(file)
+    digest = dataset_digest(cases)
+    declared = parsed.get("content_sha256") if isinstance(parsed, dict) else None
+    if declared is not None:
+        if not isinstance(declared, str) or declared != digest:
+            raise ValueError(f"dataset `{file}` content_sha256 does not match its cases")
+    version = parsed.get("version") if isinstance(parsed, dict) else None
+    if not isinstance(version, str) or not version.strip():
+        version = f"sha256:{digest[:16]}"
+    dataset: dict[str, Any] = {
+        "type": (
+            parsed.get("type")
+            if isinstance(parsed, dict) and isinstance(parsed.get("type"), str)
+            else "jackline-eval-dataset/1"
+        ),
+        "name": name,
+        "version": version,
+        "content_sha256": digest,
+        "cases": cases,
+    }
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("created_at_ms"), int):
+            dataset["created_at_ms"] = parsed["created_at_ms"]
+        if isinstance(parsed.get("metadata"), dict):
+            dataset["metadata"] = parsed["metadata"]
+    return dataset
+
+
+def split_dataset(
+    cases: list[dict[str, Any]],
+    *,
+    holdout: float = 0.2,
+    seed: str = "golden",
+) -> dict[str, Any]:
+    """Deterministically split cases into golden and holdout sets by case id."""
+    if isinstance(holdout, bool) or not isinstance(holdout, (int, float)) or not 0.0 < float(holdout) < 1.0:
+        raise ValueError("holdout must be between 0 and 1")
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("split needs a non-empty list of cases")
+    prepared = []
+    seen: set[str] = set()
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict):
+            raise ValueError(f"case {index} must be an object")
+        case_id = str(case.get("id") or case.get("run_id") or "")
+        if not case_id:
+            raise ValueError(f"case {index} needs an id or run_id")
+        if case_id in seen:
+            raise ValueError(f"duplicate case id `{case_id}`")
+        seen.add(case_id)
+        prepared.append((case_id, case))
+    ordered = sorted(
+        prepared,
+        key=lambda item: (
+            hashlib.sha256(f"{seed}:{item[0]}".encode()).hexdigest(),
+            item[0],
+        ),
+    )
+    holdout_count = min(len(ordered), round(len(ordered) * float(holdout)))
+    holdout_cases = [case for _, case in ordered[:holdout_count]]
+    golden_cases = [case for _, case in ordered[holdout_count:]]
+    return {
+        "type": "jackline-eval-split/1",
+        "seed": str(seed),
+        "holdout_fraction": float(holdout),
+        "counts": {"golden": len(golden_cases), "holdout": len(holdout_cases)},
+        "content_sha256": dataset_digest(cases),
+        "golden": golden_cases,
+        "holdout": holdout_cases,
+    }
 
 
 def _run_snapshot(run_id: str, journal: Any) -> dict[str, Any]:
@@ -584,8 +735,13 @@ def cases_from_annotations(
                 },
             }
         )
+    digest = dataset_digest(cases)
     return {
+        "type": "jackline-eval-dataset/1",
         "name": name or file.stem,
+        "version": f"sha256:{digest[:16]}",
+        "content_sha256": digest,
+        "created_at_ms": int(time.time() * 1000),
         "cases": cases,
         "promoted": len(cases),
         "skipped": skipped,

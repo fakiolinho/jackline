@@ -670,7 +670,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
     from . import evals
 
     try:
-        name, cases = evals.load_cases(args.cases)
+        dataset = evals.load_dataset(args.cases)
+        name, cases = dataset["name"], dataset["cases"]
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise _UsageError(f"can't read eval cases `{args.cases}`: {exc}") from None
     agent = _load_agent(args.agent) if args.agent else None
@@ -687,6 +688,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         judge_budget = Budget(usd=args.judge_budget_usd) if args.judge_budget_usd is not None else None
         judge = evals.llm_judge(model, args.rubric or "", budget=judge_budget)
     report = evals.run_eval(cases, journal=args.journal, agent=agent, judge=judge, name=name)
+    report["dataset"] = {k: dataset[k] for k in ("name", "version", "content_sha256")}
     if args.baseline:
         try:
             baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
