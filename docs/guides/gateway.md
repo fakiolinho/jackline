@@ -654,6 +654,7 @@ args.amount = { at_most = 100, required = true }
 webhook_url = "http://127.0.0.1:18999/approve"
 webhook_secret_env = "JACKLINE_APPROVAL_SECRET"   # optional HMAC-SHA256 signing secret
 timeout_seconds = 60                               # timeout = deny (fail closed)
+required_approvals = 1                             # distinct authenticated approvers (quorum)
 ```
 
 When the policy fires, the gateway sends `POST webhook_url` with JSON:
@@ -686,6 +687,8 @@ jackline-gateway approvals deny <id> --reason "not on the vendor list"
 ```
 
 The same endpoints are `GET /jackline/v1/admin/approvals` and `POST /jackline/v1/admin/approvals/{id}/{approve,deny}` with the admin key (`{"by": "...", "reason": "..."}`). Admin decisions are journaled and unblock a waiting stream immediately; if the gateway restarted, the retried request consumes the approved decision.
+
+**Quorum approvals.** Set `[approvals] required_approvals = 2` (or more) to require that many distinct authenticated approvers before an exact call is released. Approvals by named `[[admin.keys]]`/OIDC actors are recorded in the journal's `approval_votes` table; a repeated vote from the same actor is idempotent and does not count twice, and any `deny` still denies immediately. A partial approval returns `200` with `"status": "pending"`, `votes` and `remaining_approvals`; reaching the quorum sets `status` to `approved` with `by` listing the approvers and `votes` included. Partial votes are audited as `approval.vote`; the final decision is `approval.approve`/`approval.deny`. Quorum needs distinct authenticated actors, so use named admin keys or OIDC (the legacy shared admin key counts as one actor).
 
 The decision and requester details are journaled in `tool_detail` (`approval.status`, `by`, `reason`, `digest`), and the report/tool verdict is `ok` when approved, `blocked_flow` when denied or timed out. Shadow mode never calls the webhook or admin API; it records `would_block_flow`.
 

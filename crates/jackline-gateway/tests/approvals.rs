@@ -619,3 +619,153 @@ async fn pending_approval_posts_approval_requested_alert_metadata_only() {
     std::env::remove_var(&secret_env);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn quorum_approval_requires_distinct_authenticated_approvers() {
+    let tag = format!("{}-{}", std::process::id(), server::now_ms());
+    let provider = spawn(Router::new().fallback(fake_provider)).await;
+    let dir = std::env::temp_dir().join(format!("jlgw-quorum-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = dir.join("journal.db");
+    let provider_env = format!("JLTEST_QUORUM_PROVIDER_{tag}");
+    let legacy_env = format!("JLTEST_QUORUM_LEGACY_{tag}");
+    let alice_env = format!("JLTEST_QUORUM_ALICE_{tag}");
+    let bob_env = format!("JLTEST_QUORUM_BOB_{tag}");
+    std::env::set_var(&provider_env, "sk-test");
+    std::env::remove_var(&legacy_env);
+    std::env::set_var(&alice_env, "alice-secret");
+    std::env::set_var(&bob_env, "bob-secret");
+    let text = format!(
+        r#"
+        mode = "enforce"
+        journal = "{}"
+        default_max_output_tokens = 100
+        {POLICY}
+        [auth]
+        disabled = true
+        [upstream]
+        base_url = "http://{provider}/v1"
+        api_key_env = "{provider_env}"
+        [approvals]
+        timeout_seconds = 5
+        required_approvals = 2
+        [admin]
+        key_env = "{legacy_env}"
+        [[admin.keys]]
+        env = "{alice_env}"
+        role = "approver"
+        name = "alice"
+        [[admin.keys]]
+        env = "{bob_env}"
+        role = "approver"
+        name = "bob"
+        [prices."gpt-test"]
+        input = 1.0
+        output = 10.0
+        "#,
+        journal.display(),
+    );
+    let app = App::new(Config::parse(&text).unwrap()).await.unwrap();
+    let gateway = spawn(server::router(app)).await;
+    let base = format!("http://{gateway}");
+    let request_task = tokio::spawn({
+        let base = base.clone();
+        async move {
+            let response = reqwest::Client::new()
+                .post(format!("{base}/v1/responses"))
+                .header("authorization", format!("Bearer {KEY}"))
+                .header("x-jackline-scope", "agents/shop")
+                .header("x-jackline-run", "run-quorum")
+                .json(&request(false, true))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            (status, response.text().await.unwrap())
+        }
+    });
+    let mut pending_id = None;
+    for _ in 0..200 {
+        if let Ok((pending, _)) = Journal::open_read_only(&journal)
+            .unwrap()
+            .list_approvals(server::now_ms(), 10)
+        {
+            if let Some(row) = pending.first() {
+                pending_id = Some(row.id.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let id = pending_id.expect("pending approval should be journaled");
+    let client = reqwest::Client::new();
+    let approve = |actor: &'static str, key: &'static str, reason: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        let id = id.clone();
+        async move {
+            let response = client
+                .post(format!("{base}/jackline/v1/admin/approvals/{id}/approve"))
+                .bearer_auth(key)
+                .json(&json!({"by": actor, "reason": reason}))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let value: Value = response.json().await.unwrap();
+            (status, value)
+        }
+    };
+    // First distinct approver: still pending, one vote recorded.
+    let (status, first) = approve("alice", "alice-secret", "first check").await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["status"], "pending");
+    assert_eq!(first["remaining_approvals"], 1);
+    assert_eq!(first["votes"].as_array().unwrap().len(), 1);
+    assert_eq!(first["votes"][0]["actor"], "alice");
+    // Duplicate vote from the same actor is idempotent and does not count twice.
+    let (status, duplicate) = approve("alice", "alice-secret", "first check").await;
+    assert_eq!(status, 200, "{duplicate}");
+    assert_eq!(duplicate["status"], "pending");
+    assert_eq!(duplicate["remaining_approvals"], 1);
+    assert_eq!(duplicate["votes"].as_array().unwrap().len(), 1);
+    // Second distinct approver reaches quorum and releases the exact call.
+    let (status, second) = approve("bob", "bob-secret", "second check").await;
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(second["status"], "approved");
+    assert_eq!(second["votes"].as_array().unwrap().len(), 2);
+    let by = second["by"].as_str().unwrap();
+    assert!(by.contains("alice") && by.contains("bob"), "{by}");
+    let (status, body) = request_task.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""type":"function_call""#), "{body}");
+    let (_, recent) = Journal::open_read_only(&journal)
+        .unwrap()
+        .list_approvals(server::now_ms(), 10)
+        .unwrap();
+    let row = recent.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(row.status, "approved");
+    assert!(row.consumed_ms.is_some(), "{row:?}");
+    // Audit trail records the partial vote and the final approval decision.
+    let audit: Value = client
+        .get(format!("{base}/jackline/v1/admin/audit?limit=100"))
+        .bearer_auth("alice-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let actions = audit["entries"].as_array().unwrap();
+    assert!(actions
+        .iter()
+        .any(|e| e["action"] == "approval.vote" && e["actor"] == "alice"));
+    assert!(actions
+        .iter()
+        .any(|e| e["action"] == "approval.approve" && e["actor"] == "bob"));
+    for name in [provider_env, alice_env, bob_env] {
+        std::env::remove_var(name);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

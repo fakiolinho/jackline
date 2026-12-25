@@ -25,7 +25,7 @@ use crate::config::{AdminRole, Config, Mode, OnJournalError, PayloadMode, StoreK
 use crate::control::{ControlState, KeyInfo};
 use crate::egress::{Egress, EgressLayer, PqMode, Tls};
 use crate::estimate::{self, Endpoint, StreamWatcher};
-use crate::journal::{Finish, Frozen, Journal, Start, Suspension};
+use crate::journal::{ApprovalDecision, Finish, Frozen, Journal, Start, Suspension};
 use crate::metrics::Metrics;
 use crate::oidc::{OidcError, OidcVerifier};
 use crate::redact::Redactor;
@@ -2123,11 +2123,17 @@ async fn admin_approval_decision(
     };
     let now = now_ms();
     let _ = app.journal.expire_pending_approvals(now);
-    match app
-        .journal
-        .decide_approval(&id, status, &by, Some(&reason), now)
-    {
-        Ok(Some(row)) => {
+    let required = app.config.approvals.required_approvals;
+    match app.journal.decide_approval_quorum(
+        &id,
+        status,
+        &identity.actor,
+        &by,
+        Some(&reason),
+        now,
+        required,
+    ) {
+        Ok(ApprovalDecision::Decided(row)) => {
             app.metrics.count(if status == "approved" {
                 "admin_approve"
             } else {
@@ -2144,9 +2150,36 @@ async fn admin_approval_decision(
                 Some(&format!("by={by} reason={reason}")),
                 now,
             );
-            crate::json_response(row).into_response()
+            let votes = app.journal.approval_votes(&id).unwrap_or_default();
+            let mut value = serde_json::to_value(&row).unwrap_or(Value::Null);
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("votes".into(), serde_json::json!(votes));
+            }
+            crate::json_response(value).into_response()
         }
-        Ok(None) => api_error(
+        Ok(ApprovalDecision::Pending {
+            row,
+            votes,
+            remaining,
+        }) => {
+            app.metrics.count("admin_approval_vote");
+            app.record_admin_audit(
+                &identity,
+                "approval.vote",
+                Some(&id),
+                Some(&format!(
+                    "by={by} reason={reason} remaining_approvals={remaining}"
+                )),
+                now,
+            );
+            let mut value = serde_json::to_value(&row).unwrap_or(Value::Null);
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("votes".into(), serde_json::json!(votes));
+                obj.insert("remaining_approvals".into(), serde_json::json!(remaining));
+            }
+            crate::json_response(value).into_response()
+        }
+        Ok(ApprovalDecision::NotFound) => api_error(
             Endpoint::Other,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
