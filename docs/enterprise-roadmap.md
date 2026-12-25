@@ -215,14 +215,46 @@ Immediate slices, in order:
 
 ## Open-source and commercial split
 
-Keep open source: kernel, gateway, native TOML policy engine, journal, local
-DevTools, Python/TypeScript libraries, CLI and core eval/annotation tooling.
+**The core is MIT-licensed and complete for one individual developer or solo
+operator on a single project/gateway, and every capability shipped in this
+repository today stays open source.** An individual experimenting, building an
+agent or running a single-operator production setup should not need an account,
+seat, sales call or commercial service. Team and organisation collaboration is
+the commercial boundary. That includes
+the kernel, gateway, native TOML policy engine, journal, Python/TypeScript
+libraries, CLI, local DevTools and embedded drawer, approvals (exact-call,
+quorum, escalation, Slack and admin APIs), admin RBAC/OIDC/workload roles and
+audit log, policy versions/diff/signed bundles/simulation/promotion gates,
+anchors/audit export/control maps/OTel audit stream/legal hold, online evals,
+judge calibration, rollout gates, incident review loop, annotations/comments/
+adjudication/agreement, versioned datasets, quarantined extraction (W6),
+framework recipes and `jackline init`/`jackline dev`. We do not later move
+these behind a commercial licence or remove them from the MIT packages.
 
-Enterprise control plane (commercial): SSO/SCIM/RBAC and multi-team
-workspaces; policy registry, approvals, promotion and drift; compliance
-evidence packs, SIEM/WORM export and retention/legal hold; hosted or
-self-hosted multi-tenant traces/evals and online eval guardrails; approval/SME
-integrations; support, SLA and certifications.
+**The commercial product is for teams and organisations: a separate, additive
+control plane and enterprise service**, not a feature-gated version of the
+library:
+
+- multi-team/multi-tenant workspaces, org → team → project → environment
+  administration, SCIM provisioning, reviewer/approver roles and shared
+  multi-user annotation/eval queues;
+- a central fleet policy registry: cross-gateway promotion/approval/canary
+  orchestration, experiment registry, drift dashboards and enterprise audit
+  reporting;
+- managed/long-term SIEM/OTel audit streams, S3/WORM archive integration,
+  retention/legal-hold orchestration across fleets and packaged compliance
+  evidence;
+- enterprise connectors (Jira/ServiceNow/Teams/PagerDuty interactive workflows,
+  dynamic secret-manager rotation) and hosted or self-hosted scale storage,
+  HA/Helm/operator deployment;
+- support/SLA, training, deployment/security-review assistance and
+  certification/audit support.
+
+New commercial code lives in separate services/packages (or a separate
+repository) and consumes the same open inputs and formats: TOML policy
+configs, SQLite journals, JSONL eval/audit exports and OTLP/OpenInference
+traces. The open-source project stays fully usable and self-hostable without
+the commercial service.
 
 ## What not to build
 
