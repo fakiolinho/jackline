@@ -161,6 +161,32 @@ enum Command {
         #[arg(long, global = true, default_value = "JACKLINE_ADMIN_KEY")]
         admin_key_env: String,
     },
+    /// Mint or revoke short-lived scoped gateway keys (task credentials).
+    Keys {
+        #[command(subcommand)]
+        command: KeysCommand,
+        /// The running gateway's base URL.
+        #[arg(long, global = true, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Environment variable holding the admin key.
+        #[arg(long, global = true, default_value = "JACKLINE_ADMIN_KEY")]
+        admin_key_env: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeysCommand {
+    /// Issue a short-lived key bound to an optional scope/run.
+    Issue {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long, default_value_t = 3600)]
+        ttl_seconds: u64,
+    },
+    /// Revoke an issued key immediately.
+    Revoke { key_id: String },
 }
 
 #[derive(Subcommand)]
@@ -516,6 +542,33 @@ fn main() -> Result<()> {
                 KillCommand::Status => (
                     reqwest::Method::GET,
                     "/jackline/v1/admin/status".to_string(),
+                    None,
+                ),
+            };
+            admin_call(&url, &admin_key_env, method, &path, body)
+        }
+        Command::Keys {
+            command,
+            url,
+            admin_key_env,
+        } => {
+            let (method, path, body) = match command {
+                KeysCommand::Issue {
+                    scope,
+                    run,
+                    ttl_seconds,
+                } => (
+                    reqwest::Method::POST,
+                    "/jackline/v1/admin/keys/issue".to_string(),
+                    Some(serde_json::json!({
+                        "scope": scope,
+                        "run": run,
+                        "ttl_seconds": ttl_seconds
+                    })),
+                ),
+                KeysCommand::Revoke { key_id } => (
+                    reqwest::Method::POST,
+                    format!("/jackline/v1/admin/keys/{key_id}/revoke"),
                     None,
                 ),
             };

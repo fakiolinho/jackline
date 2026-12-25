@@ -1031,3 +1031,54 @@ When the secret env var is set, the exact request body is signed with
 HMAC-SHA256 and sent in `x-jackline-signature: sha256=<hex>` so your receiver
 can verify it before paging. Alert payloads contain metadata only — never
 prompts or model/tool outputs.
+
+
+## Short-lived scoped task keys (credential broker)
+
+Instead of sharing a static gateway key with every agent, an operator or broker
+can mint a short-lived key bound to one scope and optional run:
+
+```bash
+export JACKLINE_ADMIN_KEY=...   # admin key, never given to the agent
+jackline-gateway keys --url http://127.0.0.1:8080 issue \
+  --scope agents/task:42 --run task-42 --ttl-seconds 3600
+```
+
+or directly:
+
+```bash
+curl -s http://127.0.0.1:8080/jackline/v1/admin/keys/issue \
+  -H "Authorization: Bearer $JACKLINE_ADMIN_KEY" \
+  -d '{"scope":"agents/task:42","run":"task-42","ttl_seconds":3600}'
+```
+
+The response contains the gateway key **once** (`key`), plus `key_id`,
+`scope`, `run`, `created_at_ms` and `expires_at_ms`:
+
+```json
+{
+  "key": "gw-...",
+  "key_id": "0123456789abcdef",
+  "scope": "agents/task:42",
+  "run": "task-42",
+  "created_at_ms": 1798150534103,
+  "expires_at_ms": 1798154134103
+}
+```
+
+Give the agent only `key`. Requests using it resolve to that scope/run (headers
+cannot widen it), behave like any other gateway key for budgets, policy,
+journal lineage, proxy auth, suspensions and alerts, and are refused after
+expiry. The journal stores only the key hash, so unexpired keys survive a
+gateway restart. `ttl_seconds` is 1…604800 (default 3600).
+
+Revoke immediately when the task ends:
+
+```bash
+jackline-gateway keys --url http://127.0.0.1:8080 revoke KEY_ID
+# or: POST /jackline/v1/admin/keys/{key_id}/revoke
+```
+
+Admin status (`/jackline/v1/admin/status`) lists active issued keys under
+`issued_keys` with metadata only (never the secret), and issued keys can be
+suspended/resumed with the existing kill-switch routes by `key_id`.

@@ -178,6 +178,19 @@ pub struct Suspension {
     pub reason: String,
 }
 
+/// A short-lived gateway key issued through the admin API, persisted as a
+/// hash only so a restart keeps honoring unexpired keys without storing the
+/// secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IssuedKey {
+    pub key_id: String,
+    pub key_hash: String,
+    pub scope: Option<String>,
+    pub run: Option<String>,
+    pub created_ms: u64,
+    pub expires_ms: u64,
+}
+
 /// An active upstream brake, persisted so a restart can still restore it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BrakeRow {
@@ -442,6 +455,15 @@ impl Journal {
                 id          TEXT    PRIMARY KEY,
                 state       TEXT    NOT NULL,
                 updated_ms  INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS issued_keys (
+                key_id      TEXT    PRIMARY KEY,
+                key_hash    TEXT    NOT NULL UNIQUE,
+                scope       TEXT,
+                run         TEXT,
+                created_ms  INTEGER NOT NULL,
+                expires_ms  INTEGER NOT NULL,
+                revoked_ms  INTEGER
              );",
         )?;
         conn.execute(
@@ -712,6 +734,64 @@ impl Journal {
     }
 
     /// One active upstream brake.
+    /// Persist a newly issued short-lived gateway key (hash only).
+    pub fn issue_key(
+        &self,
+        key_id: &str,
+        key_hash: &str,
+        scope: Option<&str>,
+        run: Option<&str>,
+        created_ms: u64,
+        expires_ms: u64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute(
+            "INSERT INTO issued_keys (key_id, key_hash, scope, run, created_ms, expires_ms, revoked_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+            params![
+                key_id,
+                key_hash,
+                scope,
+                run,
+                created_ms.min(i64::MAX as u64) as i64,
+                expires_ms.min(i64::MAX as u64) as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Active (unrevoked, unexpired) issued keys for startup loading and status.
+    pub fn issued_keys(&self, now_ms: u64) -> Result<Vec<IssuedKey>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT key_id, key_hash, scope, run, created_ms, expires_ms
+             FROM issued_keys
+             WHERE revoked_ms IS NULL AND expires_ms > ?1
+             ORDER BY created_ms",
+        )?;
+        let rows = stmt.query_map(params![now_ms.min(i64::MAX as u64) as i64], |r| {
+            Ok(IssuedKey {
+                key_id: r.get(0)?,
+                key_hash: r.get(1)?,
+                scope: r.get(2)?,
+                run: r.get(3)?,
+                created_ms: r.get::<_, i64>(4)? as u64,
+                expires_ms: r.get::<_, i64>(5)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Revoke an issued key; `true` when an active key was revoked.
+    pub fn revoke_key(&self, key_id: &str, at_ms: u64) -> Result<bool> {
+        let conn = self.conn.lock().expect("journal lock");
+        let changed = conn.execute(
+            "UPDATE issued_keys SET revoked_ms = ?1 WHERE key_id = ?2 AND revoked_ms IS NULL",
+            params![at_ms.min(i64::MAX as u64) as i64, key_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn brake(&self, provider: &str, target: &str) -> Result<Option<BrakeRow>> {
         let conn = self.conn.lock().expect("journal lock");
         let row = conn
