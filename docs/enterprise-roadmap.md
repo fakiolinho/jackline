@@ -145,8 +145,11 @@ Immediate slices, in order:
    journal history, `policy load` audit entries and `policy check` drift gates
    are implemented. Still next: signed bundles, review/approval workflow,
    promotion/rollback and pre-rollout simulation.
-4. **Approval queue and integrations**: UI/API, Slack/Teams, quorum and
-   escalation, full audit.
+4. **Approval queue and integrations** (in progress): journaled approval
+   queue with admin API/CLI and RBAC guards, approvals audited, plus
+   `approval_requested` alert webhooks for Slack/Teams/PagerDuty bridges are
+   implemented. Still next: dedicated queue UI, quorum approvals, escalation
+   policies and native chat/ticketing connectors.
 5. **Compliance evidence pack**: SIEM/OTel audit export, S3/WORM archive,
    retention/legal hold, ISO 42001/SOC 2 control mappings, external journal
    anchoring.

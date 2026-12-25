@@ -1088,11 +1088,15 @@ PagerDuty, a ticketing bridge or an incident collector without blocking calls:
 webhook_url = "https://hooks.example.test/jackline"
 webhook_secret_env = "JACKLINE_ALERT_SECRET"   # optional HMAC-SHA256 signing
 timeout_seconds = 5
-events = ["call_refused", "tool_blocked", "approval_denied", "tripwire", "egress_refused"]
+events = ["call_refused", "tool_blocked", "approval_requested", "approval_denied", "tripwire", "egress_refused"]
 ```
 
 Events are delivered asynchronously (best effort; failures are logged and never
-change the gateway response) as JSON:
+change the gateway response) as JSON. `approval_requested` fires once when a
+new exact-call approval is journaled, with `approval_id`, `run_id`, `scope`,
+`tool`, `reason` and `expires_at_ms` (never arguments, labels, prompts or
+outputs), so a Slack/Teams/PagerDuty bridge can notify an approver who decides
+via the admin API/queue:
 
 ```json
 {

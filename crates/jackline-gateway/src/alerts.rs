@@ -123,6 +123,41 @@ impl AlertService {
             "upstream_host": facts.upstream_host,
             "egress": facts.egress,
         });
+        self.spawn_delivery(handle, payload);
+    }
+
+    /// Notify approvers that a new exact call is waiting for a decision.
+    /// Metadata only: tool, run/scope and reason, never arguments or payloads.
+    pub fn emit_approval_requested(
+        &self,
+        approval_id: &str,
+        run_id: &str,
+        scope: &str,
+        tool: &str,
+        reason: &str,
+        expires_at_ms: u64,
+    ) {
+        if !self.enabled("approval_requested") {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let payload = json!({
+            "type": "jackline.alert",
+            "event": "approval_requested",
+            "at_ms": crate::server::now_ms(),
+            "approval_id": approval_id,
+            "run_id": run_id,
+            "scope": scope,
+            "tool": tool,
+            "reason": reason,
+            "expires_at_ms": expires_at_ms,
+        });
+        self.spawn_delivery(handle, payload);
+    }
+
+    fn spawn_delivery(&self, handle: tokio::runtime::Handle, payload: Value) {
         let body = payload.to_string();
         let signature = self
             .secret
