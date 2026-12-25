@@ -19,8 +19,9 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.request import Request, urlopen
 
 try:
     import fcntl
@@ -32,6 +33,33 @@ from . import journal as _journal
 from . import postmortem as _postmortem
 
 __all__ = ["create_server", "serve"]
+
+
+def _secret_env(name: str | None) -> str | None:
+    if not name:
+        return None
+    value = os.environ.get(name)
+    if value and value.strip():
+        return value.strip()
+    path = os.environ.get(f"{name}_FILE")
+    if path:
+        try:
+            text = Path(path).read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return text or None
+    return None
+
+
+def _normalize_gateway_url(gateway_url: str | None) -> str | None:
+    if gateway_url is None:
+        return None
+    value = gateway_url.strip().rstrip("/")
+    if not value:
+        return None
+    if not value.startswith(("http://", "https://")):
+        raise ValueError("--gateway-url must start with http:// or https://")
+    return value
 
 
 def _load_spans(path: str | Path | None) -> list[dict[str, Any]]:
@@ -401,6 +429,8 @@ def _handler(
     model: Any = None,
     playground_budget_usd: float | None = None,
     datasets: Any = None,
+    gateway_url: str | None = None,
+    admin_key_env: str = "JACKLINE_ADMIN_KEY",
 ):
     class Handler(BaseHTTPRequestHandler):
         server_version = "JacklineDevtools/1"
@@ -427,6 +457,43 @@ def _handler(
             parsed = urlparse(origin)
             host = self.headers.get("host") or ""
             return parsed.scheme in ("http", "https") and bool(host) and parsed.netloc == host
+
+        def _gateway_proxy(self, method: str, path: str, payload: Any = None) -> None:
+            if not gateway_url:
+                self._json(
+                    {
+                        "error": "gateway approvals proxy is disabled; start jackline ui with --gateway-url and --admin-key-env"
+                    },
+                    503,
+                )
+                return
+            key = _secret_env(admin_key_env)
+            if not key:
+                self._json(
+                    {
+                        "error": f"admin key env {admin_key_env} (or {admin_key_env}_FILE) isn't set on the devtools server"
+                    },
+                    503,
+                )
+                return
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            headers = {"Authorization": f"Bearer {key}"}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = Request(f"{gateway_url}{path}", data=data, headers=headers, method=method)
+            try:
+                with urlopen(req, timeout=10) as resp:
+                    status, raw = resp.status, resp.read()
+            except HTTPError as exc:
+                status, raw = exc.code, exc.read()
+            except Exception as exc:
+                self._json({"error": f"can't reach the gateway approvals API: {exc}"}, 502)
+                return
+            try:
+                value = json.loads(raw.decode("utf-8")) if raw else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                value = {"error": raw.decode("utf-8", "replace")}
+            self._json(value, status)
 
         def _ingest_otlp(self, length: int) -> None:
             content_type = (self.headers.get("content-type") or "").lower()
@@ -573,6 +640,41 @@ def _handler(
                     return
                 self._json(report)
                 return
+            if parsed.path.startswith("/api/approvals/"):
+                if not self._same_origin():
+                    self._json({"error": "cross-origin approval writes are not allowed"}, 403)
+                    return
+                parts = parsed.path.removeprefix("/api/approvals/").strip("/").split("/")
+                if len(parts) != 2 or parts[1] not in ("approve", "deny"):
+                    self._json({"error": "not found"}, 404)
+                    return
+                approval_id = unquote(parts[0])
+                if not approval_id or "/" in approval_id:
+                    self._json({"error": "not found"}, 404)
+                    return
+                try:
+                    length = int(self.headers.get("content-length") or 0)
+                except ValueError:
+                    length = 0
+                if length < 0 or length > 64 * 1024:
+                    self._json({"error": "approval body is too large"}, 400)
+                    return
+                body: Any = {}
+                if length > 0:
+                    try:
+                        body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self._json({"error": "approval body must be JSON"}, 400)
+                        return
+                    if not isinstance(body, dict):
+                        self._json({"error": "approval body must be an object"}, 400)
+                        return
+                self._gateway_proxy(
+                    "POST",
+                    f"/jackline/v1/admin/approvals/{quote(approval_id, safe='')}/{parts[1]}",
+                    body,
+                )
+                return
             if parsed.path != "/api/annotations" and not parsed.path.startswith("/api/annotations/"):
                 self._json({"error": "not found"}, 404)
                 return
@@ -642,8 +744,25 @@ def _handler(
                         "ok": True,
                         "playground": agent is not None,
                         "journal": journal_path is not None,
+                        "approvals": gateway_url is not None,
                     }
                 )
+                return
+            if path == "/api/approvals":
+                if not gateway_url:
+                    self._json({"configured": False, "pending": [], "recent": []})
+                    return
+                target = "/jackline/v1/admin/approvals"
+                if parsed.query:
+                    target += "?" + parsed.query
+                self._gateway_proxy("GET", target)
+                return
+            if path.startswith("/api/approvals/"):
+                approval_id = unquote(path.removeprefix("/api/approvals/").strip("/"))
+                if not approval_id or "/" in approval_id:
+                    self._json({"error": "not found"}, 404)
+                    return
+                self._gateway_proxy("GET", f"/jackline/v1/admin/approvals/{quote(approval_id, safe='')}")
                 return
             if path == "/api/datasets":
                 self._json({"datasets": _datasets(datasets)})
@@ -755,13 +874,27 @@ def create_server(
     model: Any = None,
     playground_budget_usd: float | None = None,
     datasets: Any = None,
+    gateway_url: str | None = None,
+    admin_key_env: str = "JACKLINE_ADMIN_KEY",
 ) -> ThreadingHTTPServer:
     """Bind a local devtools server (use port=0 to pick an ephemeral port)."""
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("the Jackline devtools server only binds to loopback")
+    gateway_url = _normalize_gateway_url(gateway_url)
     return _Server(
         (host, port),
-        _handler(journal, traces, annotations, evals, agent, model, playground_budget_usd, datasets),
+        _handler(
+            journal,
+            traces,
+            annotations,
+            evals,
+            agent,
+            model,
+            playground_budget_usd,
+            datasets,
+            gateway_url,
+            admin_key_env,
+        ),
     )
 
 
@@ -945,6 +1078,8 @@ def start_devtools_server(
     model_spec: str | None = None,
     playground_budget_usd: float | None = None,
     datasets: Any = None,
+    gateway_url: str | None = None,
+    admin_key_env: str = "JACKLINE_ADMIN_KEY",
 ) -> tuple[ThreadingHTTPServer | None, dict[str, Any], bool]:
     """Start or reuse a devtools server and record it in the local registry.
 
@@ -954,6 +1089,7 @@ def start_devtools_server(
     """
     key = _project_key(project, journal, traces)
     key_str = _key_string(key)
+    gateway_url = _normalize_gateway_url(gateway_url)
     host = "127.0.0.1" if host == "localhost" else host
     annotation_path = str(Path(annotations).resolve() if annotations else _annotations.default_path(journal).resolve())
     eval_paths = [
@@ -976,6 +1112,8 @@ def start_devtools_server(
                     and entry.get("agent") == agent_spec
                     and entry.get("model") == model_spec
                     and entry.get("playground_budget_usd") == playground_budget_usd
+                    and entry.get("gateway_url") == gateway_url
+                    and entry.get("admin_key_env") == admin_key_env
                     and (port is None or entry.get("port") == port)
                     and _healthy(str(entry.get("host")), int(entry.get("port")))
                 ):
@@ -998,6 +1136,8 @@ def start_devtools_server(
             model=model,
             playground_budget_usd=playground_budget_usd,
             datasets=dataset_paths,
+            gateway_url=gateway_url,
+            admin_key_env=admin_key_env,
         )
         entry = {
             "key": key_str,
@@ -1013,6 +1153,8 @@ def start_devtools_server(
             "agent": agent_spec,
             "model": model_spec,
             "playground_budget_usd": playground_budget_usd,
+            "gateway_url": gateway_url,
+            "admin_key_env": admin_key_env,
             "url": f"http://{host}:{chosen}/",
             "started_at": int(time.time() * 1000),
         }
@@ -1091,6 +1233,8 @@ def serve(
     model_spec: str | None = None,
     playground_budget_usd: float | None = None,
     datasets: Any = None,
+    gateway_url: str | None = None,
+    admin_key_env: str = "JACKLINE_ADMIN_KEY",
 ) -> None:
     server, entry, reused = start_devtools_server(
         journal=journal,
@@ -1106,6 +1250,8 @@ def serve(
         model_spec=model_spec,
         playground_budget_usd=playground_budget_usd,
         datasets=datasets,
+        gateway_url=gateway_url,
+        admin_key_env=admin_key_env,
     )
     if reused or server is None:
         print(f"Jackline devtools already running for {entry.get('project')}: {entry.get('url')}")
@@ -1372,6 +1518,7 @@ pre { margin:0; padding:10px; background:#0a0f1a; border-radius:6px; overflow:au
   <button class="secondary" id="tabDialogue">Dialogue</button>
   <button class="secondary" id="tabEvals">Evals</button>
   <button class="secondary" id="tabDatasets">Datasets</button>
+  <button class="secondary" id="tabApprovals">Approvals</button>
   <button class="secondary" id="tabCompare">Compare</button>
   <input id="search" placeholder="Search…" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 8px;width:170px">
   <label class="kv" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="live"> Live</label>
@@ -1394,6 +1541,8 @@ let selectedReport = null;
 let datasets = [];
 let selectedDataset = null;
 let datasetReport = null;
+let approvalsData = {configured: false, pending: [], recent: [], required_approvals: 1};
+let selectedApproval = null;
 let selectedDialogue = null;
 let searchQuery = "";
 let compareLeft = null;
@@ -1441,6 +1590,18 @@ async function refresh() {
     else if (!compareRight && traces.length) compareRight = traces[0].trace_id;
     renderSidebar();
     renderCompareView();
+    return;
+  }
+  if (tab === "approvals") {
+    let data = {configured: false, pending: [], recent: [], required_approvals: 1};
+    try { data = await getJSON("/api/approvals"); } catch (err) { data = {configured: true, error: String(err.message || err), pending: [], recent: []}; }
+    approvalsData = data;
+    $("mode").textContent = `${(data.pending || []).length} pending approval${(data.pending || []).length === 1 ? "" : "s"}`;
+    const all = (data.pending || []).concat(data.recent || []);
+    if (selectedApproval && !all.find(a => a.id === selectedApproval)) selectedApproval = null;
+    if (!selectedApproval && (data.pending || []).length) selectedApproval = data.pending[0].id;
+    renderSidebar();
+    renderApprovals();
     return;
   }
   if (tab === "datasets") {
@@ -1502,6 +1663,18 @@ function renderSidebar() {
       <div class="meta"><span class="${t.has_error?"badge-bad":"badge-ok"}">${t.has_error?"error":"ok"}</span><span>${t.span_count} spans</span><span>${esc(t.run_id||"")}</span></div>
     </div>`).join("");
     el.querySelectorAll(".item").forEach(node => node.onclick = () => { compareLeft = node.dataset.id; renderSidebar(); renderCompareView(); });
+    return;
+  }
+  if (tab === "approvals") {
+    if (approvalsData.configured === false) { el.innerHTML = `<div class="empty">Approvals proxy disabled</div>`; return; }
+    if (approvalsData.error) { el.innerHTML = `<div class="empty error-text">${esc(approvalsData.error)}</div>`; return; }
+    const pending = (approvalsData.pending || []).filter(a => matchesSearch(a.tool, a.run_id, a.scope, a.reason));
+    if (!pending.length) { el.innerHTML = `<div class="empty">No pending approvals</div>`; return; }
+    el.innerHTML = pending.map(a => `<div class="item ${a.id===selectedApproval?"active":""}" data-id="${esc(a.id)}">
+      <div class="title">${esc(a.tool)}</div>
+      <div class="meta"><span>${esc(a.status)}</span><span>${esc(a.run_id||"")}</span><span>${esc(a.scope||"")}</span></div>
+    </div>`).join("");
+    el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedApproval = node.dataset.id; renderSidebar(); renderApprovals(); });
     return;
   }
   if (tab === "datasets") {
@@ -1667,6 +1840,58 @@ function renderConversation(s) {
   if (!msgs || !msgs.length) return "";
   return `<div class="card"><div class="card-head"><span>Conversation (${msgs.length})</span><span class="pill">reconstructed from recorded input</span></div>
     <div class="spans">${msgs.map(m => renderBubble(m.role || m.type, messageText(m.content ?? m.text), m)).join("")}</div></div>`;
+}
+
+function renderApprovals() {
+  const content = $("content");
+  const data = approvalsData;
+  if (data.configured === false) {
+    content.innerHTML = `<div class="empty">Approvals queue is disabled. Start with <code>jackline ui --gateway-url http://127.0.0.1:8080 --admin-key-env JACKLINE_ADMIN_KEY</code>; the admin key stays server-side.</div>`;
+    return;
+  }
+  if (data.error) { content.innerHTML = `<div class="empty error-text">${esc(data.error)}</div>`; return; }
+  const required = data.required_approvals || 1;
+  const card = (a, pending) => {
+    const votes = a.votes || [];
+    const approved = votes.filter(v => v.decision === "approved").length;
+    const remaining = a.remaining_approvals != null ? a.remaining_approvals : Math.max(0, required - approved);
+    const args = esc(JSON.stringify(a.arguments ?? {}, null, 2));
+    const labels = (a.labels || []).map(l => `<span class="pill">${esc(l)}</span>`).join(" ");
+    const voteText = votes.length ? votes.map(v => `${esc(v.actor)}:${esc(v.decision)}`).join(", ") : "none";
+    const actions = pending ? `<div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
+        <input id="apprReason-${esc(a.id)}" placeholder="reason (optional)" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px 6px;flex:1;min-width:160px">
+        <button data-approve="${esc(a.id)}">Approve</button>
+        <button class="secondary" data-deny="${esc(a.id)}">Deny</button>
+      </div>` : "";
+    return `<div class="card" data-approval="${esc(a.id)}" style="${a.id===selectedApproval?"outline:1px solid #60a5fa":""}">
+      <div class="card-head"><span>${esc(a.tool)}</span><span class="pill ${pending?"badge-warn":a.status==="approved"?"badge-ok":"badge-bad"}">${esc(a.status)}</span></div>
+      <div class="spans">
+        <div class="kv">id ${esc(a.id)} · run ${esc(a.run_id||"")} · scope ${esc(a.scope||"")} · requested ${fmtTime(a.requested_at_ms)} · expires ${fmtTime(a.expires_at_ms)}</div>
+        <div style="padding:4px 0">${esc(a.reason || "")}</div>
+        <div>${labels}</div>
+        ${pending ? `<div class="kv">Quorum: ${approved}/${required} approved · remaining ${remaining} · votes: ${voteText}</div>` : `<div class="kv">decided by ${esc(a.by || "—")} · ${esc(a.decision_reason || "")} · votes: ${voteText}</div>`}
+        <pre>${args}</pre>
+        ${actions}
+      </div></div>`;
+  };
+  const pending = data.pending || [];
+  const recent = data.recent || [];
+  content.innerHTML = `<div class="card"><div class="card-head"><span>Pending approvals (${pending.length})</span><span class="pill">required approvals: ${required}</span></div><div class="spans"><div class="kv">Decisions are proxied server-side to the gateway admin API; the browser never sees the admin key.</div></div></div>
+    ${pending.map(a => card(a, true)).join("") || `<div class="empty">No pending approvals.</div>`}
+    <div class="card"><div class="card-head"><span>Recent approvals (${recent.length})</span></div><div class="spans"></div></div>
+    ${recent.map(a => card(a, false)).join("") || `<div class="empty">No recent approvals.</div>`}`;
+  const decide = async (id, action) => {
+    const reasonInput = document.getElementById(`apprReason-${id}`);
+    const body = reasonInput && reasonInput.value.trim() ? {reason: reasonInput.value.trim()} : {};
+    try {
+      const r = await fetch(`/api/approvals/${encodeURIComponent(id)}/${action}`, {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error && typeof d.error === "object" ? (d.error.message || JSON.stringify(d.error)) : (d.error || "request failed"));
+      await refresh();
+    } catch (err) { alert(err.message || String(err)); }
+  };
+  content.querySelectorAll("[data-approve]").forEach(btn => btn.onclick = () => decide(btn.dataset.approve, "approve"));
+  content.querySelectorAll("[data-deny]").forEach(btn => btn.onclick = () => decide(btn.dataset.deny, "deny"));
 }
 
 function renderDataset() {
@@ -1908,6 +2133,7 @@ $("tabRuns").onclick = () => { tab = "runs"; selectedTrace = null; refresh(); };
 $("tabDialogue").onclick = () => { tab = "dialogue"; selectedDialogue = null; refresh(); };
 $("tabEvals").onclick = () => { tab = "evals"; selectedReport = null; refresh(); };
 $("tabDatasets").onclick = () => { tab = "datasets"; selectedDataset = null; datasetReport = null; refresh(); };
+$("tabApprovals").onclick = () => { tab = "approvals"; selectedApproval = null; refresh(); };
 $("tabCompare").onclick = () => { tab = "compare"; refresh(); };
 $("refresh").onclick = () => refresh();
 $("search").oninput = (e) => { searchQuery = e.target.value.trim().toLowerCase(); renderSidebar(); };

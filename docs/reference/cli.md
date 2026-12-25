@@ -19,7 +19,7 @@ jackline [--journal JOURNAL] [--json] COMMAND ...
 | [`replay MODULE:FUNCTION RUN`](#jackline-replay) | Replay a run offline. |
 | [`verify MODULE:FUNCTION`](#jackline-verify) | Replay every finished run, for CI. |
 | [`snapshot [JOURNAL] RUN`](#jackline-snapshot) | Cut a run into a portable test fixture journal. |
-| [`ui [--port 8011]`](#jackline-ui) | Serve the local trace and journal devtools UI. |
+| [`ui [--port 8011]`](#jackline-ui) | Serve the local trace, journal and approvals devtools UI. |
 | [`eval CASES`](#jackline-eval) | Run labelled eval cases over recorded runs and compare regressions. |
 | [`playground RUN`](#jackline-playground) | Re-run a recorded input with edited prompt/model under budget. |
 | [`sandbox init DIR`](#jackline-sandbox) | Generate and run a hardened two-network coding-agent Docker sandbox. |
@@ -341,7 +341,7 @@ The fixture can be replayed offline with [`jackline replay`](#jackline-replay) o
 ## `jackline ui`
 
 ```text
-jackline [--journal J] ui [--traces FILE] [--project NAME] [--port PORT] [--host 127.0.0.1] [--annotations FILE] [--eval-report FILE|DIR]... [--dataset FILE|DIR]... [--agent MODULE:FN] [--model MODULE:ATTR] [--playground-budget-usd N] [--status|--stop]
+jackline [--journal J] ui [--traces FILE] [--project NAME] [--port PORT] [--host 127.0.0.1] [--annotations FILE] [--eval-report FILE|DIR]... [--dataset FILE|DIR]... [--gateway-url URL] [--admin-key-env ENV] [--agent MODULE:FN] [--model MODULE:ATTR] [--playground-budget-usd N] [--status|--stop]
 ```
 
 Serves the local Jackline devtools UI on a loopback address: trace summaries and
@@ -351,7 +351,7 @@ remembered port, or picks the next free port in `8011-8100` for parallel
 projects; `--status` lists active servers and `--stop` stops the matching one. It also serves `/embed.js`, which defines a
 `<jackline-devtools>` custom element for embedding the UI in a side panel.
 `--eval-report` serves eval reports (or directories of reports) in the Evals tab;
-`--dataset` serves eval datasets in the Datasets tab with a journal-backed Run eval action.
+`--dataset` serves eval datasets in the Datasets tab with a journal-backed Run eval action; `--gateway-url`/`--admin-key-env` enable the server-side-proxied Approvals tab.
 `--agent` (optional `--model`, `--playground-budget-usd`) enables the live
 Playground card on journal runs; it executes tools/model calls under a hard cap.
 See [Local devtools UI](../guides/devtools.md).

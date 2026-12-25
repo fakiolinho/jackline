@@ -639,6 +639,8 @@ def cmd_ui(args: argparse.Namespace) -> int:
             model_spec=args.model,
             playground_budget_usd=args.playground_budget_usd,
             datasets=args.dataset,
+            gateway_url=args.gateway_url,
+            admin_key_env=args.admin_key_env,
         )
     except OSError as exc:
         raise _UsageError(str(exc)) from None
@@ -1358,6 +1360,12 @@ def main(argv: list[str] | None = None) -> int:
         "--dataset",
         action="append",
         help="JSON/JSONL eval dataset file (or directory of datasets) to show in the Datasets tab (repeatable)",
+    )
+    p.add_argument("--gateway-url", help="running gateway base URL for the approvals queue (proxied server-side)")
+    p.add_argument(
+        "--admin-key-env",
+        default="JACKLINE_ADMIN_KEY",
+        help="env var (or *_FILE) holding the gateway admin key for the approvals proxy (default: JACKLINE_ADMIN_KEY)",
     )
     p.add_argument("--status", action="store_true", help="list active Jackline devtools servers and exit")
     p.add_argument("--stop", action="store_true", help="stop the matching project's devtools server and exit")

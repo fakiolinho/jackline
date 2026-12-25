@@ -203,6 +203,13 @@ pub struct AdminAuditRow {
     pub detail: Option<String>,
 }
 
+/// One escalation tier that fired for an approval request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalEscalationRow {
+    pub tier: String,
+    pub fired_at_ms: u64,
+}
+
 /// One approver's vote on an approval request (quorum approvals).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApprovalVoteRow {
@@ -573,6 +580,12 @@ impl Journal {
                 reason      TEXT,
                 at_ms       INTEGER NOT NULL,
                 PRIMARY KEY (approval_id, actor)
+             );
+             CREATE TABLE IF NOT EXISTS approval_escalations (
+                approval_id TEXT    NOT NULL,
+                tier        TEXT    NOT NULL,
+                fired_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (approval_id, tier)
              );",
         )?;
         conn.execute(
@@ -1478,6 +1491,69 @@ impl Journal {
     pub fn approval_votes(&self, approval_id: &str) -> Result<Vec<ApprovalVoteRow>> {
         let conn = self.conn.lock().expect("journal lock");
         approval_votes_with(&conn, approval_id)
+    }
+
+    /// Escalation tiers already fired for an approval request.
+    pub fn approval_escalations(&self, approval_id: &str) -> Result<Vec<ApprovalEscalationRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT tier, fired_at_ms FROM approval_escalations
+             WHERE approval_id = ?1 ORDER BY fired_at_ms, tier",
+        )?;
+        let rows = stmt.query_map(params![approval_id], |r| {
+            Ok(ApprovalEscalationRow {
+                tier: r.get(0)?,
+                fired_at_ms: r.get::<_, i64>(1)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Claim an escalation tier so it fires at most once per approval.
+    pub fn claim_approval_escalation(
+        &self,
+        approval_id: &str,
+        tier: &str,
+        at_ms: u64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("journal lock");
+        let n = conn.execute(
+            "INSERT OR IGNORE INTO approval_escalations (approval_id, tier, fired_at_ms)
+             VALUES (?1, ?2, ?3)",
+            params![approval_id, tier, at_ms.min(i64::MAX as u64) as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Active pending approvals (possibly aged past their own timeout).
+    pub fn pending_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT row_id, id, digest, run_id, scope, tool, arguments, reason, labels,
+                    requested_at_ms, expires_at_ms, status, by, decision_reason,
+                    decided_at_ms, consumed_ms
+             FROM approvals
+             WHERE status = 'pending' AND consumed_ms IS NULL AND expires_at_ms > ?1
+             ORDER BY requested_at_ms, row_id",
+        )?;
+        let rows = stmt.query_map(params![now_ms.min(i64::MAX as u64) as i64], approval_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The latest approval row with the public request id (any status).
+    pub fn approval_by_request_id(&self, request_id: &str) -> Result<Option<ApprovalRow>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let row = conn
+            .query_row(
+                "SELECT row_id, id, digest, run_id, scope, tool, arguments, reason, labels,
+                        requested_at_ms, expires_at_ms, status, by, decision_reason,
+                        decided_at_ms, consumed_ms
+                 FROM approvals WHERE id = ?1 ORDER BY row_id DESC LIMIT 1",
+                params![request_id],
+                approval_row,
+            )
+            .optional()?;
+        Ok(row)
     }
 
     /// Decide an approval with optional quorum: distinct authenticated voters

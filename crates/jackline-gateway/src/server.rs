@@ -25,7 +25,7 @@ use crate::config::{AdminRole, Config, Mode, OnJournalError, PayloadMode, StoreK
 use crate::control::{ControlState, KeyInfo};
 use crate::egress::{Egress, EgressLayer, PqMode, Tls};
 use crate::estimate::{self, Endpoint, StreamWatcher};
-use crate::journal::{ApprovalDecision, Finish, Frozen, Journal, Start, Suspension};
+use crate::journal::{ApprovalDecision, ApprovalRow, Finish, Frozen, Journal, Start, Suspension};
 use crate::metrics::Metrics;
 use crate::oidc::{OidcError, OidcVerifier};
 use crate::redact::Redactor;
@@ -98,6 +98,8 @@ pub struct App {
     pub(crate) brake_results: Mutex<Vec<crate::brake::BrakeOutcome>>,
     /// Pending approval persistence, with the optional approval webhook.
     pub(crate) approvals: Option<Arc<crate::approvals::ApprovalService>>,
+    /// Escalation tiers for pending approvals.
+    pub(crate) approval_escalations: Vec<ApprovalEscalation>,
     /// Optional outbound incident alert webhook.
     pub(crate) alerts: Option<Arc<crate::alerts::AlertService>>,
     /// Optional OpenTelemetry OTLP/HTTP export.
@@ -108,6 +110,15 @@ pub struct App {
     pub(crate) delegation_ledger: Arc<DelegationLedger>,
     run_counter: AtomicU64,
     redactor: Redactor,
+}
+
+#[derive(Clone)]
+pub(crate) struct ApprovalEscalation {
+    pub name: String,
+    pub after_seconds: u64,
+    pub index: u32,
+    /// Tier-specific webhook; `None` uses the global `[alerts]` service.
+    pub alerts: Option<Arc<crate::alerts::AlertService>>,
 }
 
 #[derive(Clone)]
@@ -833,6 +844,38 @@ impl App {
         };
         let admin_enabled = !admin_keys.is_empty() || oidc.is_some();
         let alerts = crate::alerts::AlertService::from_config(&config.alerts)?;
+        let mut approval_escalations = Vec::new();
+        for (idx, tier) in config.approvals.escalations.iter().enumerate() {
+            let name = tier
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("tier-{}", idx + 1));
+            let tier_alerts = if let Some(url) = &tier.webhook_url {
+                let secret_env = tier
+                    .webhook_secret_env
+                    .clone()
+                    .unwrap_or_else(|| config.alerts.webhook_secret_env.clone());
+                let cfg = crate::config::AlertsConfig {
+                    webhook_url: Some(url.clone()),
+                    webhook_secret_env: secret_env,
+                    timeout_seconds: config.alerts.timeout_seconds.max(1),
+                    events: vec!["approval_escalated".into()],
+                };
+                crate::alerts::AlertService::from_config(&cfg)?
+            } else {
+                None
+            };
+            approval_escalations.push(ApprovalEscalation {
+                name,
+                after_seconds: tier.after_seconds,
+                index: idx as u32 + 1,
+                alerts: tier_alerts,
+            });
+        }
+        approval_escalations.sort_by_key(|tier| (tier.after_seconds, tier.index));
         let approvals = crate::approvals::service_from_config(
             &config.approvals,
             brake_client.clone(),
@@ -878,7 +921,7 @@ impl App {
                 }
             }
         }
-        Ok(Arc::new(App {
+        let app = Arc::new(App {
             metrics: Metrics::default(),
             egress,
             budgets,
@@ -900,6 +943,7 @@ impl App {
             brake_lock: tokio::sync::Mutex::new(()),
             brake_results: Mutex::new(Vec::new()),
             approvals,
+            approval_escalations,
             alerts,
             otel,
             delegation,
@@ -907,7 +951,61 @@ impl App {
             run_counter: AtomicU64::new(0),
             redactor: Redactor::new(&config.redaction)?,
             config,
-        }))
+        });
+        if !app.approval_escalations.is_empty() {
+            spawn_approval_escalator(Arc::downgrade(&app));
+        }
+        Ok(app)
+    }
+
+    /// Sweep pending approvals and emit/audit any escalation tiers now due.
+    pub(crate) fn check_approval_escalations(&self, now: u64) {
+        let _ = self.journal.expire_pending_approvals(now);
+        let Ok(rows) = self.journal.pending_approvals(now) else {
+            return;
+        };
+        for row in rows {
+            let elapsed_ms = now.saturating_sub(row.requested_at_ms);
+            for tier in &self.approval_escalations {
+                if elapsed_ms < tier.after_seconds.saturating_mul(1000) {
+                    continue;
+                }
+                let fired = self
+                    .journal
+                    .claim_approval_escalation(&row.id, &tier.name, now)
+                    .unwrap_or(false);
+                if !fired {
+                    continue;
+                }
+                let elapsed_seconds = elapsed_ms / 1000;
+                if let Some(alerts) = tier.alerts.as_ref().or(self.alerts.as_ref()) {
+                    alerts.emit_approval_escalated(
+                        &row.id,
+                        &row.run_id,
+                        &row.scope,
+                        &row.tool,
+                        &row.reason,
+                        row.expires_at_ms,
+                        &tier.name,
+                        tier.index,
+                        elapsed_seconds,
+                    );
+                }
+                if let Err(e) = self.journal.record_admin_audit(
+                    now,
+                    "gateway",
+                    "system",
+                    "approval.escalate",
+                    Some(&row.id),
+                    Some(&format!(
+                        "tier={} tier_index={} elapsed_seconds={elapsed_seconds}",
+                        tier.name, tier.index
+                    )),
+                ) {
+                    tracing::warn!(error = %e, "recording approval escalation audit failed");
+                }
+            }
+        }
     }
 
     /// Reserve on the budget store. If the store can't be reached, the call
@@ -1434,6 +1532,20 @@ pub fn spawn_retention(app: Arc<App>) {
     });
 }
 
+fn spawn_approval_escalator(weak: std::sync::Weak<App>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let Some(app) = weak.upgrade() else {
+                break;
+            };
+            app.check_approval_escalations(now_ms());
+        }
+    });
+}
+
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
@@ -1477,6 +1589,10 @@ pub fn router(app: Arc<App>) -> Router {
             axum::routing::post(admin_resume),
         )
         .route("/jackline/v1/admin/approvals", get(admin_approvals))
+        .route(
+            "/jackline/v1/admin/approvals/{id}",
+            get(admin_approval_detail),
+        )
         .route(
             "/jackline/v1/admin/approvals/{id}/approve",
             axum::routing::post(admin_approve),
@@ -2002,16 +2118,145 @@ async fn admin_resume(
     }
 }
 
-async fn admin_approvals(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+fn approval_view(app: &App, row: ApprovalRow, required: u32) -> Value {
+    let votes = app.journal.approval_votes(&row.id).unwrap_or_default();
+    let approved = votes.iter().filter(|v| v.decision == "approved").count() as u32;
+    let pending = row.status == "pending";
+    let mut value = serde_json::to_value(&row).unwrap_or(Value::Null);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("votes".into(), serde_json::json!(votes));
+        obj.insert("required_approvals".into(), json!(required));
+        if pending {
+            obj.insert(
+                "remaining_approvals".into(),
+                json!(required.saturating_sub(approved)),
+            );
+        }
+    }
+    value
+}
+
+async fn admin_approvals(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
     if let Err(resp) = app.admin_authorized(&headers, AdminCapability::View).await {
         return resp;
     }
+    let limit = query
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 500);
+    let status_filter = query.get("status").map(String::as_str).unwrap_or("all");
+    if !matches!(status_filter, "all" | "pending" | "recent") {
+        return api_error(
+            Endpoint::Other,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_status",
+            "Jackline gateway: status must be pending, recent or all.",
+            Value::Null,
+        );
+    }
+    let required = app.config.approvals.required_approvals;
     let now = now_ms();
     let _ = app.journal.expire_pending_approvals(now);
-    match app.journal.list_approvals(now, 50) {
+    match app.journal.list_approvals(now, 500) {
         Ok((pending, recent)) => {
-            crate::json_response(json!({"pending": pending, "recent": recent})).into_response()
+            let matches = |row: &ApprovalRow| -> bool {
+                if let Some(tool) = query.get("tool") {
+                    if &row.tool != tool {
+                        return false;
+                    }
+                }
+                if let Some(scope) = query.get("scope") {
+                    if &row.scope != scope {
+                        return false;
+                    }
+                }
+                if let Some(run) = query.get("run") {
+                    if &row.run_id != run {
+                        return false;
+                    }
+                }
+                true
+            };
+            let view = |rows: Vec<ApprovalRow>| -> Vec<Value> {
+                rows.into_iter()
+                    .filter(matches)
+                    .take(limit)
+                    .map(|row| approval_view(&app, row, required))
+                    .collect()
+            };
+            let pending = if status_filter == "recent" {
+                Vec::new()
+            } else {
+                view(pending)
+            };
+            let recent = if status_filter == "pending" {
+                Vec::new()
+            } else {
+                view(recent)
+            };
+            crate::json_response(json!({
+                "pending": pending,
+                "recent": recent,
+                "required_approvals": required,
+                "status": status_filter,
+            }))
+            .into_response()
         }
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_approval_detail(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = app.admin_authorized(&headers, AdminCapability::View).await {
+        return resp;
+    }
+    match app.journal.approval_by_request_id(&id) {
+        Ok(Some(row)) => {
+            let required = app.config.approvals.required_approvals;
+            let approval = approval_view(&app, row, required);
+            let votes = app.journal.approval_votes(&id).unwrap_or_default();
+            let escalations = app.journal.approval_escalations(&id).unwrap_or_default();
+            let audit: Vec<_> = app
+                .journal
+                .admin_audit(1000)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| e.target.as_deref() == Some(id.as_str()))
+                .collect();
+            crate::json_response(json!({
+                "approval": approval,
+                "votes": votes,
+                "escalations": escalations,
+                "audit": audit,
+                "required_approvals": required,
+            }))
+            .into_response()
+        }
+        Ok(None) => api_error(
+            Endpoint::Other,
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "approval_not_found",
+            &format!("Jackline gateway: no approval has id {id}."),
+            Value::Null,
+        ),
         Err(e) => api_error(
             Endpoint::Other,
             StatusCode::SERVICE_UNAVAILABLE,

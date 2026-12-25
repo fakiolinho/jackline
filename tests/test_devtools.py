@@ -429,7 +429,7 @@ async def test_devtools_playground_runs_budgeted_agent_and_guards(tmp_path):
         html = urlopen(f"{base}/").read().decode()
         assert "pgRun" in html and "/api/playground" in html
         health = json.loads(urlopen(f"{base}/api/health").read())
-        assert health == {"ok": True, "playground": True, "journal": True}
+        assert health == {"ok": True, "playground": True, "journal": True, "approvals": False}
         status, report = post(
             "/api/playground",
             {"run_id": "p-src", "prompt": "new q", "system": "new sys"},
@@ -549,3 +549,151 @@ async def test_devtools_datasets_api_and_eval_run(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_devtools_approvals_proxy_is_server_side_and_same_origin(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.error import HTTPError
+    from urllib.request import Request
+
+    calls = []
+
+    class FakeGateway(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _reply(self, value, status=200):
+            body = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            calls.append(("GET", self.path, self.headers.get("Authorization"), None))
+            if self.path.startswith("/jackline/v1/admin/approvals/approval-1"):
+                self._reply(
+                    {
+                        "approval": {"id": "approval-1", "tool": "refund_order", "status": "pending"},
+                        "votes": [],
+                        "escalations": [],
+                        "audit": [],
+                        "required_approvals": 1,
+                    }
+                )
+                return
+            self._reply(
+                {
+                    "pending": [{"id": "approval-1", "tool": "refund_order", "status": "pending"}],
+                    "recent": [],
+                    "required_approvals": 1,
+                }
+            )
+
+        def do_POST(self):
+            length = int(self.headers.get("content-length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            calls.append(("POST", self.path, self.headers.get("Authorization"), body))
+            if self.path.endswith("/approve"):
+                self._reply({"id": "approval-1", "status": "approved", "by": "alice"})
+            else:
+                self._reply({"error": {"message": "not pending"}}, 404)
+
+    gateway = ThreadingHTTPServer(("127.0.0.1", 0), FakeGateway)
+    gateway_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    gateway_thread.start()
+    gateway_url = f"http://127.0.0.1:{gateway.server_address[1]}"
+    env_name = "JLTEST_DEVTOOLS_GATEWAY_ADMIN_KEY"
+    import os
+
+    os.environ[env_name] = "secret-admin-key"
+    server = create_server(
+        journal=tmp_path / "runs.db",
+        port=0,
+        gateway_url=gateway_url,
+        admin_key_env=env_name,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def post(path, body, headers=None):
+        req = Request(
+            f"{base}{path}",
+            data=json.dumps(body).encode(),
+            headers={"content-type": "application/json", **(headers or {})},
+            method="POST",
+        )
+        try:
+            with urlopen(req) as resp:
+                return resp.status, json.loads(resp.read())
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        health = json.loads(urlopen(f"{base}/api/health").read())
+        assert health["approvals"] is True
+        html = urlopen(f"{base}/").read().decode()
+        assert "tabApprovals" in html and "renderApprovals" in html and "/api/approvals/" in html
+        # GET list forwards the query string and adds the admin key server-side.
+        data = json.loads(urlopen(f"{base}/api/approvals?status=pending&tool=refund_order").read())
+        assert data["pending"][0]["id"] == "approval-1"
+        assert calls[-1][0] == "GET"
+        assert calls[-1][1] == "/jackline/v1/admin/approvals?status=pending&tool=refund_order"
+        assert calls[-1][2] == "Bearer secret-admin-key"
+        # Detail endpoint.
+        detail = json.loads(urlopen(f"{base}/api/approvals/approval-1").read())
+        assert detail["approval"]["id"] == "approval-1"
+        assert calls[-1][1] == "/jackline/v1/admin/approvals/approval-1"
+        # Same-origin POST proxies body and returns gateway status/body.
+        status, result = post("/api/approvals/approval-1/approve", {"reason": "ok"})
+        assert status == 200 and result["status"] == "approved"
+        assert calls[-1][:2] == ("POST", "/jackline/v1/admin/approvals/approval-1/approve")
+        assert calls[-1][2] == "Bearer secret-admin-key"
+        assert calls[-1][3] == {"reason": "ok"}
+        # Cross-origin writes are rejected before reaching the gateway.
+        before = len(calls)
+        status, err = post(
+            "/api/approvals/approval-1/deny",
+            {},
+            headers={"origin": "http://evil.example"},
+        )
+        assert status == 403 and "cross-origin" in err["error"]
+        assert len(calls) == before
+        # Gateway errors are relayed.
+        status, err = post("/api/approvals/missing/deny", {})
+        assert status == 404 and "not pending" in err["error"]["message"]
+        # The admin secret never appears in response bodies.
+        raw = urlopen(f"{base}/api/approvals").read().decode()
+        assert "secret-admin-key" not in raw
+    finally:
+        server.shutdown()
+        server.server_close()
+        gateway.shutdown()
+        gateway.server_close()
+        os.environ.pop(env_name, None)
+
+    # Without gateway configuration the UI still works and the queue is disabled.
+    plain = create_server(journal=tmp_path / "runs.db", port=0)
+    thread = threading.Thread(target=plain.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{plain.server_address[1]}"
+    try:
+        assert json.loads(urlopen(f"{base}/api/health").read())["approvals"] is False
+        data = json.loads(urlopen(f"{base}/api/approvals").read())
+        assert data["configured"] is False and data["pending"] == []
+        req = Request(
+            f"{base}/api/approvals/approval-1/approve",
+            data=b"{}",
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        try:
+            urlopen(req)
+            raise AssertionError("disabled approvals proxy should return 503")
+        except HTTPError as exc:
+            assert exc.code == 503
+    finally:
+        plain.shutdown()
+        plain.server_close()
