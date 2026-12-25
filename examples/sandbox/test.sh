@@ -4,6 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 export JACKLINE_GATEWAY_KEY=test-key-$RANDOM
+# The gateway now refuses an empty provider key at startup (env or *_FILE);
+# the recipe doesn't call a model, so a placeholder is enough.
+export OPENAI_API_KEY="${OPENAI_API_KEY:-sk-sandbox-test}"
 dc() { docker compose -f compose.yaml -f compose.test.yaml "$@"; }
 trap 'dc logs gateway | tail -20; dc down -v >/dev/null 2>&1' EXIT
 dc up -d --quiet-pull
