@@ -706,6 +706,28 @@ impl App {
                 "closed calls the last run of the gateway left open"
             );
         }
+        let policy_change = journal.record_policy_version(&config.policy_version, now)?;
+        if policy_change.changed {
+            tracing::info!(
+                policy_version = %config.policy_version,
+                previous = policy_change.previous.as_deref().unwrap_or("none"),
+                "gateway policy loaded"
+            );
+            let detail = format!(
+                "previous={}",
+                policy_change.previous.as_deref().unwrap_or("none")
+            );
+            if let Err(e) = journal.record_admin_audit(
+                now,
+                "gateway",
+                "system",
+                "policy.load",
+                Some(&config.policy_version),
+                Some(&detail),
+            ) {
+                tracing::warn!(error = %e, "recording the policy load audit entry failed");
+            }
+        }
         let budgets = match config.budget_store.kind {
             StoreKind::Memory => {
                 let budgets = Budgets::new(config.budgets.clone());
@@ -1220,6 +1242,7 @@ impl App {
                 .cmp(b["key_id"].as_str().unwrap_or(""))
         });
         json!({
+            "policy_version": self.config.policy_version,
             "frozen": frozen.is_some(),
             "frozen_at_ms": frozen.as_ref().map(|f| f.at_ms),
             "frozen_reason": frozen.as_ref().map(|f| f.reason.clone()),
@@ -1427,6 +1450,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/jackline/v1/budget", get(budget_left))
         .route("/jackline/v1/admin/status", get(admin_status))
         .route("/jackline/v1/admin/audit", get(admin_audit))
+        .route("/jackline/v1/admin/policy", get(admin_policy))
         .route(
             "/jackline/v1/admin/freeze",
             axum::routing::post(admin_freeze),
@@ -1787,6 +1811,31 @@ async fn admin_audit(
     }
     match app.journal.admin_audit(audit_limit(&query)) {
         Ok(entries) => crate::json_response(json!({"entries": entries})).into_response(),
+        Err(e) => api_error(
+            Endpoint::Other,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "jackline_journal_unavailable",
+            "journal_unavailable",
+            &format!("Jackline gateway: {e}"),
+            Value::Null,
+        ),
+    }
+}
+
+async fn admin_policy(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = app.admin_authorized(&headers, AdminCapability::View).await {
+        return resp;
+    }
+    match app.journal.policy_history(audit_limit(&query)) {
+        Ok(history) => crate::json_response(json!({
+            "version": app.config.policy_version,
+            "history": history,
+        }))
+        .into_response(),
         Err(e) => api_error(
             Endpoint::Other,
             StatusCode::SERVICE_UNAVAILABLE,

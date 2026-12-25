@@ -866,6 +866,9 @@ pub struct Config {
     pub alerts: AlertsConfig,
     pub otel: OtelConfig,
     pub delegation: Option<DelegationConfig>,
+    /// Semantic fingerprint of the safety-relevant configuration. Stable across
+    /// comments, TOML ordering and operational settings such as listen/journal.
+    pub policy_version: String,
 }
 
 fn micros(usd: f64, what: &str) -> Result<u64> {
@@ -892,6 +895,7 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
+        let policy_version = policy_version_from_text(text)?;
         let mut raw: RawConfig = toml::from_str(text)?;
         if raw.budget_store.kind == StoreKind::Postgres
             && raw.budget_store.url_env == default_redis_env()
@@ -1089,6 +1093,7 @@ impl Config {
             }
         }
         Ok(Config {
+            policy_version,
             listen: raw.listen,
             mode: raw.mode,
             journal: raw.journal,
@@ -1180,6 +1185,67 @@ impl Prices {
             .max_by_key(|k| k.len())
             .cloned()
     }
+}
+
+/// Top-level config keys that are operational rather than policy. Everything
+/// else (policies, budgets, prices, auth scopes, redaction, egress, approvals,
+/// tripwires, delegation, refusals, ...) is covered by `policy_version`.
+const POLICY_VERSION_EXCLUDED: &[&str] = &[
+    "listen",
+    "mode",
+    "journal",
+    "on_journal_error",
+    "max_request_bytes",
+    "upstream",
+    "anthropic",
+    "gemini",
+    "bedrock",
+    "budget_store",
+    "admin",
+    "otel",
+    "alerts",
+    "brakes",
+];
+
+fn normalize_toml_value(value: toml::Value) -> serde_json::Value {
+    use serde_json::Value as Json;
+    match value {
+        toml::Value::String(s) => Json::String(s),
+        toml::Value::Integer(i) => Json::Number(i.into()),
+        toml::Value::Float(f) => serde_json::Number::from_f64(f)
+            .map(Json::Number)
+            .unwrap_or(Json::Null),
+        toml::Value::Boolean(b) => Json::Bool(b),
+        toml::Value::Datetime(d) => Json::String(d.to_string()),
+        toml::Value::Array(items) => {
+            Json::Array(items.into_iter().map(normalize_toml_value).collect())
+        }
+        toml::Value::Table(table) => {
+            let mut keys: Vec<String> = table.keys().cloned().collect();
+            keys.sort();
+            let mut map = serde_json::Map::new();
+            for key in keys {
+                if let Some(v) = table.get(&key) {
+                    map.insert(key, normalize_toml_value(v.clone()));
+                }
+            }
+            Json::Object(map)
+        }
+    }
+}
+
+/// Compute the semantic policy version of a TOML gateway config.
+pub fn policy_version_from_text(text: &str) -> Result<String> {
+    let doc: toml::Value = toml::from_str(text)?;
+    let toml::Value::Table(mut table) = doc else {
+        bail!("gateway config must be a TOML table");
+    };
+    for key in POLICY_VERSION_EXCLUDED {
+        table.remove(*key);
+    }
+    let canonical = normalize_toml_value(toml::Value::Table(table));
+    let bytes = serde_json::to_vec(&canonical)?;
+    Ok(format!("blake3:{}", blake3::hash(&bytes).to_hex()))
 }
 
 #[cfg(test)]
@@ -1467,5 +1533,59 @@ mod tests {
             "{EXAMPLE}\n[admin.oidc]\nissuer = \"https://idp\"\naudience = \"a\"\nrole_map = {{ \"g\" = \"root\" }}\n"
         ))
         .is_err());
+    }
+
+    #[test]
+    fn policy_version_is_semantic_stable_and_ignores_operational_fields() {
+        let base = Config::parse(EXAMPLE).unwrap();
+        assert!(base.policy_version.starts_with("blake3:"));
+        assert_eq!(base.policy_version.len(), "blake3:".len() + 64);
+
+        // Comments, whitespace and table ordering don't change the version.
+        let reordered = r#"
+            journal = "gateway.db"
+            [prices."gpt-5.5"]
+            output = 10.0
+            cached_input = 0.125
+            input = 1.25
+            [upstream]
+            base_url = "https://api.openai.com/v1"
+            [[budget]]
+            calls_per_minute = 60
+            usd_per_day = 2
+            scope = "platform/org:*/store:*"
+        "#;
+        assert_eq!(
+            Config::parse(reordered).unwrap().policy_version,
+            base.policy_version
+        );
+
+        // Operational settings don't change the policy version.
+        let operational = EXAMPLE.replace(
+            "journal = \"gateway.db\"",
+            "journal = \"gateway.db\"\nlisten = \"127.0.0.1:9999\"\nmode = \"enforce\"",
+        ) + "\n[admin]\nkey_env = \"OTHER_ADMIN\"\n[otel]\nendpoint = \"http://127.0.0.1:4318\"\n[alerts]\nwebhook_url = \"http://127.0.0.1:9998/alert\"\n";
+        assert_eq!(
+            Config::parse(&operational).unwrap().policy_version,
+            base.policy_version
+        );
+
+        // Safety-relevant changes do change the policy version.
+        let budget_changed = EXAMPLE.replace("usd_per_day = 2", "usd_per_day = 3");
+        assert_ne!(
+            Config::parse(&budget_changed).unwrap().policy_version,
+            base.policy_version
+        );
+        let price_changed = EXAMPLE.replace("input = 1.25", "input = 2.25");
+        assert_ne!(
+            Config::parse(&price_changed).unwrap().policy_version,
+            base.policy_version
+        );
+        let policy_changed =
+            format!("{EXAMPLE}\n[policy.support]\nallow_tools = [\"refund_order\"]\n");
+        assert_ne!(
+            Config::parse(&policy_changed).unwrap().policy_version,
+            base.policy_version
+        );
     }
 }

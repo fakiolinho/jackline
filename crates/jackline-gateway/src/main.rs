@@ -81,6 +81,11 @@ enum Command {
         #[arg(long)]
         policy: Option<String>,
     },
+    /// Policy version, recorded history and drift check for a config.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
     /// Check the journal's hash chains and its log of erasures.
     Verify {
         #[arg(long)]
@@ -171,6 +176,36 @@ enum Command {
         /// Environment variable holding the admin key.
         #[arg(long, global = true, default_value = "JACKLINE_ADMIN_KEY")]
         admin_key_env: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCommand {
+    /// Print the semantic policy version of a config file.
+    Version {
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List policy versions recorded in a journal, newest first.
+    History {
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check that a config matches the journal's latest recorded policy
+    /// version; exits 1 on drift.
+    Check {
+        #[arg(long, default_value = "jackline.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        journal: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -599,6 +634,78 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Policy { command } => match command {
+            PolicyCommand::Version { config, json } => {
+                let path = config.display().to_string();
+                let config = Config::load(&config)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "policy_version": config.policy_version,
+                            "config": path
+                        }))?
+                    );
+                } else {
+                    println!("{}", config.policy_version);
+                }
+                Ok(())
+            }
+            PolicyCommand::History {
+                config,
+                journal,
+                json,
+            } => {
+                let path = journal_path(journal, &config)?;
+                let rows = Journal::open_read_only(&path)?.policy_history(100)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                } else if rows.is_empty() {
+                    println!("No policy versions recorded.");
+                } else {
+                    for row in rows {
+                        println!("{} {}", row.recorded_ms, row.version);
+                    }
+                }
+                Ok(())
+            }
+            PolicyCommand::Check {
+                config,
+                journal,
+                json,
+            } => {
+                let config_path = config;
+                let config = Config::load(&config_path)?;
+                let path = journal_path(journal, &config_path)?;
+                let latest = Journal::open_read_only(&path)?.latest_policy_version()?;
+                let matches = latest.as_deref() == Some(config.policy_version.as_str());
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "policy_version": config.policy_version,
+                            "journal_version": latest,
+                            "matches": matches
+                        }))?
+                    );
+                } else if matches {
+                    println!(
+                        "ok: config matches journal policy {}",
+                        config.policy_version
+                    );
+                } else {
+                    eprintln!(
+                        "drift: config policy {} != journal policy {}",
+                        config.policy_version,
+                        latest.as_deref().unwrap_or("none")
+                    );
+                }
+                if !matches {
+                    std::process::exit(1);
+                }
+                Ok(())
+            }
+        },
         Command::Verify { journal, config } => {
             let path = journal_path(journal, &config)?;
             let problems = Journal::open_read_only(&path)?.verify()?;

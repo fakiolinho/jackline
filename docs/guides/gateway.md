@@ -722,6 +722,24 @@ A labelled corpus of over 400 commands ([`crates/jackline-gateway/tests/shell_co
 
 This is coarse tainting, as in FIDES: once untrusted text is in the context, every `requires_trusted` tool is refused until the result is endorsed. It's safe, but it costs legitimate tasks. On AgentDojo, strict labels completed 35% of tasks, against 90% without them.
 
+## Policy versioning and drift detection
+
+Every parsed config gets a semantic `policy_version` (`blake3:<hex>`). It hashes the safety-relevant top-level config (policies, scope policies, budgets, prices, auth scopes, redaction, payload rules, egress/proxy, approvals, tripwires, delegation, refusals, etc.) in a canonical form, so comments, whitespace and TOML key order don't change it, and operational settings (`listen`, `mode`, `journal`, upstream endpoints/keys, budget store, admin, OTel, alerts, brakes) don't either. Change a policy rule, budget, price or scope and the version changes.
+
+```bash
+jackline-gateway policy version --config jackline.toml
+# blake3:...
+jackline-gateway policy version --config jackline.toml --json
+
+# Versions recorded in a journal, newest first:
+jackline-gateway policy history --journal gateway.db
+
+# Deploy/CI gate: exit 1 when the config no longer matches the journal's latest version:
+jackline-gateway policy check --config jackline.toml --journal gateway.db --json
+```
+
+At startup the gateway records a new `policy_versions` row only when the version differs from the last one in that journal, logs it, and writes a `policy.load` entry to the admin audit log (`actor="gateway"`, `role="system"`, detail includes `previous=...`). `GET /jackline/v1/admin/status` includes `policy_version`; `GET /jackline/v1/admin/policy?limit=50` returns the current version plus recorded history (requires `viewer` or above). That gives reviewers a durable record of which policy version a gateway ran with and lets CI catch configuration drift before deployment. Signed bundles, review/promotion workflow and rollback are the next steps in the [enterprise roadmap](../enterprise-roadmap.md).
+
 ## Payloads, redaction and retention
 
 By default the journal keeps hashes of each prompt and output, never their text. Choose per scope:
