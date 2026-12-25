@@ -99,6 +99,8 @@ pub struct App {
     pub(crate) approvals: Option<Arc<crate::approvals::ApprovalService>>,
     /// Escalation tiers for pending approvals.
     pub(crate) approval_escalations: Vec<ApprovalEscalation>,
+    /// Slack interactivity runtime for approving/denying from Slack buttons.
+    pub(crate) slack_approvals: Option<Arc<SlackApprovalRuntime>>,
     /// Optional outbound incident alert webhook.
     pub(crate) alerts: Option<Arc<crate::alerts::AlertService>>,
     /// Optional OpenTelemetry OTLP/HTTP export.
@@ -118,6 +120,13 @@ pub(crate) struct ApprovalEscalation {
     pub index: u32,
     /// Tier-specific webhook; `None` uses the global `[alerts]` service.
     pub alerts: Option<Arc<crate::alerts::AlertService>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SlackApprovalRuntime {
+    pub secret: Vec<u8>,
+    pub users: HashMap<String, String>,
+    pub max_skew_seconds: u64,
 }
 
 #[derive(Clone)]
@@ -585,6 +594,23 @@ impl App {
             admin_enabled,
             alerts.clone(),
         )?;
+        let slack_approvals = match &config.approvals.slack {
+            Some(cfg) => {
+                let secret = secrets::required(&cfg.signing_secret_env).with_context(|| {
+                    "approvals.slack is configured, but its signing secret isn't set"
+                })?;
+                Some(Arc::new(SlackApprovalRuntime {
+                    secret: secret.into_bytes(),
+                    users: cfg
+                        .users
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    max_skew_seconds: cfg.max_skew_seconds,
+                }))
+            }
+            None => None,
+        };
         let otel = crate::otel::exporter_from_config(&config.otel)?;
         let delegation = match &config.delegation {
             Some(d) => {
@@ -647,6 +673,7 @@ impl App {
             brake_results: Mutex::new(Vec::new()),
             approvals,
             approval_escalations,
+            slack_approvals,
             alerts,
             otel,
             delegation,
@@ -1337,6 +1364,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/jackline/v1/admin/approvals/{id}/deny",
             axum::routing::post(admin_deny),
+        )
+        .route(
+            "/jackline/v1/approvals/slack",
+            axum::routing::post(slack_approval_action),
         )
         .fallback(proxy)
         .with_state(app)
@@ -2106,7 +2137,7 @@ async fn admin_approval_decision(
     let now = now_ms();
     let _ = app.journal.expire_pending_approvals(now);
     let required = app.config.approvals.required_approvals;
-    match app.journal.decide_approval_quorum(
+    let outcome = app.journal.decide_approval_quorum(
         &id,
         status,
         &identity.actor,
@@ -2114,7 +2145,22 @@ async fn admin_approval_decision(
         Some(&reason),
         now,
         required,
-    ) {
+    );
+    finish_approval_decision(&app, &id, status, &identity, &by, &reason, now, outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_approval_decision(
+    app: &Arc<App>,
+    id: &str,
+    status: &str,
+    identity: &AdminIdentity,
+    by: &str,
+    reason: &str,
+    now: u64,
+    outcome: anyhow::Result<ApprovalDecision>,
+) -> Response {
+    match outcome {
         Ok(ApprovalDecision::Decided(row)) => {
             app.metrics.count(if status == "approved" {
                 "admin_approve"
@@ -2122,17 +2168,17 @@ async fn admin_approval_decision(
                 "admin_deny"
             });
             app.record_admin_audit(
-                &identity,
+                identity,
                 if status == "approved" {
                     "approval.approve"
                 } else {
                     "approval.deny"
                 },
-                Some(&id),
+                Some(id),
                 Some(&format!("by={by} reason={reason}")),
                 now,
             );
-            let votes = app.journal.approval_votes(&id).unwrap_or_default();
+            let votes = app.journal.approval_votes(id).unwrap_or_default();
             let mut value = serde_json::to_value(&row).unwrap_or(Value::Null);
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("votes".into(), serde_json::json!(votes));
@@ -2146,9 +2192,9 @@ async fn admin_approval_decision(
         }) => {
             app.metrics.count("admin_approval_vote");
             app.record_admin_audit(
-                &identity,
+                identity,
                 "approval.vote",
-                Some(&id),
+                Some(id),
                 Some(&format!(
                     "by={by} reason={reason} remaining_approvals={remaining}"
                 )),
@@ -2180,6 +2226,239 @@ async fn admin_approval_decision(
             Value::Null,
         ),
     }
+}
+
+fn slack_form_payload(body: &str) -> Option<String> {
+    let raw = body
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("payload="))?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = raw.get(i + 1..i + 3)?;
+                let byte = u8::from_str_radix(hex, 16).ok()?;
+                out.push(byte);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `POST /jackline/v1/approvals/slack`: Slack interactive button actions.
+/// The request is authenticated by Slack's request signature, and the Slack
+/// member must be mapped in `[approvals.slack] users`.
+async fn slack_approval_action(State(app): State<Arc<App>>, req: Request) -> Response {
+    let endpoint = Endpoint::Other;
+    let Some(runtime) = app.slack_approvals.clone() else {
+        return api_error(
+            endpoint,
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "slack_approvals_disabled",
+            "Jackline gateway: Slack approval actions are not configured.",
+            Value::Null,
+        );
+    };
+    let headers = req.headers().clone();
+    let bytes = match axum::body::to_bytes(req.into_body(), 256 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "slack_payload_too_large",
+                "Jackline gateway: Slack payload is too large.",
+                Value::Null,
+            )
+        }
+    };
+    let body = match String::from_utf8(bytes.to_vec()) {
+        Ok(s) => s,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "slack_payload_invalid",
+                "Jackline gateway: Slack payload isn't valid UTF-8.",
+                Value::Null,
+            )
+        }
+    };
+    let timestamp = header(&headers, "x-slack-request-timestamp").unwrap_or("");
+    let Ok(ts) = timestamp.parse::<u64>() else {
+        return api_error(
+            endpoint,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "slack_signature_invalid",
+            "Jackline gateway: missing or invalid Slack request timestamp.",
+            Value::Null,
+        );
+    };
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if ts.abs_diff(now_secs) > runtime.max_skew_seconds {
+        return api_error(
+            endpoint,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "slack_signature_invalid",
+            "Jackline gateway: Slack request timestamp is outside the allowed skew.",
+            Value::Null,
+        );
+    }
+    let Some(signature) = header(&headers, "x-slack-signature")
+        .and_then(|s| s.strip_prefix("v0="))
+        .and_then(|s| hex::decode(s).ok())
+    else {
+        return api_error(
+            endpoint,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "slack_signature_invalid",
+            "Jackline gateway: missing or invalid Slack request signature.",
+            Value::Null,
+        );
+    };
+    {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&runtime.secret)
+            .expect("HMAC accepts any signing secret length");
+        mac.update(format!("v0:{timestamp}:{body}").as_bytes());
+        if mac.verify_slice(&signature).is_err() {
+            return api_error(
+                endpoint,
+                StatusCode::UNAUTHORIZED,
+                "invalid_request_error",
+                "slack_signature_invalid",
+                "Jackline gateway: Slack request signature doesn't match.",
+                Value::Null,
+            );
+        }
+    }
+    let Some(decoded) = slack_form_payload(&body) else {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "slack_payload_invalid",
+            "Jackline gateway: Slack request has no payload field.",
+            Value::Null,
+        );
+    };
+    let payload: Value = match serde_json::from_str(&decoded) {
+        Ok(v) => v,
+        Err(_) => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "slack_payload_invalid",
+                "Jackline gateway: Slack payload isn't valid JSON.",
+                Value::Null,
+            )
+        }
+    };
+    if payload.get("type").and_then(Value::as_str) != Some("block_actions") {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "slack_payload_invalid",
+            "Jackline gateway: expected a Slack block_actions payload.",
+            Value::Null,
+        );
+    }
+    let slack_user = payload
+        .pointer("/user/id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(actor) = runtime.users.get(slack_user) else {
+        return api_error(
+            endpoint,
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "slack_user_forbidden",
+            "Jackline gateway: this Slack member isn't mapped to an approver.",
+            Value::Null,
+        );
+    };
+    let mut action_pair: Option<(&str, &str)> = None;
+    for action in payload
+        .get("actions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let action_id = action
+            .get("action_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let value = action.get("value").and_then(Value::as_str).unwrap_or("");
+        if !value.is_empty() && matches!(action_id, "jackline_approve" | "jackline_deny") {
+            action_pair = Some((action_id, value));
+            break;
+        }
+    }
+    let Some((action_id, approval_id)) = action_pair else {
+        return api_error(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "slack_action_invalid",
+            "Jackline gateway: expected a Jackline approve or deny button action.",
+            Value::Null,
+        );
+    };
+    let (status, reason) = if action_id == "jackline_approve" {
+        ("approved", "approved via Slack")
+    } else {
+        ("denied", "denied via Slack")
+    };
+    let identity = AdminIdentity {
+        actor: actor.clone(),
+        role: AdminRole::Approver,
+        fixed_actor: true,
+    };
+    let now = now_ms();
+    let _ = app.journal.expire_pending_approvals(now);
+    let required = app.config.approvals.required_approvals;
+    let outcome = app.journal.decide_approval_quorum(
+        approval_id,
+        status,
+        &identity.actor,
+        &identity.actor,
+        Some(reason),
+        now,
+        required,
+    );
+    finish_approval_decision(
+        &app,
+        approval_id,
+        status,
+        &identity,
+        &identity.actor,
+        reason,
+        now,
+        outcome,
+    )
 }
 
 async fn admin_approve(

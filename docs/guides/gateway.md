@@ -715,6 +715,28 @@ A background sweep (every second) emits a signed `approval_escalated` alert even
 
 The decision and requester details are journaled in `tool_detail` (`approval.status`, `by`, `reason`, `digest`), and the report/tool verdict is `ok` when approved, `blocked_flow` when denied or timed out. Shadow mode never calls the webhook or admin API; it records `would_block_flow`.
 
+**Slack approve/deny buttons.** With `[alerts] format = "slack"`, `approval_requested` and `approval_escalated` alerts include Approve/Deny buttons carrying the approval id. Route the Slack app's interactivity request URL to `https://<gateway>/jackline/v1/approvals/slack` and map Slack member ids to actor names:
+
+```toml
+[alerts]
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+format = "slack"
+
+[approvals]
+timeout_seconds = 120
+required_approvals = 2
+
+[approvals.slack]
+signing_secret_env = "JACKLINE_SLACK_SIGNING_SECRET"  # supports *_FILE
+max_skew_seconds = 300
+
+[approvals.slack.users]
+U_ALICE = "alice@corp.example"
+U_BOB = "bob@corp.example"
+```
+
+The endpoint verifies `x-slack-request-timestamp` and the `v0=` HMAC-SHA256 signature over the raw request (`v0:<timestamp>:<body>`) before parsing `payload=`, rejects unmapped members with 403, and records the mapped actor as an `approver` vote through the same quorum/journal/audit path as admin decisions (`approval.vote` or `approval.approve`/`approval.deny`, detail notes `via Slack`). Buttons for another approval id, tampered/stale requests, duplicate votes and quorum behaviour all follow the normal rules. Native interactive Teams/PagerDuty/Jira connectors and outbound formatting for providers beyond Slack/Teams remain future work; a generic webhook bridge can call the admin API instead.
+
 `examples/approvals/webhook.py --decision approve|deny|prompt` is a local webhook for trying this out; replace it with your own approval service (Slack, ticketing, review UI). In the library, approvals also pause and resume runs across processes (see [Approvals](../concepts/approvals.md)); the gateway holds the live HTTP request while waiting, persists the pending request, and consumes an approved decision on retry after a restart.
 
 ### Shell tools
@@ -1224,7 +1246,10 @@ the body is the full Jackline JSON below; `format = "slack"` renders a compact
 Slack/Teams-compatible `{"text": ...}` message and `format = "teams"` renders a
 Teams `MessageCard` (HMAC signing, when configured, covers the rendered body).
 Both formatted payloads include only metadata fields and never arguments,
-labels, prompts or outputs. `approval_requested` fires once when a
+labels, prompts or outputs. Slack `approval_requested` and
+`approval_escalated` payloads also include `blocks` with Approve/Deny buttons
+whose values are the approval id, ready for `[approvals.slack]` above.
+`approval_requested` fires once when a
 new exact-call approval is journaled, with `approval_id`, `run_id`, `scope`,
 `tool`, `reason` and `expires_at_ms` (never arguments, labels, prompts or
 outputs), so a Slack/Teams/PagerDuty bridge can notify an approver who decides

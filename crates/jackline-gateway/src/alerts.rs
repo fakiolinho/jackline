@@ -229,7 +229,7 @@ impl AlertService {
 pub fn format_alert_payload(format: AlertFormat, payload: &Value) -> Value {
     match format {
         AlertFormat::Generic => payload.clone(),
-        AlertFormat::Slack => json!({"text": alert_text(payload)}),
+        AlertFormat::Slack => slack_payload(payload),
         AlertFormat::Teams => {
             let event = payload["event"].as_str().unwrap_or("alert");
             json!({
@@ -242,6 +242,34 @@ pub fn format_alert_payload(format: AlertFormat, payload: &Value) -> Value {
             })
         }
     }
+}
+
+fn slack_payload(payload: &Value) -> Value {
+    let text = alert_text(payload);
+    let event = payload["event"].as_str().unwrap_or("");
+    let approval_id = payload["approval_id"].as_str().unwrap_or("");
+    if approval_id.is_empty() || !matches!(event, "approval_requested" | "approval_escalated") {
+        return json!({"text": text});
+    }
+    let button = |action_id: &str, label: &str, style: &str| {
+        json!({
+            "type": "button",
+            "text": {"type": "plain_text", "text": label},
+            "style": style,
+            "action_id": action_id,
+            "value": approval_id,
+        })
+    };
+    json!({
+        "text": text,
+        "blocks": [
+            {"type": "section", "text": {"type": "mrkdwn", "text": text}},
+            {"type": "actions", "elements": [
+                button("jackline_approve", "Approve", "primary"),
+                button("jackline_deny", "Deny", "danger"),
+            ]},
+        ],
+    })
 }
 
 fn alert_text(payload: &Value) -> String {
@@ -306,6 +334,11 @@ mod tests {
         assert!(text.contains("run-1"));
         assert!(text.contains("refund_order"));
         assert!(!text.contains("input") && !text.contains("arguments"));
+        let elements = slack["blocks"][1]["elements"].as_array().unwrap();
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0]["action_id"], "jackline_approve");
+        assert_eq!(elements[0]["value"], "abc");
+        assert_eq!(elements[1]["action_id"], "jackline_deny");
         let teams = format_alert_payload(AlertFormat::Teams, &payload);
         assert_eq!(teams["@type"], "MessageCard");
         assert_eq!(teams["summary"], "Jackline alert: approval_requested");
