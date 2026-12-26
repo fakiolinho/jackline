@@ -16,6 +16,7 @@ import json
 import random as _random
 import re
 import subprocess
+import threading
 import time
 import uuid as _uuid
 from collections.abc import Awaitable, Callable
@@ -220,6 +221,45 @@ def _cost_from_kernel(c: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------- tools and capabilities
 
 
+async def _run_sync_callable(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+    """Run a synchronous tool off the event loop so deadlines can cut it off.
+
+    Python cannot kill a thread, so a sync tool that is still running at the
+    deadline may finish late in the background; the run stops waiting for it
+    and journals the deadline failure, and late network/subprocess calls lose
+    strict-mode mediation because the mediated effect has ended.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[Any] = loop.create_future()
+    context = contextvars.copy_context()
+    name = f"jackline-sync-{getattr(fn, '__name__', 'tool')}"[:64]
+
+    def deliver(result: Any, error: BaseException | None) -> None:
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+
+    def worker() -> None:
+        try:
+            result = context.run(lambda: fn(**kwargs))
+        except BaseException as exc:
+            try:
+                loop.call_soon_threadsafe(deliver, None, exc)
+            except RuntimeError:
+                pass
+        else:
+            try:
+                loop.call_soon_threadsafe(deliver, result, None)
+            except RuntimeError:
+                pass
+
+    threading.Thread(target=worker, name=name, daemon=True).start()
+    return await future
+
+
 @dataclass
 class Tool:
     fn: Callable[..., Any]
@@ -237,7 +277,9 @@ class Tool:
     async def _invoke(self, kwargs: dict[str, Any], ctx: EffectContext) -> Any:
         if self.ctx_param:
             kwargs = {**kwargs, self.ctx_param: ctx}
-        result = self.fn(**kwargs)
+        if inspect.iscoroutinefunction(self.fn):
+            return await self.fn(**kwargs)
+        result = await _run_sync_callable(self.fn, kwargs)
         if inspect.isawaitable(result):
             result = await result
         return result
