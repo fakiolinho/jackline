@@ -1800,6 +1800,16 @@ def cmd_prompts(args: argparse.Namespace) -> int:
         _emit(report, args.json, render)
         return 0
     raise _UsageError("unknown prompts command")
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from . import mcp_server
+
+    mcp_server.serve(
+        journal=args.journal,
+        datasets=args.dataset,
+        annotations=args.annotations,
+        eval_reports=args.eval_report,
+    )
+    return 0
 
 
 # ---------------------------------------------------------------- main
@@ -2088,6 +2098,11 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--budget-usd", type=float, default=0.25, help="hard per-call budget in dollars (default 0.25)")
     q.add_argument("--out", help="write the JSON report to this file")
     q.set_defaults(fn=cmd_prompts, prompts_action="play")
+    p = sub.add_parser("mcp", help="read-only MCP server for runs, datasets, evals and annotations")
+    p.add_argument("--dataset", action="append", help="configured dataset file/directory (repeatable)")
+    p.add_argument("--annotations", help="annotation JSONL file (default: <journal>.annotations.jsonl)")
+    p.add_argument("--eval-report", action="append", help="configured eval report file/directory (repeatable)")
+    p.set_defaults(fn=cmd_mcp)
     args = parser.parse_args(argv)
     try:
         # Opening a journal that doesn't exist would create an empty one.

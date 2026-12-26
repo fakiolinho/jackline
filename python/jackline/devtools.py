@@ -213,7 +213,163 @@ def _otlp_json_spans(payload: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _trace_summaries(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _trace_metadata(
+    annotations_path: Any, evals: Any, spans: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Annotations and eval results for overlaying on trace summaries."""
+    annotations: list[dict[str, Any]] = []
+    try:
+        annotations = _annotations.all(annotations_path or _annotations.default_path(None))
+    except Exception:
+        annotations = []
+    reports: list[dict[str, Any]] = []
+    try:
+        reports = _eval_reports(evals)
+    except Exception:
+        reports = []
+    return annotations, reports
+
+
+def _trace_overlay(
+    trace_id: str,
+    run_id: str | None,
+    spans: list[dict[str, Any]],
+    annotations: list[dict[str, Any]],
+    evals: list[dict[str, Any]],
+) -> dict[str, Any]:
+    span_ids = {str(s.get("span_id")) for s in spans if s.get("span_id")}
+    labels: list[str] = []
+    statuses: list[str] = []
+    for ann in annotations:
+        matches = (
+            (run_id and ann.get("run_id") == run_id)
+            or ann.get("trace_id") == trace_id
+            or (ann.get("span_id") in span_ids)
+        )
+        if not matches:
+            continue
+        label = ann.get("adjudicated_label") or ann.get("label")
+        if label and str(label) not in labels:
+            labels.append(str(label))
+        status = str(ann.get("status") or "open")
+        if status not in statuses:
+            statuses.append(status)
+    eval_passed = 0
+    eval_failed = 0
+    eval_names: list[str] = []
+    for report in evals:
+        report_cases = report.get("cases") or []
+        matched = [c for c in report_cases if isinstance(c, dict) and run_id and c.get("run_id") == run_id]
+        if not matched:
+            continue
+        if report.get("name") and str(report["name"]) not in eval_names:
+            eval_names.append(str(report["name"]))
+        for case in matched:
+            if case.get("passed"):
+                eval_passed += 1
+            else:
+                eval_failed += 1
+    return {
+        "annotation_labels": labels,
+        "annotation_statuses": statuses,
+        "annotation_count": len(labels),
+        "eval_passed": eval_passed,
+        "eval_failed": eval_failed,
+        "eval_reports": eval_names,
+    }
+
+
+def _span_matches(span: dict[str, Any], query: str) -> bool:
+    attrs = span.get("attributes") if isinstance(span.get("attributes"), dict) else {}
+    hay = " ".join(
+        str(v)
+        for v in (
+            span.get("name"),
+            span.get("kind"),
+            span.get("run_id"),
+            span.get("trace_id"),
+            span.get("error"),
+            attrs.get("tool.name"),
+            attrs.get("gen_ai.tool.name"),
+            attrs.get("llm.model_name"),
+            attrs.get("openinference.span.kind"),
+        )
+        if v is not None
+    ).lower()
+    return query in hay
+
+
+def _filter_traces(
+    summaries: list[dict[str, Any]],
+    spans: list[dict[str, Any]],
+    params: dict[str, list[str]],
+) -> list[dict[str, Any]]:
+    query = (params.get("q") or [""])[0].strip().lower()
+    status = (params.get("status") or [""])[0].strip().lower()
+    kind = (params.get("kind") or [""])[0].strip().upper()
+    tool = (params.get("tool") or [""])[0].strip()
+    run_id = (params.get("run_id") or [""])[0].strip()
+    annotation = (params.get("annotation") or [""])[0].strip()
+    eval_filter = (params.get("eval") or [""])[0].strip().lower()
+    annotated = (params.get("annotated") or [""])[0].strip().lower()
+    by_trace: dict[str, list[dict[str, Any]]] = {}
+    for span in spans:
+        by_trace.setdefault(str(span.get("trace_id", "unknown")), []).append(span)
+    out = []
+    for summary in summaries:
+        trace_id = summary["trace_id"]
+        items = by_trace.get(trace_id, [])
+        if status == "error" and not summary.get("has_error"):
+            continue
+        if status == "ok" and summary.get("has_error"):
+            continue
+        if kind and kind not in {str(k).upper() for k in summary.get("kinds", [])}:
+            continue
+        if run_id and summary.get("run_id") != run_id:
+            continue
+        if tool:
+            tools = {
+                str(
+                    (s.get("attributes") or {}).get("tool.name")
+                    or (s.get("attributes") or {}).get("gen_ai.tool.name")
+                    or ""
+                )
+                for s in items
+            }
+            if tool not in tools:
+                continue
+        if annotation and annotation not in summary.get("annotation_labels", []):
+            continue
+        if annotated in ("1", "true", "yes") and not summary.get("annotation_count"):
+            continue
+        if annotated in ("0", "false", "no") and summary.get("annotation_count"):
+            continue
+        if eval_filter == "fail" and not summary.get("eval_failed"):
+            continue
+        if eval_filter == "pass" and not summary.get("eval_passed"):
+            continue
+        if query and not query_in_summary(summary, items, query):
+            continue
+        out.append(summary)
+    return out
+
+
+def query_in_summary(summary: dict[str, Any], spans: list[dict[str, Any]], query: str) -> bool:
+    if (
+        query
+        in " ".join(
+            str(summary.get(k) or "") for k in ("name", "run_id", "trace_id", "annotation_labels", "kinds")
+        ).lower()
+    ):
+        return True
+    return any(_span_matches(span, query) for span in spans)
+
+
+def _trace_summaries(
+    spans: list[dict[str, Any]],
+    annotations: list[dict[str, Any]] | None = None,
+    evals: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     groups: dict[str, list[dict[str, Any]]] = {}
     for span in spans:
         groups.setdefault(str(span.get("trace_id", "unknown")), []).append(span)
@@ -224,19 +380,19 @@ def _trace_summaries(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
         root = roots[0] if roots else items[0]
         start = min((s.get("start_ms") or 0) for s in items)
         end = max((s.get("end_ms") or 0) for s in items)
-        out.append(
-            {
-                "trace_id": trace_id,
-                "name": root.get("name") or trace_id,
-                "run_id": root.get("run_id"),
-                "start_ms": start,
-                "end_ms": end,
-                "duration_ms": max(0, end - start),
-                "span_count": len(items),
-                "has_error": any(s.get("status") == "ERROR" for s in items),
-                "kinds": sorted({str(s.get("kind") or "CHAIN") for s in items}),
-            }
-        )
+        summary = {
+            "trace_id": trace_id,
+            "name": root.get("name") or trace_id,
+            "run_id": root.get("run_id"),
+            "start_ms": start,
+            "end_ms": end,
+            "duration_ms": max(0, end - start),
+            "span_count": len(items),
+            "has_error": any(s.get("status") == "ERROR" for s in items),
+            "kinds": sorted({str(s.get("kind") or "CHAIN") for s in items}),
+        }
+        summary.update(_trace_overlay(trace_id, summary.get("run_id"), items, annotations or [], evals or []))
+        out.append(summary)
     out.sort(key=lambda t: t["start_ms"], reverse=True)
     return out
 
@@ -1030,20 +1186,42 @@ def _handler(
                 return
             if path == "/api/traces":
                 spans = _load_spans(traces_path)
-                summaries = _trace_summaries(spans)
-                trace_id = parse_qs(parsed.query).get("trace_id", [None])[0]
+                annotations, reports = _trace_metadata(
+                    annotations_path or _annotations.default_path(journal_path), evals, spans
+                )
+                summaries = _trace_summaries(spans, annotations, reports)
+                query_params = parse_qs(parsed.query)
+                trace_id = query_params.get("trace_id", [None])[0]
                 if trace_id:
                     items = [s for s in spans if s.get("trace_id") == trace_id]
                     items.sort(key=lambda s: (s.get("start_ms") or 0, s.get("end_ms") or 0))
                     self._json({"trace_id": trace_id, "spans": items})
                 else:
-                    self._json({"traces": summaries, "spans": spans})
+                    matching = _filter_traces(summaries, spans, query_params)
+                    self._json(
+                        {
+                            "traces": matching,
+                            "spans": spans,
+                            "total": len(summaries),
+                            "matching": len(matching),
+                        }
+                    )
                 return
             if path.startswith("/api/traces/"):
                 trace_id = path.removeprefix("/api/traces/").strip("/")
-                items = [s for s in _load_spans(traces_path) if s.get("trace_id") == trace_id]
+                spans = _load_spans(traces_path)
+                items = [s for s in spans if s.get("trace_id") == trace_id]
                 items.sort(key=lambda s: (s.get("start_ms") or 0, s.get("end_ms") or 0))
-                self._json({"trace_id": trace_id, "spans": items})
+                annotations, reports = _trace_metadata(
+                    annotations_path or _annotations.default_path(journal_path), evals, spans
+                )
+                root = next((s for s in items if not s.get("parent_span_id")), items[0] if items else None)
+                overlay = (
+                    _trace_overlay(trace_id, root.get("run_id") if root else None, items, annotations, reports)
+                    if items
+                    else {}
+                )
+                self._json({"trace_id": trace_id, "spans": items, **overlay})
                 return
             if path == "/api/diff":
                 query = parse_qs(parsed.query)
@@ -1789,6 +1967,13 @@ pre { margin:0; padding:10px; background:#0a0f1a; border-radius:6px; overflow:au
   <button class="secondary" id="tabApprovals">Approvals</button>
   <button class="secondary" id="tabCompare">Compare</button>
   <input id="search" placeholder="Search…" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 8px;width:170px">
+  <select id="traceFilter" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 6px">
+    <option value="all">All traces</option>
+    <option value="error">Errors</option>
+    <option value="annotated">Annotated</option>
+    <option value="eval-fail">Eval failed</option>
+    <option value="eval-pass">Eval passed</option>
+  </select>
   <label class="kv" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="live"> Live</label>
   <span style="flex:1"></span>
   <button id="refresh">Refresh</button>
@@ -1814,9 +1999,18 @@ let approvalsData = {configured: false, pending: [], recent: [], required_approv
 let selectedApproval = null;
 let selectedDialogue = null;
 let searchQuery = "";
+let traceFilter = "all";
 let compareLeft = null;
 let compareRight = null;
 let liveTimer = null;
+
+function traceQuery() {
+  if (traceFilter === "error") return "?status=error";
+  if (traceFilter === "annotated") return "?annotated=1";
+  if (traceFilter === "eval-fail") return "?eval=fail";
+  if (traceFilter === "eval-pass") return "?eval=pass";
+  return "";
+}
 
 async function getJSON(url) {
   const r = await fetch(url, {cache:"no-store"});
@@ -1838,7 +2032,7 @@ function matchesSearch(...values) {
 
 async function refresh() {
   if (tab === "dialogue") {
-    const data = await getJSON("/api/traces");
+    const data = await getJSON("/api/traces" + traceQuery());
     traces = data.traces || [];
     $("mode").textContent = `${traces.length} trace${traces.length === 1 ? "" : "s"}`;
     if (selectedDialogue && !traces.find(t => t.trace_id === selectedDialogue)) selectedDialogue = null;
@@ -1849,7 +2043,7 @@ async function refresh() {
     return;
   }
   if (tab === "compare") {
-    const data = await getJSON("/api/traces");
+    const data = await getJSON("/api/traces" + traceQuery());
     traces = data.traces || [];
     $("mode").textContent = `${traces.length} trace${traces.length === 1 ? "" : "s"}`;
     if (compareLeft && !traces.find(t => t.trace_id === compareLeft)) compareLeft = null;
@@ -1903,7 +2097,7 @@ async function refresh() {
     return;
   }
   if (tab === "traces") {
-    const data = await getJSON("/api/traces");
+    const data = await getJSON("/api/traces" + traceQuery());
     traces = data.traces || [];
     $("mode").textContent = `${traces.length} trace${traces.length === 1 ? "" : "s"}`;
     renderSidebar();
@@ -1984,12 +2178,16 @@ function renderSidebar() {
     return;
   }
   if (tab === "traces") {
-    const visible = traces.filter(t => matchesSearch(t.name, t.run_id, t.trace_id, (t.kinds||[]).join(" ")));
+    const visible = traces.filter(t => matchesSearch(t.name, t.run_id, t.trace_id, (t.kinds||[]).join(" "), (t.annotation_labels||[]).join(" ")));
     if (!visible.length) { el.innerHTML = `<div class="empty">No traces</div>`; return; }
-    el.innerHTML = visible.map(t => `<div class="item ${t.trace_id===selectedTrace?"active":""}" data-id="${esc(t.trace_id)}">
+    el.innerHTML = visible.map(t => {
+      const anns = (t.annotation_labels||[]).map(l => `<span class="pill">${esc(l)}</span>`).join("");
+      const evalBadge = (t.eval_failed||t.eval_passed) ? `<span class="${t.eval_failed?"badge-bad":"badge-ok"}">eval ${t.eval_passed||0}/${(t.eval_passed||0)+(t.eval_failed||0)}</span>` : "";
+      return `<div class="item ${t.trace_id===selectedTrace?"active":""}" data-id="${esc(t.trace_id)}">
       <div class="title">${esc(t.name)}</div>
-      <div class="meta"><span class="${t.has_error?"badge-bad":"badge-ok"}">${t.has_error?"error":"ok"}</span><span>${t.span_count} spans</span><span>${fmtMs(t.duration_ms)}</span><span>${esc(t.run_id||"")}</span></div>
-    </div>`).join("");
+      <div class="meta"><span class="${t.has_error?"badge-bad":"badge-ok"}">${t.has_error?"error":"ok"}</span><span>${t.span_count} spans</span><span>${fmtMs(t.duration_ms)}</span><span>${esc(t.run_id||"")}</span>${anns}${evalBadge}</div>
+    </div>`;
+    }).join("");
     el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedTrace = node.dataset.id; selectedSpan = null; renderSidebar(); loadTrace(selectedTrace); });
   } else {
     const visible = runs.filter(r => matchesSearch(r.run_id, r.status));
@@ -2276,9 +2474,11 @@ async function loadTrace(traceId) {
       <button class="secondary" id="promoteBtn">Add run to dataset</button>
       <span id="promoteMsg" class="kv"></span>
     </div>` : "";
+  const traceAnns = (data.annotation_labels || []).map(l => `<span class="pill">${esc(l)}</span>`).join("");
+  const traceEval = (data.eval_failed || data.eval_passed) ? `<span class="${data.eval_failed?"badge-bad":"badge-ok"}">eval ${data.eval_passed||0}/${(data.eval_passed||0)+(data.eval_failed||0)}</span>` : "";
   $("content").innerHTML = `
     <div class="card"><div class="card-head"><span>${esc(root.name)}</span><span class="pill">${esc(root.run_id || traceId)}</span></div>
-    <div class="spans">${promoteHtml}${ordered.map(({s,depth}) => {
+    <div class="spans">${traceAnns} ${traceEval}${promoteHtml}${ordered.map(({s,depth}) => {
       const left = ((s.start_ms - start) / total) * 100;
       const width = Math.max(1, ((s.end_ms - s.start_ms) / total) * 100);
       const active = selectedSpan === s.span_id ? "active" : "";
@@ -2507,6 +2707,7 @@ $("tabApprovals").onclick = () => { tab = "approvals"; selectedApproval = null; 
 $("tabCompare").onclick = () => { tab = "compare"; refresh(); };
 $("refresh").onclick = () => refresh();
 $("search").oninput = (e) => { searchQuery = e.target.value.trim().toLowerCase(); renderSidebar(); };
+$("traceFilter").onchange = (e) => { traceFilter = e.target.value; refresh(); };
 $("live").onchange = (e) => {
   if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
   if (e.target.checked) liveTimer = setInterval(refresh, 2000);
