@@ -1800,6 +1800,8 @@ def cmd_prompts(args: argparse.Namespace) -> int:
         _emit(report, args.json, render)
         return 0
     raise _UsageError("unknown prompts command")
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     from . import mcp_server
 
