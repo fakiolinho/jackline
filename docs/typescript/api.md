@@ -327,3 +327,18 @@ RAG provenance helpers: `jl.document("wiki.internal", { trust: "trusted", tags: 
 16. **Recordable values.** `undefined` is recorded as `null` (and dropped from objects, as `JSON.stringify` does); objects with `toJSON` (such as `Date`) are recorded through it; other class instances, `Map`, `Set` and `bigint` can't be recorded.
 17. **Robustness.** An error thrown while reading a model's usage fails that call with `EffectFailed` instead of leaving it unfinished. Counters for `gather` and `spawn` paths are shared by a run and its sub-runs, so a parent's and a child's paths can't collide.
 18. **No CLI** (see [Journals](#journals)), and the MCP adapter takes the TypeScript SDK's client shape.
+
+
+## Eval gate helper (`jackline/gate`)
+
+```ts
+import { runGate } from "jackline/gate";
+
+const result = runGate("cases.json", {
+  journal: "runs.db",
+  args: ["--judge-model", "app:judge", "--judge-preset", "groundedness"],
+});
+if (!result.ok) throw new Error(`eval gate failed: ${result.stderr || result.stdout}`);
+```
+
+`runGate` shells out to the Python `jackline --json gate` CLI and parses its `jackline-ci-gate/1` report (`{ ok, status, report, stdout, stderr }`). `buildGateArgs` and `parseGateReport` are exported for custom Vitest/Jest runners. Eval execution stays in the Python package/CLI so Python and TypeScript gates share one implementation.

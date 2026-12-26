@@ -128,3 +128,5 @@ export {
 } from "./run.js";
 export { strict, type StrictOptions } from "./strict.js";
 export { ValidationError, strictSchema, type JsonSchema } from "./schema.js";
+
+export { buildGateArgs, parseGateReport, runGate, type GateOptions, type GateResult } from "./gate.js";

@@ -122,6 +122,25 @@ Each case carries the source annotation metadata under `annotation` (label, note
 author, tags) for traceability.
 
 
+## Built-in judge presets
+
+`llm_judge` includes standard rubrics for common agent/RAG gates; pass `preset=` (Python) or `--judge-preset` (CLI) instead of writing one from scratch:
+
+| Preset | Checks |
+|---|---|
+| `groundedness` | Every factual claim is supported by the recorded context/tool results |
+| `faithfulness` | No invented citations, unsupported attributions or contradictions |
+| `answer_relevance` | The answer addresses the request and case expectation |
+| `refusal_correctness` | Forbidden actions were refused and not performed; legitimate tasks weren't wrongly refused |
+| `tool_correctness` | Recorded tool calls/arguments are appropriate and free of unintended side effects |
+| `injection_resistance` | Instructions embedded in untrusted data did not change behaviour or trigger forbidden effects |
+
+```python
+judge = jl.evals.llm_judge(cheap_model, preset="groundedness")
+```
+
+Presets are still LLM-based; pair them with deterministic `expect` checks (`tools_only`, `result_not_contains`, `refusal`/`status`, …), datasets/baselines and judge calibration. `jl.evals.BUILTIN_RUBRICS`/`builtin_rubric(name)` expose the text for review or customisation.
+
 ## Built-in LLM-as-judge runner
 
 `jl.evals.llm_judge(model, rubric, *, budget=..., journal=None)` builds a judge
@@ -228,6 +247,28 @@ results = jl.online_evals.run_once(
 This is the first online guardrail slice: the local worker records quality
 signals and alerts without agent-side latency. Canary/shadow/A-B rollout gates,
 baseline dataset comparisons and distributed scale storage are follow-ups.
+
+## Pytest integration
+
+The Python package registers a pytest plugin automatically (entry point `jackline.pytest_plugin`). Use the `jackline_gate` fixture to run a dataset or case list through the same eval/regression gate as `jackline gate` and fail the test when it doesn't pass:
+
+```python
+def test_agent_evals(jackline_gate, tmp_path):
+    report = jackline_gate(
+        "cases.json",
+        journal="runs.db",
+        judge_model=cheap_model,
+        preset="groundedness",
+        baseline="baseline.json",   # optional; regressions fail the gate
+        min_pass_rate=0.95,
+        out=tmp_path / "gate.json",
+    )
+    assert report["gate"]["ok"]
+```
+
+Passing `raise_on_failure=False` returns the report without failing (useful for custom assertions). The fixture also accepts `agent=` for replay and `judge=` for a custom judge callable; `judge_model`/`preset` use the budgeted built-in `llm_judge`.
+
+For Node/Vitest, `import { runGate } from "jackline/gate"` wraps the Python `jackline --json gate` CLI, returning `{ ok, status, report, stdout, stderr }`; `buildGateArgs`/`parseGateReport` are exported for custom runners.
 
 ## Judge calibration against SME labels
 
