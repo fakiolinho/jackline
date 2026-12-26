@@ -158,6 +158,18 @@ pub struct Interrupted {
     pub reserved_micros: u64,
 }
 
+/// A delegation-ledger settlement waiting to be applied (durable outbox).
+#[derive(Debug, Clone)]
+pub struct OutboxSettlement {
+    pub id: String,
+    pub token_id: String,
+    pub reserved_usd: u64,
+    pub reserved_tokens: u64,
+    pub actual_usd: u64,
+    pub actual_tokens: u64,
+    pub attempts: u32,
+}
+
 pub struct Journal {
     conn: Mutex<Connection>,
     /// Signs run heads (`JACKLINE_JOURNAL_KEY`), so truncation is detected.
@@ -550,6 +562,24 @@ impl Journal {
                 id          TEXT    PRIMARY KEY,
                 state       TEXT    NOT NULL,
                 updated_ms  INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS delegation_outbox (
+                id              TEXT    PRIMARY KEY,
+                token_id        TEXT    NOT NULL,
+                reserved_usd    INTEGER NOT NULL,
+                reserved_tokens INTEGER NOT NULL,
+                actual_usd      INTEGER NOT NULL,
+                actual_tokens   INTEGER NOT NULL,
+                attempts        INTEGER NOT NULL DEFAULT 0,
+                next_attempt_ms INTEGER NOT NULL,
+                created_ms      INTEGER NOT NULL,
+                done_ms         INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS delegation_outbox_pending
+                ON delegation_outbox (done_ms, next_attempt_ms);
+             CREATE TABLE IF NOT EXISTS delegation_applied (
+                id          TEXT    PRIMARY KEY,
+                applied_ms  INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS issued_keys (
                 key_id      TEXT    PRIMARY KEY,
@@ -1339,6 +1369,90 @@ impl Journal {
         }
         tx.commit()?;
         Ok((payloads, calls))
+    }
+
+    /// Record a pending delegation-ledger settlement in the durable outbox.
+    #[allow(clippy::too_many_arguments)]
+    pub fn outbox_add(
+        &self,
+        id: &str,
+        token_id: &str,
+        reserved_usd: u64,
+        reserved_tokens: u64,
+        actual_usd: u64,
+        actual_tokens: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute(
+            "DELETE FROM delegation_outbox
+             WHERE done_ms IS NOT NULL AND done_ms < ?1",
+            params![now_ms.saturating_sub(7 * 86_400_000) as i64],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO delegation_outbox
+                (id, token_id, reserved_usd, reserved_tokens, actual_usd, actual_tokens,
+                 attempts, next_attempt_ms, created_ms, done_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7, NULL)",
+            params![
+                id,
+                token_id,
+                reserved_usd as i64,
+                reserved_tokens as i64,
+                actual_usd as i64,
+                actual_tokens as i64,
+                now_ms.min(i64::MAX as u64) as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Pending delegation settlements whose retry time has arrived.
+    pub fn outbox_pending(&self, now_ms: u64, limit: usize) -> Result<Vec<OutboxSettlement>> {
+        let conn = self.conn.lock().expect("journal lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, token_id, reserved_usd, reserved_tokens, actual_usd, actual_tokens, attempts
+             FROM delegation_outbox
+             WHERE done_ms IS NULL AND next_attempt_ms <= ?1
+             ORDER BY created_ms, id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![now_ms.min(i64::MAX as u64) as i64, limit as i64],
+            |r| {
+                Ok(OutboxSettlement {
+                    id: r.get(0)?,
+                    token_id: r.get(1)?,
+                    reserved_usd: r.get::<_, i64>(2)?.max(0) as u64,
+                    reserved_tokens: r.get::<_, i64>(3)?.max(0) as u64,
+                    actual_usd: r.get::<_, i64>(4)?.max(0) as u64,
+                    actual_tokens: r.get::<_, i64>(5)?.max(0) as u64,
+                    attempts: r.get::<_, i64>(6)?.max(0) as u32,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn outbox_done(&self, id: &str, now_ms: u64) -> Result<()> {
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute(
+            "UPDATE delegation_outbox SET done_ms = ?2 WHERE id = ?1",
+            params![id, now_ms.min(i64::MAX as u64) as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn outbox_retry(&self, id: &str, attempts: u32, next_attempt_ms: u64) -> Result<()> {
+        let conn = self.conn.lock().expect("journal lock");
+        conn.execute(
+            "UPDATE delegation_outbox SET attempts = ?2, next_attempt_ms = ?3 WHERE id = ?1",
+            params![
+                id,
+                attempts as i64,
+                next_attempt_ms.min(i64::MAX as u64) as i64
+            ],
+        )?;
+        Ok(())
     }
 
     /// The scope recorded for a run, if any gateway call has been journaled for it.

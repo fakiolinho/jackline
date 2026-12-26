@@ -638,6 +638,14 @@ impl App {
         };
         let delegation_ledger =
             Arc::new(DelegationLedger::connect(&config, journal.clone()).await?);
+        let drained = delegation_ledger.drain_outbox(&journal).await;
+        if drained > 0 {
+            tracing::info!(
+                drained,
+                "retried pending delegation settlements from the outbox"
+            );
+        }
+        delegation_ledger.spawn_outbox_drainer(journal.clone());
         let mut issued_keys: HashMap<blake3::Hash, KeyScope> = HashMap::new();
         if !config.auth.disabled {
             for row in journal.issued_keys(now)? {
