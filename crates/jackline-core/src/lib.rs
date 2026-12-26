@@ -6,6 +6,8 @@
 //! M1 covers: canonical encoding and digests, the hash-chained journal,
 //! call identity, and the live/replay run state machine.
 
+#![forbid(unsafe_code)]
+
 pub mod canonical;
 pub mod entry;
 pub mod kernel;

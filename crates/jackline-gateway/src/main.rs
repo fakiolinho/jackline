@@ -1,6 +1,8 @@
 //! `jackline-gateway`: the Jackline kernel as an HTTP gateway in front of
 //! model providers. See `docs/spec/gateway.md`.
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};

@@ -1,6 +1,6 @@
 # Jackline Python API (draft)
 
-**Status:** Draft 0.1, for review. Nothing here is implemented.
+**Status:** Implemented living API specification (originally Draft 0.1; see the current Python API reference for the shipped surface).
 **Date:** 2026-12-02
 **Builds on:** [`guarantees.md`](guarantees.md) (G1–G9, N1–N10, decisions D1–D5)
 

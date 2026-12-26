@@ -1,6 +1,8 @@
 //! Labels, policy rules and capability constraints for the Jackline kernel
 //! (spec G3, G4). Pure functions: no I/O, no clocks.
 
+#![forbid(unsafe_code)]
+
 pub mod extract;
 pub mod label;
 pub mod rules;

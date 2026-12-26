@@ -1,6 +1,6 @@
 # Jackline kernel architecture (draft)
 
-**Status:** Draft 0.1, for review. Nothing here is implemented.
+**Status:** Implemented living design document (originally Draft 0.1, 2026-12-02). See [Architecture](../concepts/architecture.md) for the current module map and refactoring notes.
 **Date:** 2026-12-02
 **Builds on:** [`guarantees.md`](guarantees.md) (what the kernel promises) and [`python-api.md`](python-api.md) (what developers see)
 
