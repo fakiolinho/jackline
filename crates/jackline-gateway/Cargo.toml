@@ -33,6 +33,7 @@ hmac = "0.12"
 http = "1.6.0"
 hyper-util = { version = "0.1.21", default-features = false, features = ["client-legacy", "tokio"] }
 jackline-core = { workspace = true }
+jackline-policy = { workspace = true }
 redis = { version = "1.8.3", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2"] }

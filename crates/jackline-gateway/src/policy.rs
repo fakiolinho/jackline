@@ -487,7 +487,9 @@ impl Policy {
             }
         }
         for (label, tool) in &self.no_flow {
-            if (tool == name || tool == "*") && labels.iter().any(|l| label_matches(label, l)) {
+            if (tool == name || tool == "*")
+                && labels.iter().any(|l| jackline_policy::glob(label, l))
+            {
                 return (
                     Err(Violation {
                         rule: "no_flow",
@@ -595,13 +597,6 @@ fn check_shell(tool: &str, arguments: &str, rule: &ShellRule) -> Result<(), Viol
         });
     }
     Ok(())
-}
-
-fn label_matches(pattern: &str, label: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) => label.starts_with(prefix),
-        None => pattern == label,
-    }
 }
 
 fn check_arg(tool: &str, arg: &str, value: Option<&Value>, c: &ArgRule) -> Result<(), Violation> {
@@ -1046,6 +1041,32 @@ mod tests {
         assert!(p.check("send_email", "{}", &untrusted).is_ok());
         assert_eq!(
             p.check("send_email", "{}", &labels(&["secret:customer"]))
+                .unwrap_err()
+                .rule,
+            "no_flow"
+        );
+    }
+
+    #[test]
+    fn no_flow_label_patterns_use_the_shared_glob_semantics() {
+        let raw: RawPolicy = toml::from_str(
+            r#"
+            no_flow = [["secret:*:key", "send_email"], ["pii*", "upload"]]
+            "#,
+        )
+        .unwrap();
+        let p = Policy::from_raw("globs", raw).unwrap();
+        assert_eq!(
+            p.check("send_email", "{}", &labels(&["secret:customer:key"]))
+                .unwrap_err()
+                .rule,
+            "no_flow"
+        );
+        assert!(p
+            .check("send_email", "{}", &labels(&["secret:customer"]))
+            .is_ok());
+        assert_eq!(
+            p.check("upload", "{}", &labels(&["pii-public"]))
                 .unwrap_err()
                 .rule,
             "no_flow"
