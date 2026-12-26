@@ -361,6 +361,31 @@ describe("strict mode", () => {
     });
   });
 
+  test("work continuing past a deadline loses mediation and is refused by strict mode", async () => {
+    let detached: Promise<unknown> | undefined;
+    const slow = jl.tool({ name: "slow_deadline", effect: "read_only" }, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      detached = Promise.resolve()
+        .then(() => dns.promises.lookup("localhost"))
+        .catch((err: unknown) => err);
+      return "late";
+    });
+    await jl.strict(async () => {
+      const result = await jl.start(
+        async (run) => {
+          const handle = await run.call(slow);
+          return run.reveal(handle);
+        },
+        [],
+        { journal: jl.journal.memory(), budget: { seconds: 0.02 } },
+      );
+      expect(result.status).not.toBe("completed");
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(detached).toBeDefined();
+      expect(await detached).toBeInstanceOf(jl.UnmediatedCall);
+    });
+  });
+
   test("dns.Resolver instances are guarded too", () => {
     const resolver = new dns.Resolver();
     expect(() =>
