@@ -126,6 +126,7 @@ nav:
       - One line across dev/prod/postmortem: guides/stages.md
       - Gateway (preview): guides/gateway.md
       - Operations and runbooks: guides/operations.md
+      - Prompts and dataset playground: guides/prompts.md
       - Personal agents (Poppy): guides/poppy.md
       - Minimal harnesses: guides/minimal-harnesses.md
       - Harness recipes: guides/harnesses.md

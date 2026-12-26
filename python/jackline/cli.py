@@ -1696,6 +1696,112 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 1 if findings else 0
 
 
+def cmd_prompts(args: argparse.Namespace) -> int:
+    from . import prompts
+
+    action = getattr(args, "prompts_action", None)
+    if action == "save":
+        template = args.template
+        if args.template_file:
+            if template is not None:
+                raise _UsageError("use either --template or --template-file, not both")
+            try:
+                template = Path(args.template_file).read_text(encoding="utf-8")
+            except OSError as exc:
+                raise _UsageError(f"can't read template file `{args.template_file}`: {exc}") from None
+        if template is None:
+            raise _UsageError("prompts save needs --template or --template-file")
+        try:
+            record = prompts.register(
+                args.store,
+                args.name,
+                template,
+                tags=args.tag,
+                note=args.note,
+                author=args.author,
+            )
+        except ValueError as exc:
+            raise _UsageError(str(exc)) from None
+        _emit(record, args.json, lambda r: print(f"saved {args.name} {r['id']} ({r['content_sha256'][:12]})"))
+        return 0
+    if action == "show":
+        try:
+            record = prompts.resolve(args.store, args.name, tag=args.tag, version=args.version)
+        except ValueError as exc:
+            raise _UsageError(str(exc)) from None
+        _emit(record, args.json, lambda r: print(r["template"]))
+        return 0
+    if action == "list":
+        try:
+            listing = prompts.list_prompts(args.store, args.name)
+        except ValueError as exc:
+            raise _UsageError(str(exc)) from None
+
+        def render(o):
+            if not o["prompts"]:
+                print("no prompts in store")
+                return
+            for name, entry in o["prompts"].items():
+                tags = ", ".join(f"{t}={v}" for t, v in sorted(entry["tags"].items())) or "none"
+                print(f"{name}: latest={entry['latest']} versions={len(entry['versions'])} tags={tags}")
+
+        _emit(listing, args.json, render)
+        return 0
+    if action == "tag":
+        try:
+            result = prompts.tag(args.store, args.name, args.version, args.tag)
+        except ValueError as exc:
+            raise _UsageError(str(exc)) from None
+        _emit(result, args.json, lambda r: print(f"{r['name']}: {r['tag']} -> {r['version']}"))
+        return 0
+    if action == "play":
+        if args.budget_usd <= 0:
+            raise _UsageError("--budget-usd must be positive")
+        try:
+            resolved = prompts.resolve(args.store, args.name, tag=args.tag, version=args.version)
+        except ValueError as exc:
+            raise _UsageError(str(exc)) from None
+        models: dict[str, Any] = {}
+        for index, spec in enumerate(args.model):
+            label, sep, target = spec.partition("=")
+            if not sep:
+                target, label = spec, f"model-{index + 1}"
+            models[label] = _load_model(target)
+        try:
+            report = prompts.compare_prompts(
+                [resolved],
+                models,
+                args.dataset,
+                journal=args.journal,
+                budget_usd=args.budget_usd,
+            )
+        except (OSError, ValueError) as exc:
+            raise _UsageError(str(exc)) from None
+        if args.out:
+            Path(args.out).write_text(
+                json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8"
+            )
+
+        def render(o):
+            print(
+                f"prompt {resolved['name']}@{resolved['id']} over {o['dataset']['name']} ({o['dataset']['cases']} cases)"
+            )
+            for label, block in o["prompts"].items():
+                for case in block["cases"]:
+                    if case.get("error"):
+                        print(f"{label} {case['case']}: error {case['error']}")
+                        continue
+                    for model_label, out in case["outputs"].items():
+                        print(
+                            f"{label} {case['case']} {model_label}: {out.get('status')} - "
+                            f"{out.get('output') or out.get('error')}"
+                        )
+
+        _emit(report, args.json, render)
+        return 0
+    raise _UsageError("unknown prompts command")
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -1947,6 +2053,41 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("check", help="lint agent code for non-determinism and unmediated calls")
     p.add_argument("paths", nargs="+")
     p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("prompts", help="versioned prompt registry and dataset prompt playground")
+    p.add_argument("--store", default="prompts.json", help="prompt store JSON file (default: prompts.json)")
+    psub = p.add_subparsers(dest="prompts_command", required=True)
+    q = psub.add_parser("save", help="save a new prompt version")
+    q.add_argument("name")
+    q.add_argument("--template", help="prompt template text")
+    q.add_argument("--template-file", help="read the prompt template from a file")
+    q.add_argument("--tag", action="append", default=[], help="tag this version (repeatable, e.g. production)")
+    q.add_argument("--note", default="")
+    q.add_argument("--author", default="local")
+    q.set_defaults(fn=cmd_prompts, prompts_action="save")
+    q = psub.add_parser("show", help="resolve a prompt version/tag")
+    q.add_argument("name")
+    q.add_argument("--tag")
+    q.add_argument("--version")
+    q.set_defaults(fn=cmd_prompts, prompts_action="show")
+    q = psub.add_parser("list", help="list prompt versions and tags")
+    q.add_argument("name", nargs="?")
+    q.set_defaults(fn=cmd_prompts, prompts_action="list")
+    q = psub.add_parser("tag", help="point a tag at an existing version")
+    q.add_argument("name")
+    q.add_argument("version")
+    q.add_argument("tag")
+    q.set_defaults(fn=cmd_prompts, prompts_action="tag")
+    q = psub.add_parser("play", help="run prompt versions over a dataset with one or more models")
+    q.add_argument("name")
+    q.add_argument("--dataset", required=True, help="eval dataset file")
+    q.add_argument(
+        "--model", action="append", required=True, help="module:attr Model, or label=module:attr (repeatable)"
+    )
+    q.add_argument("--tag", help="prompt tag to resolve (default: production, else latest)")
+    q.add_argument("--version", help="prompt version to resolve")
+    q.add_argument("--budget-usd", type=float, default=0.25, help="hard per-call budget in dollars (default 0.25)")
+    q.add_argument("--out", help="write the JSON report to this file")
+    q.set_defaults(fn=cmd_prompts, prompts_action="play")
     args = parser.parse_args(argv)
     try:
         # Opening a journal that doesn't exist would create an empty one.
