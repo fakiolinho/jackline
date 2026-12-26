@@ -1,0 +1,96 @@
+# Prometheus alert rules for a Jackline gateway.
+# Load with: promtool check rules examples/ops/prometheus-alerts.yml
+groups:
+  - name: jackline-gateway
+    rules:
+      - alert: JacklineGatewayDown
+        expr: up{job="jackline-gateway"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Jackline gateway target is down"
+          description: "The gateway has been unscrapeable for 2 minutes. Check the process, listener and /healthz."
+
+      - alert: JacklineBudgetStoreErrors
+        expr: increase(jackline_gateway_calls_total{verdict="budget_store_error"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Jackline cannot reach the budget store"
+          description: "Calls are being refused (or, with on_error=open, allowed unchecked) because Redis/Postgres failed. See docs/guides/operations.md."
+
+      - alert: JacklineJournalErrors
+        expr: increase(jackline_gateway_calls_total{verdict="journal_error"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Jackline journal writes are failing"
+          description: "Check disk space, permissions and SQLite locks on the gateway journal, and verify the journal."
+
+      - alert: JacklineUnauthorizedSpike
+        expr: increase(jackline_gateway_calls_total{verdict="unauthorized"}[5m]) > 10
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Spike in rejected gateway keys"
+          description: "Many requests used a missing or unknown gateway key; check for a misconfigured client or credential stuffing."
+
+      - alert: JacklineEnforcedRefusals
+        expr: increase(jackline_gateway_calls_total{verdict=~"refused_.*"}[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Jackline is enforcing refusals"
+          description: "Budget, policy, approval or egress refusals happened in the last 10 minutes. Inspect `jackline-gateway report --saves`."
+
+      - alert: JacklineTripwire
+        expr: increase(jackline_gateway_calls_total{verdict=~"(tripwire_|would_refuse_).*"}[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Jackline tripwires firing"
+          description: "Unapproved-model, burn-rate or shadow-mode guardrail signals fired. Check /admin/status and recent alerts."
+
+      - alert: JacklineEgressRefused
+        expr: increase(jackline_gateway_calls_total{verdict=~"(egress_refused_not_pq|proxy_blocked_egress|proxy_refused_.*)"}[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Jackline blocked outbound egress"
+          description: "A provider call failed post-quantum enforcement or the egress proxy refused a destination."
+
+      - alert: JacklineEstimatedCostHigh
+        expr: |
+          jackline_gateway_estimated_cost_usd_total
+            / clamp_min(jackline_gateway_cost_usd_total, 0.000001) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Large share of estimated Jackline cost"
+          description: "More than 10% of settled cost was estimated from reservations (missing provider usage or cut streams); check upstream errors and streaming usage."
+
+      - alert: JacklineOverheadP95High
+        expr: histogram_quantile(0.95, sum by (le) (rate(jackline_gateway_overhead_seconds_bucket[5m]))) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Jackline added latency p95 above 100ms"
+          description: "Gateway overhead is high; check journal disk speed, Redis/Postgres latency and CPU saturation."
+
+      - alert: JacklineSpendBudgetRefusals
+        expr: increase(jackline_gateway_calls_total{verdict="refused_budget"}[15m]) > 0
+        for: 0m
+        labels:
+          severity: info
+        annotations:
+          summary: "Jackline budget limit reached"
+          description: "A scope hit a budget or rate limit. Review `jackline-gateway report` and raise limits only deliberately."

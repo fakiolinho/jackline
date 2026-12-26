@@ -79,9 +79,9 @@ Each workstream ends with an exit criterion that can be checked.
 
 ### 7. Operations
 
-- Runbooks for when Redis, the journal disk or the provider fails, matching the `on_error` and `on_journal_error` settings.
-- Example dashboards and alerts built on the gateway's Prometheus metrics.
-- A documented and tested deployment with several gateways behind a load balancer.
+- ~~Runbooks for when Redis, the journal disk or the provider fails, matching the `on_error` and `on_journal_error` settings.~~ (done: [Operations and runbooks](guides/operations.md) covers store/journal/provider outages, crash recovery, key compromise, approvals and legal hold.)
+- ~~Example dashboards and alerts built on the gateway's Prometheus metrics.~~ (done: `examples/ops/prometheus-alerts.yml` and `examples/ops/grafana-dashboard.json`, validated by `tests/test_ops_examples.py`.)
+- ~~A documented and tested deployment with several gateways behind a load balancer.~~ (done: [Operations](guides/operations.md#topology) documents the shared-store topology; existing two-gateway Redis/PostgreSQL integration tests in `tests/gateway.rs` and `tests/federation.rs` cover shared budgets, labels and delegation state.)
 - ~~Postgres as a budget store, if a design partner needs it instead of Redis.~~ (done: `[budget_store] kind = "postgres"` shares budgets, run clocks, labels/endorsements/sent calls and crash settlement across gateways; atomic reservations use a per-prefix transaction advisory lock; rustls TLS for remote connections; unit and gateway integration tests run against `JACKLINE_TEST_POSTGRES_URL`, started in Linux CI.)
 
 **Exit:** a new team can deploy the gateway, see it on a dashboard and recover from each failure using only the docs.
