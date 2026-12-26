@@ -82,7 +82,7 @@ async fn setup(name: &str, mode: &str, top: &str, admin_key: Option<&str>) -> En
         cached_input = 0.1
         output = 10.0
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_scoped_keys_and_admin(
         Config::parse(&text).unwrap(),
@@ -386,7 +386,7 @@ async fn kill_switch_freezes_and_unfreezes_the_whole_gateway() {
             cached_input = 0.1
             output = 10.0
             "#,
-            env.journal.display()
+            env.journal.toml_path()
         ))
         .unwrap(),
         PROVIDER,
@@ -528,4 +528,14 @@ async fn kill_cli_freezes_the_gateway_and_shows_status() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(env.status().await["frozen"], false);
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

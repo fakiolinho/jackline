@@ -122,7 +122,7 @@ async fn gateway(name: &str, mode: &str, pq: &str, base_url: &str, ca_file: &str
         input = 1.0
         output = 10.0
         "#,
-        journal.display(),
+        journal.toml_path(),
     );
     let app = App::with_keys(Config::parse(&text).unwrap(), "sk-test", None, &[KEY])
         .await
@@ -141,7 +141,7 @@ async fn tls_gateway(name: &str, mode: &str, pq: &str, up: &Upstream) -> Gateway
         mode,
         pq,
         &format!("https://localhost:{}/v1", up.addr.port()),
-        &format!("ca_file = \"{}\"", up.ca_file.display()),
+        &format!("ca_file = \"{}\"", up.ca_file.toml_path()),
     )
     .await
 }
@@ -326,4 +326,14 @@ async fn enforce_refuses_plain_http() {
     let r = &gw.rows()[0];
     assert_eq!(r.egress.as_deref(), Some("refused_not_pq"));
     assert_eq!(r.tls_version, None);
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

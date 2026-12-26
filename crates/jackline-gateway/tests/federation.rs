@@ -102,7 +102,7 @@ async fn setup_at(policy: &str, journal: std::path::PathBuf) -> Env {
         input = 1.0
         output = 10.0
         "#,
-        journal.display(),
+        journal.toml_path(),
     );
     let app = App::with_scoped_keys_admin_and_delegation(
         Config::parse(&text).unwrap(),
@@ -927,4 +927,14 @@ async fn a_scoped_key_cannot_endorse_another_scopes_run() {
     );
     let r = endorse(KEY).await.unwrap();
     assert_eq!(r.status(), 200);
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

@@ -38,7 +38,7 @@ async fn audit_export_includes_policy_and_admin_actions_in_window() {
         input = 1.0
         output = 10.0
         "#,
-        journal.display(),
+        journal.toml_path(),
     );
     std::fs::write(&config_path, &text).unwrap();
     let config = Config::parse(&text).unwrap();
@@ -188,4 +188,14 @@ async fn audit_export_includes_policy_and_admin_actions_in_window() {
     assert!(lines.iter().all(|e| e["journal_intact"] == true));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

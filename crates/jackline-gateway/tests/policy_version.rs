@@ -37,7 +37,7 @@ fn config_text(journal: &std::path::Path, budget: u64) -> String {
         input = 1.0
         output = 10.0
         "#,
-        journal.display(),
+        journal.toml_path(),
     )
 }
 
@@ -264,4 +264,14 @@ async fn policy_versions_are_recorded_detected_and_exposed() {
     assert_eq!(explicit["history"].as_array().unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

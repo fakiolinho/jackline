@@ -172,7 +172,7 @@ async fn setup(name: &str, mode: &str, extra: &str) -> Env {
         cached_input = 0.1
         output = 10.0
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_keys(Config::parse(&text).unwrap(), "sk", None, &[KEY])
         .await
@@ -340,4 +340,14 @@ async fn tool_calls_are_checked_and_replaced_in_enforce_mode() {
             .all(|r| r.tool_verdict.as_deref() == Some("blocked_flow")),
         "{rows:?}"
     );
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

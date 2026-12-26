@@ -43,7 +43,7 @@ async fn legal_hold_blocks_retention_and_is_audited_via_cli_and_admin_api() {
         [policy.none]
         allow_tools = []
         "#,
-        journal.display()
+        journal.toml_path()
     );
     std::fs::write(&config_path, &config).unwrap();
 
@@ -165,4 +165,14 @@ async fn legal_hold_blocks_retention_and_is_audited_via_cli_and_admin_api() {
     ]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("no legal hold"));
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

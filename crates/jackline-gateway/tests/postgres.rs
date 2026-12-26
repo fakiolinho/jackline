@@ -75,7 +75,7 @@ async fn two_gateways_share_a_budget_through_postgres() {
             scope = "agents/pg:*"
             calls_per_minute = 3
             "#,
-            journal.display()
+            journal.toml_path()
         );
         let app = App::with_keys(Config::parse(&text).unwrap(), PROVIDER_KEY, None, &[KEY])
             .await
@@ -126,4 +126,14 @@ async fn two_gateways_share_a_budget_through_postgres() {
     }
     assert_eq!(total, 4, "three allowed calls plus one refused");
     assert_eq!(used, 2, "each gateway writes its own journal");
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

@@ -55,7 +55,7 @@ async fn setup(name: &str, journal: std::path::PathBuf) -> (SocketAddr, Config) 
         input = 1.0
         output = 10.0
         "#,
-        journal.display(),
+        journal.toml_path(),
     );
     let config = Config::parse(&text).unwrap();
     let app = App::with_keys_and_admin(config.clone(), PROVIDER, None, &[MASTER], ADMIN)
@@ -222,4 +222,14 @@ async fn issue_use_persist_expire_and_revoke_short_lived_keys() {
     assert_eq!(again.status(), 404);
     // Ensure the config variable was used (silences unused warning in older rustc).
     assert_eq!(config.mode.as_str(), "enforce");
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

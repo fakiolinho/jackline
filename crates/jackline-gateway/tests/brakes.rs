@@ -244,7 +244,7 @@ async fn fixture(name: &str, config_extra: &str) -> Fixture {
         cached_input = 0.1
         output = 10.0
         "#,
-        journal.display()
+        journal.toml_path()
     );
     Fixture {
         config,
@@ -763,4 +763,14 @@ async fn a_limit_that_did_not_exist_is_deleted_on_restore() {
         .unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(f.admin_state.openai_limit("proj_default"), None);
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }
