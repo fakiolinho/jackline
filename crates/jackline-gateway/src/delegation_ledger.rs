@@ -57,6 +57,7 @@ pub(crate) enum DelegationError {
 
 pub(crate) struct DelegationReservation {
     ledger: Arc<DelegationLedger>,
+    id: String,
     token_id: String,
     usd: u64,
     tokens: u64,
@@ -71,6 +72,7 @@ impl DelegationReservation {
     pub fn settle(mut self, actual_usd: u64, actual_tokens: Option<u64>) {
         self.settled = true;
         self.ledger.settle(
+            &self.id,
             &self.token_id,
             self.usd,
             self.tokens,
@@ -84,7 +86,7 @@ impl Drop for DelegationReservation {
     fn drop(&mut self) {
         if !self.settled {
             self.ledger
-                .settle(&self.token_id, self.usd, self.tokens, 0, 0);
+                .settle(&self.id, &self.token_id, self.usd, self.tokens, 0, 0);
         }
     }
 }
@@ -101,14 +103,22 @@ impl DelegationLedger {
             StoreKind::Memory => Ok(DelegationLedger::new(journal)),
             StoreKind::Redis => {
                 let url = crate::secrets::required(&config.budget_store.url_env)?;
-                let store =
-                    RedisDelegations::connect(&url, &config.budget_store.key_prefix).await?;
+                let store = RedisDelegations::connect(
+                    &url,
+                    &config.budget_store.key_prefix,
+                    journal.clone(),
+                )
+                .await?;
                 Ok(DelegationLedger::Redis(Arc::new(store)))
             }
             StoreKind::Postgres => {
                 let url = crate::secrets::required(&config.budget_store.url_env)?;
-                let store =
-                    PostgresDelegations::connect(&url, &config.budget_store.key_prefix).await?;
+                let store = PostgresDelegations::connect(
+                    &url,
+                    &config.budget_store.key_prefix,
+                    journal.clone(),
+                )
+                .await?;
                 Ok(DelegationLedger::Postgres(Arc::new(store)))
             }
         }
@@ -174,6 +184,7 @@ impl DelegationLedger {
         }
         Ok(Some(DelegationReservation {
             ledger: self.clone(),
+            id: crate::budget::new_reservation_id(now_ms),
             token_id: token.id.clone(),
             usd,
             tokens,
@@ -183,66 +194,223 @@ impl DelegationLedger {
 
     pub fn settle(
         &self,
+        settlement_id: &str,
         token_id: &str,
         reserved_usd: u64,
         reserved_tokens: u64,
         actual_usd: u64,
         actual_tokens: u64,
     ) {
-        match self {
-            DelegationLedger::Journal(journal) => settle_journal(
-                journal,
+        let now_ms = crate::server::now_ms();
+        let journal = match self {
+            DelegationLedger::Journal(j) => j.clone(),
+            DelegationLedger::Redis(store) => store.journal.clone(),
+            DelegationLedger::Postgres(store) => store.journal.clone(),
+        };
+        if !settlement_id.is_empty() {
+            if let Err(e) = journal.outbox_add(
+                settlement_id,
                 token_id,
                 reserved_usd,
                 reserved_tokens,
                 actual_usd,
                 actual_tokens,
-            ),
+                now_ms,
+            ) {
+                tracing::error!(settlement_id, error = %e, "recording delegation settlement outbox failed");
+            }
+        }
+        match self {
+            DelegationLedger::Journal(journal) => {
+                match settle_journal(
+                    journal,
+                    settlement_id,
+                    token_id,
+                    reserved_usd,
+                    reserved_tokens,
+                    actual_usd,
+                    actual_tokens,
+                ) {
+                    Ok(()) => {
+                        let _ = journal.outbox_done(settlement_id, now_ms);
+                    }
+                    Err(e) => {
+                        tracing::error!(token_id, error = ?e, "settling a delegation reservation failed; queued in outbox");
+                        let _ = journal.outbox_retry(settlement_id, 1, now_ms + 30_000);
+                    }
+                }
+            }
             DelegationLedger::Redis(store) => {
                 let store = store.clone();
                 let token_id = token_id.to_string();
+                let settlement_id = settlement_id.to_string();
                 let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                    tracing::error!("no runtime to settle a Redis delegation reservation on");
+                    tracing::error!(
+                        "no runtime to settle a Redis delegation reservation on; queued in outbox"
+                    );
                     return;
                 };
                 handle.spawn(async move {
-                    if let Err(e) = store
-                        .settle(
-                            &token_id,
-                            reserved_usd,
-                            reserved_tokens,
-                            actual_usd,
-                            actual_tokens,
-                        )
-                        .await
-                    {
-                        tracing::error!(token_id, error = %e, "settling a Redis delegation reservation failed");
+                    let mut attempt = 0u32;
+                    loop {
+                        attempt += 1;
+                        match store
+                            .settle(
+                                &token_id,
+                                reserved_usd,
+                                reserved_tokens,
+                                actual_usd,
+                                actual_tokens,
+                                &settlement_id,
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                let _ = store.journal.outbox_done(&settlement_id, crate::server::now_ms());
+                                return;
+                            }
+                            Err(e) => {
+                                tracing::warn!(token_id, attempt, error = %e, "settling a Redis delegation reservation failed");
+                                if attempt >= 3 {
+                                    let _ = store.journal.outbox_retry(
+                                        &settlement_id,
+                                        attempt,
+                                        crate::server::now_ms() + 30_000,
+                                    );
+                                    tracing::error!(token_id, error = %e, "settling a Redis delegation reservation failed; queued in outbox");
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(100 * attempt as u64)).await;
+                            }
+                        }
                     }
                 });
             }
             DelegationLedger::Postgres(store) => {
                 let store = store.clone();
                 let token_id = token_id.to_string();
+                let settlement_id = settlement_id.to_string();
                 let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                    tracing::error!("no runtime to settle a Postgres delegation reservation on");
+                    tracing::error!("no runtime to settle a Postgres delegation reservation on; queued in outbox");
                     return;
                 };
                 handle.spawn(async move {
-                    if let Err(e) = store
-                        .settle(
-                            &token_id,
-                            reserved_usd,
-                            reserved_tokens,
-                            actual_usd,
-                            actual_tokens,
-                        )
-                        .await
-                    {
-                        tracing::error!(token_id, error = %e, "settling a Postgres delegation reservation failed");
+                    let mut attempt = 0u32;
+                    loop {
+                        attempt += 1;
+                        match store
+                            .settle(
+                                &token_id,
+                                reserved_usd,
+                                reserved_tokens,
+                                actual_usd,
+                                actual_tokens,
+                                &settlement_id,
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                let _ = store.journal.outbox_done(&settlement_id, crate::server::now_ms());
+                                return;
+                            }
+                            Err(e) => {
+                                tracing::warn!(token_id, attempt, error = %e, "settling a Postgres delegation reservation failed");
+                                if attempt >= 3 {
+                                    let _ = store.journal.outbox_retry(
+                                        &settlement_id,
+                                        attempt,
+                                        crate::server::now_ms() + 30_000,
+                                    );
+                                    tracing::error!(token_id, error = %e, "settling a Postgres delegation reservation failed; queued in outbox");
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(100 * attempt as u64)).await;
+                            }
+                        }
                     }
                 });
             }
         }
+    }
+
+    /// Retry pending delegation settlements from the durable outbox.
+    pub async fn drain_outbox(&self, journal: &Arc<Journal>) -> usize {
+        let now = crate::server::now_ms();
+        let pending = match journal.outbox_pending(now, 100) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(error = %e, "reading delegation settlement outbox failed");
+                return 0;
+            }
+        };
+        let mut drained = 0;
+        for row in pending {
+            let result: Result<(), DelegationError> = match self {
+                DelegationLedger::Journal(j) => settle_journal(
+                    j,
+                    &row.id,
+                    &row.token_id,
+                    row.reserved_usd,
+                    row.reserved_tokens,
+                    row.actual_usd,
+                    row.actual_tokens,
+                ),
+                DelegationLedger::Redis(store) => store
+                    .settle(
+                        &row.token_id,
+                        row.reserved_usd,
+                        row.reserved_tokens,
+                        row.actual_usd,
+                        row.actual_tokens,
+                        &row.id,
+                    )
+                    .await
+                    .map_err(|e| DelegationError::Store(e.to_string())),
+                DelegationLedger::Postgres(store) => store
+                    .settle(
+                        &row.token_id,
+                        row.reserved_usd,
+                        row.reserved_tokens,
+                        row.actual_usd,
+                        row.actual_tokens,
+                        &row.id,
+                    )
+                    .await
+                    .map_err(|e| DelegationError::Store(e.to_string())),
+            };
+            match result {
+                Ok(()) => {
+                    if let Err(e) = journal.outbox_done(&row.id, crate::server::now_ms()) {
+                        tracing::error!(error = %e, "marking delegation settlement done failed");
+                    }
+                    drained += 1;
+                }
+                Err(e) => {
+                    let attempts = row.attempts.saturating_add(1);
+                    let delay = 30_000u64.saturating_mul(u64::from(attempts.min(20)));
+                    let _ =
+                        journal.outbox_retry(&row.id, attempts, crate::server::now_ms() + delay);
+                    tracing::warn!(settlement_id = %row.id, token_id = %row.token_id, attempts, error = ?e, "delegation settlement retry failed");
+                }
+            }
+        }
+        drained
+    }
+
+    /// Start a background loop that retries pending delegation settlements.
+    pub fn spawn_outbox_drainer(self: &Arc<Self>, journal: Arc<Journal>) {
+        let ledger = self.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let _ = ledger.drain_outbox(&journal).await;
+            }
+        });
     }
 
     pub async fn complete(
@@ -457,36 +625,48 @@ fn journal_reserve(
         .map_err(|e| DelegationError::Store(e.to_string()))?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settle_journal(
     journal: &Journal,
+    settlement_id: &str,
     token_id: &str,
     reserved_usd: u64,
     reserved_tokens: u64,
     actual_usd: u64,
     actual_tokens: u64,
-) {
-    let result = journal.delegation_transaction(|tx| {
-        let Some(mut state) = journal_load_state(tx, token_id)? else {
-            return Ok(());
-        };
-        apply_settle(
-            &mut state,
-            reserved_usd,
-            reserved_tokens,
-            actual_usd,
-            actual_tokens,
-        );
-        journal_save_state(tx, token_id, &state, crate::server::now_ms())
-    });
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::error!(token_id, error = ?e, "settling a delegation reservation failed")
-        }
-        Err(e) => {
-            tracing::error!(token_id, error = %e, "settling a delegation reservation failed")
-        }
-    }
+) -> Result<(), DelegationError> {
+    journal
+        .delegation_transaction(|tx| {
+            if !settlement_id.is_empty() {
+                let applied: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM delegation_applied WHERE id = ?1",
+                        [settlement_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| DelegationError::Store(e.to_string()))?;
+                if applied > 0 {
+                    return Ok(());
+                }
+                tx.execute(
+                    "INSERT INTO delegation_applied (id, applied_ms) VALUES (?1, ?2)",
+                    rusqlite::params![settlement_id, crate::server::now_ms() as i64],
+                )
+                .map_err(|e| DelegationError::Store(e.to_string()))?;
+            }
+            let Some(mut state) = journal_load_state(tx, token_id)? else {
+                return Ok(());
+            };
+            apply_settle(
+                &mut state,
+                reserved_usd,
+                reserved_tokens,
+                actual_usd,
+                actual_tokens,
+            );
+            journal_save_state(tx, token_id, &state, crate::server::now_ms())
+        })
+        .map_err(|e| DelegationError::Store(e.to_string()))?
 }
 
 fn journal_complete(
@@ -569,6 +749,9 @@ return {"ok"}
 const REDIS_SETTLE: &str = r#"
 local raw = redis.call("GET", KEYS[1])
 if not raw then return 0 end
+if ARGV[7] == "1" then
+  if not redis.call("SET", KEYS[2], "1", "NX", "EX", 604800) then return 0 end
+end
 local state = cjson.decode(raw)
 state.reserved_usd = math.max(0, state.reserved_usd - tonumber(ARGV[1]))
 state.reserved_tokens = math.max(0, state.reserved_tokens - tonumber(ARGV[2]))
@@ -611,13 +794,14 @@ return {"ok", hold_json, tostring(spent), tostring(state.spent_tokens or 0), tos
 pub(crate) struct RedisDelegations {
     conn: ConnectionManager,
     prefix: String,
+    journal: Arc<Journal>,
     reserve: Script,
     settle: Script,
     complete: Script,
 }
 
 impl RedisDelegations {
-    async fn connect(url: &str, prefix: &str) -> Result<Self> {
+    async fn connect(url: &str, prefix: &str, journal: Arc<Journal>) -> Result<Self> {
         let client = redis::Client::open(url).context("bad Redis URL")?;
         let config = redis::aio::ConnectionManagerConfig::new()
             .set_number_of_retries(1)
@@ -629,6 +813,7 @@ impl RedisDelegations {
         Ok(RedisDelegations {
             conn,
             prefix: prefix.to_string(),
+            journal,
             reserve: Script::new(REDIS_RESERVE),
             settle: Script::new(REDIS_SETTLE),
             complete: Script::new(REDIS_COMPLETE),
@@ -752,16 +937,22 @@ impl RedisDelegations {
         reserved_tokens: u64,
         actual_usd: u64,
         actual_tokens: u64,
+        settlement_id: &str,
     ) -> Result<()> {
         let mut invocation = self.settle.prepare_invoke();
         invocation
             .key(self.key(token_id))
+            .key(format!(
+                "{{{}}}settled_delegation|{settlement_id}",
+                self.prefix
+            ))
             .arg(reserved_usd)
             .arg(reserved_tokens)
             .arg(actual_usd)
             .arg(actual_tokens)
             .arg(LEDGER_TTL_SECONDS)
-            .arg(crate::server::now_ms());
+            .arg(crate::server::now_ms())
+            .arg(if settlement_id.is_empty() { "0" } else { "1" });
         let mut conn = self.conn.clone();
         let _: i64 = invocation
             .invoke_async(&mut conn)
@@ -824,11 +1015,20 @@ CREATE TABLE IF NOT EXISTS jackline_delegation_ledger (
 );
 CREATE INDEX IF NOT EXISTS jackline_delegation_ledger_expires
     ON jackline_delegation_ledger (expires_ms);
+CREATE TABLE IF NOT EXISTS jackline_delegation_settlements (
+    prefix      TEXT    NOT NULL,
+    id          TEXT    NOT NULL,
+    expires_ms  BIGINT  NOT NULL,
+    PRIMARY KEY (prefix, id)
+);
+CREATE INDEX IF NOT EXISTS jackline_delegation_settlements_expires
+    ON jackline_delegation_settlements (expires_ms);
 ";
 
 pub(crate) struct PostgresDelegations {
     pool: Pool,
     prefix: String,
+    journal: Arc<Journal>,
 }
 
 fn millis(value: u64) -> i64 {
@@ -836,7 +1036,7 @@ fn millis(value: u64) -> i64 {
 }
 
 impl PostgresDelegations {
-    async fn connect(url: &str, prefix: &str) -> Result<Self> {
+    async fn connect(url: &str, prefix: &str, journal: Arc<Journal>) -> Result<Self> {
         let pg_config: PgConfig = url.parse().context("bad Postgres URL")?;
         let tls = MakeRustlsConnect::with_webpki_roots();
         let manager = Manager::from_config(
@@ -873,6 +1073,7 @@ impl PostgresDelegations {
         Ok(PostgresDelegations {
             pool,
             prefix: prefix.to_string(),
+            journal,
         })
     }
 
@@ -888,6 +1089,11 @@ impl PostgresDelegations {
     async fn cleanup(&self, tx: &tokio_postgres::Transaction<'_>, now_ms: u64) -> Result<()> {
         tx.execute(
             "DELETE FROM jackline_delegation_ledger WHERE prefix = $1 AND expires_ms < $2",
+            &[&self.prefix, &millis(now_ms)],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM jackline_delegation_settlements WHERE prefix = $1 AND expires_ms < $2",
             &[&self.prefix, &millis(now_ms)],
         )
         .await?;
@@ -1014,6 +1220,7 @@ impl PostgresDelegations {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn settle(
         &self,
         token_id: &str,
@@ -1021,6 +1228,7 @@ impl PostgresDelegations {
         reserved_tokens: u64,
         actual_usd: u64,
         actual_tokens: u64,
+        settlement_id: &str,
     ) -> Result<()> {
         let mut client = self
             .pool
@@ -1029,6 +1237,22 @@ impl PostgresDelegations {
             .context("Postgres delegation pool unavailable")?;
         let tx = client.transaction().await?;
         self.lock(&tx).await?;
+        if !settlement_id.is_empty() {
+            let expires = millis(crate::server::now_ms().saturating_add(7 * 86_400_000));
+            let inserted = tx
+                .query_opt(
+                    "INSERT INTO jackline_delegation_settlements (prefix, id, expires_ms)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (prefix, id) DO NOTHING
+                     RETURNING id",
+                    &[&self.prefix, &settlement_id, &expires],
+                )
+                .await?;
+            if inserted.is_none() {
+                tx.commit().await?;
+                return Ok(());
+            }
+        }
         if let Some(mut state) = self
             .load(&tx, token_id)
             .await
@@ -1156,6 +1380,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delegation_settlement_outbox_is_idempotent_and_drains() {
+        let dir = std::env::temp_dir().join(format!(
+            "jlgw-del-outbox-{}-{}",
+            std::process::id(),
+            crate::server::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = Arc::new(Journal::open(&dir.join("j.db")).unwrap());
+        let ledger = Arc::new(DelegationLedger::new(journal.clone()));
+        let now = crate::server::now_ms();
+        let budget = DelegationBudget {
+            usd_micros: Some(1000),
+            tokens: Some(100),
+            steps: Some(2),
+            seconds: None,
+        };
+        ledger
+            .initialize("cap-out", &budget, None, "key-test", now + 60_000, now)
+            .await
+            .unwrap();
+        let tok = token("cap-out", budget.clone());
+        let res = ledger.reserve(&tok, 400, 40, now).await.unwrap().unwrap();
+        let settlement_id = res.id.clone();
+        assert!(!settlement_id.is_empty());
+        // Same settlement id applied twice charges once.
+        ledger.settle(&settlement_id, "cap-out", 400, 40, 300, 30);
+        ledger.settle(&settlement_id, "cap-out", 400, 40, 300, 30);
+        let second = ledger.reserve(&tok, 650, 60, now).await.unwrap().unwrap();
+        assert!(!second.settled);
+        ledger.settle(&second.id, "cap-out", 650, 60, 650, 60);
+        // Pending outbox rows are drained and marked done.
+        ledger
+            .initialize("cap-retry", &budget, None, "key-test", now + 60_000, now)
+            .await
+            .unwrap();
+        let tok2 = token("cap-retry", budget.clone());
+        ledger.reserve(&tok2, 200, 20, now).await.unwrap().unwrap();
+        journal
+            .outbox_add("retry-1", "cap-retry", 200, 20, 150, 15, now)
+            .unwrap();
+        assert_eq!(journal.outbox_pending(now, 10).unwrap().len(), 1);
+        assert_eq!(ledger.drain_outbox(&journal).await, 1);
+        assert!(journal.outbox_pending(now, 10).unwrap().is_empty());
+        // Applying the same settlement id directly again is idempotent.
+        let _ = settle_journal(&journal, "retry-1", "cap-retry", 200, 20, 150, 15);
+        let state = journal
+            .delegation_transaction(|tx| {
+                let st = journal_load_state(tx, "cap-retry")?.ok_or(DelegationError::NotFound)?;
+                Ok::<_, DelegationError>((st.spent_usd, st.reserved_usd))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(state, (150, 0));
+    }
+
+    #[tokio::test]
     async fn redis_ledger_shares_state_when_configured() {
         let Ok(url) = std::env::var("JACKLINE_TEST_REDIS_URL") else {
             return;
@@ -1165,11 +1445,18 @@ mod tests {
             std::process::id(),
             crate::server::now_ms()
         );
+        let dir = std::env::temp_dir().join(format!("jlgw-del-ledger-redis-{prefix}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = Arc::new(Journal::open(&dir.join("j.db")).unwrap());
         let a = Arc::new(DelegationLedger::Redis(Arc::new(
-            RedisDelegations::connect(&url, &prefix).await.unwrap(),
+            RedisDelegations::connect(&url, &prefix, journal.clone())
+                .await
+                .unwrap(),
         )));
         let b = Arc::new(DelegationLedger::Redis(Arc::new(
-            RedisDelegations::connect(&url, &prefix).await.unwrap(),
+            RedisDelegations::connect(&url, &prefix, journal)
+                .await
+                .unwrap(),
         )));
         let budget = DelegationBudget {
             usd_micros: Some(1000),
@@ -1206,11 +1493,18 @@ mod tests {
             std::process::id(),
             crate::server::now_ms()
         );
+        let dir = std::env::temp_dir().join(format!("jlgw-del-ledger-pg-{prefix}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = Arc::new(Journal::open(&dir.join("j.db")).unwrap());
         let a = Arc::new(DelegationLedger::Postgres(Arc::new(
-            PostgresDelegations::connect(&url, &prefix).await.unwrap(),
+            PostgresDelegations::connect(&url, &prefix, journal.clone())
+                .await
+                .unwrap(),
         )));
         let b = Arc::new(DelegationLedger::Postgres(Arc::new(
-            PostgresDelegations::connect(&url, &prefix).await.unwrap(),
+            PostgresDelegations::connect(&url, &prefix, journal)
+                .await
+                .unwrap(),
         )));
         let budget = DelegationBudget {
             usd_micros: Some(1000),

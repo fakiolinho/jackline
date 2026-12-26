@@ -158,6 +158,7 @@ The gateway's egress proxy allows only listed hosts and records every connection
 ### Other limits in the current code
 
 - **Resume can't tell a crashed run from one still running** in another process. Only resume a run whose process is gone.
+- **Delegation settlement is eventually consistent on shared stores.** Each settlement is persisted in the local journal outbox and applied idempotently with retries and a 30-second background drainer; while a store is unreachable, a capability can remain `in_use` (completion waits/refuses) until the outbox drains, and a permanently lost local journal disk can still lose un-drained settlements.
 - **Code changes are only compared when both versions are set.** Resuming without `code_version` skips the check, and the policy and Jackline version aren't compared at all.
 - **Deadlines cancel at the next `await`.** A synchronous tool, or one that ignores cancellation, can run past the deadline.
 - **A value settled with `jl.resolve(..., committed=True)` is labelled untrusted and private**, whatever the tool declares.
