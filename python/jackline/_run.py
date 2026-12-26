@@ -578,6 +578,12 @@ class Run:
             msg = f"`{target}` was still running at the run's deadline"
             self._kernel.complete_error(self._key, proposal["effect_id"], "DeadlineExceeded", msg)
             raise DeadlineExceeded(_deadline_refusal(msg), proposal["identity"]) from exc
+        except asyncio.CancelledError:
+            try:
+                self._kernel.complete_error(self._key, proposal["effect_id"], "CancelledError", "effect cancelled")
+            except Exception:
+                pass
+            raise
         except Exception as exc:
             self._fail(proposal, exc)
             raise EffectFailed(type(exc).__name__, str(exc), proposal["identity"]) from exc
@@ -799,6 +805,11 @@ class Run:
         defs = []
         for cap in caps:
             name = re.sub(r"[^a-zA-Z0-9_-]", "_", cap.tool.name)[:64]
+            if name in by_name:
+                raise ValueError(
+                    f"tools {by_name[name].tool.name!r} and {cap.tool.name!r} map to the same "
+                    f"model tool name {name!r}; rename one so the model can't call the wrong tool"
+                )
             by_name[name] = cap
             defs.append(
                 {
@@ -1118,6 +1129,14 @@ async def _drive_inner(
         finally:
             kernel.close(run._key)
         return RunResult(None, "in_doubt", run.run_id, None, _cost_from_kernel(spent), in_doubt=[d.info])
+    except asyncio.CancelledError:
+        try:
+            kernel.end_run(run._key, "failed", None, "CancelledError: run cancelled")
+        except Exception:
+            pass
+        finally:
+            kernel.close(run._key)
+        raise
     except Exception as exc:
         try:
             spent = kernel.end_run(run._key, "failed", None, f"{type(exc).__name__}: {exc}")

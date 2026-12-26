@@ -61,7 +61,7 @@ const recentSpans: RecordedSpan[] = [];
 
 let enabled = false;
 let tracePath: string | null = null;
-let capturePayloads = true;
+let capturePayloads = false;
 let otlpEndpoint: string | null = null;
 let otlpHeaders: Record<string, string> = {};
 let serviceName = "jackline";
@@ -107,7 +107,10 @@ function sinkPath(): string | null {
 }
 
 function payloadsEnabled(): boolean {
-  if (["0", "false", "no"].includes((process.env.JACKLINE_TRACE_PAYLOADS ?? "1").toLowerCase())) return false;
+  const override = process.env.JACKLINE_TRACE_PAYLOADS;
+  if (override !== undefined) {
+    return ["1", "true", "yes", "on"].includes(override.trim().toLowerCase());
+  }
   return capturePayloads;
 }
 
@@ -153,7 +156,7 @@ export function disable(): void {
 export function reset(): void {
   enabled = false;
   tracePath = null;
-  capturePayloads = true;
+  capturePayloads = false;
   otlpEndpoint = null;
   otlpHeaders = {};
   recentSpans.length = 0;
@@ -331,7 +334,8 @@ function makeSpan(name: string, kind: string, options: SpanOptions = {}): Span {
     const path = sinkPath();
     if (path !== null) {
       try {
-        appendFileSync(path, `${JSON.stringify(payload)}\n`, "utf8");
+        // Traces can hold prompts/tool payloads: create the file owner-only (0600).
+        appendFileSync(path, `${JSON.stringify(payload)}\n`, { encoding: "utf8", mode: 0o600 });
       } catch {
         // Tracing must never break the agent.
       }

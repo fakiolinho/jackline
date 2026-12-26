@@ -127,3 +127,38 @@ def test_sandbox_up_down_build_compose_commands(tmp_path, monkeypatch):
         sandbox.up(target, env={"JACKLINE_GATEWAY_KEY": "k"})
     with pytest.raises(FileNotFoundError):
         sandbox.up(tmp_path / "missing")
+
+
+def test_sandbox_rejects_config_and_command_injection(tmp_path):
+    import tomllib
+
+    from jackline import sandbox
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base = tmp_path / "base"
+    sandbox.init(base, repo=repo, scope="agents/task:1", allow_hosts=["example.com"], memory="1g")
+    config = tomllib.loads((base / "jackline.toml").read_text())
+    assert config["budget"][0]["scope"] == "agents/task:1"
+    assert config["policy"]["coding"]["allow_hosts"] == ["example.com"]
+
+    bad_cases = [
+        {"workspace": "/work space"},
+        {"workspace": '/work"\nmalicious: true'},
+        {"workspace": "/work/../etc"},
+        {"scope": 'agents/x", allow_hosts = ["*"]'},
+        {"scope": "agents/x\nmalicious = true"},
+        {"allow_hosts": ['x", "*']},
+        {"allow_hosts": ["bad host"]},
+        {"allow_hosts": ['example.com\nmode = "shadow']},
+        {"memory": "2g\n    privileged: true"},
+        {"agent_image": 'image"\n    privileged: true'},
+        {"gateway_image": "bad image"},
+        {"cpus": float("nan")},
+        {"cpus": 0},
+        {"pids_limit": 0},
+    ]
+    for index, kwargs in enumerate(bad_cases):
+        with pytest.raises(ValueError):
+            sandbox.init(tmp_path / f"bad-{index}", repo=repo, **kwargs)
+        assert not (tmp_path / f"bad-{index}").exists()

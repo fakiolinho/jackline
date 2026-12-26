@@ -19,6 +19,7 @@ from typing import Any
 
 from . import evals as _evals
 from . import journal as _journal
+from ._filelock import file_lock
 from .errors import Divergence, JacklineError
 
 __all__ = ["load_rules", "run_once"]
@@ -230,6 +231,45 @@ def _window(records: list[bool], size: int) -> list[bool]:
 
 
 def run_once(
+    rules: dict[str, Any] | str | Path,
+    *,
+    journal: Any,
+    out: str | Path | None = None,
+    judge: Callable[..., Any] | None = None,
+    alert_url: str | None = None,
+    alert_secret: str | None = None,
+    run_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Run one online-eval pass, serialized per output store.
+
+    The lock covers reading existing records, judging and appending, so two
+    workers can't both evaluate the same ``(rule_id, run_id)`` and double-spend
+    judge budget or send duplicate alerts.
+    """
+    if out is None:
+        return _run_once(
+            rules,
+            journal=journal,
+            out=None,
+            judge=judge,
+            alert_url=alert_url,
+            alert_secret=alert_secret,
+            run_ids=run_ids,
+        )
+    out_path = Path(out)
+    with file_lock(out_path.with_suffix(out_path.suffix + ".lock")):
+        return _run_once(
+            rules,
+            journal=journal,
+            out=out_path,
+            judge=judge,
+            alert_url=alert_url,
+            alert_secret=alert_secret,
+            run_ids=run_ids,
+        )
+
+
+def _run_once(
     rules: dict[str, Any] | str | Path,
     *,
     journal: Any,

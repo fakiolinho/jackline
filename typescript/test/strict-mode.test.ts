@@ -332,4 +332,47 @@ describe("strict mode", () => {
       server.close();
     }
   });
+
+  test("detached work spawned during an effect is no longer mediated after it ends", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let detached!: Promise<unknown>;
+    const probe = jl.tool({ name: "probe_detach", effect: "read_only" }, async () => {
+      detached = (async () => {
+        await gate;
+        return dns.promises.lookup("localhost");
+      })();
+      return "ok";
+    });
+    await jl.strict(async () => {
+      const result = await jl.start(
+        async (run) => {
+          const handle = await run.call(probe);
+          return run.reveal(handle);
+        },
+        [],
+        { journal: jl.journal.memory() },
+      );
+      expect(result.status, String(result.error)).toBe("completed");
+      release();
+      await expect(detached).rejects.toThrow(jl.UnmediatedCall);
+    });
+  });
+
+  test("dns.Resolver instances are guarded too", () => {
+    const resolver = new dns.Resolver();
+    expect(() =>
+      jl.strict(() => {
+        resolver.resolve4("localhost", () => {});
+      }),
+    ).toThrow(jl.UnmediatedCall);
+    const promiseResolver = new dns.promises.Resolver();
+    expect(() =>
+      jl.strict(() => {
+        void promiseResolver.resolve4("localhost").catch(() => {});
+      }),
+    ).toThrow(jl.UnmediatedCall);
+  });
 });

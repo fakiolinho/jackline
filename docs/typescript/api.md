@@ -234,8 +234,11 @@ Runs emit `AGENT` root spans with nested `LLM` and `TOOL` spans, plus custom
 spans. Spans include `input.value`/`output.value` attributes; LLM spans include
 provider/model/token metadata. `otlpEndpoint` or `JACKLINE_TRACE_OTLP_ENDPOINT`
 also exports OTLP/HTTP protobuf; `flush()` waits for queued exports.
-`configure(path, { capturePayloads: false })` or `JACKLINE_TRACE_PAYLOADS=0`
-omits payloads. `recent()` returns in-memory spans.
+Explicit `configure()` captures payloads by default; tracing enabled only
+through `JACKLINE_TRACE_FILE` or OTLP env vars is metadata-only unless
+`JACKLINE_TRACE_PAYLOADS=1` is set. `configure(path, { capturePayloads: false })`
+or `JACKLINE_TRACE_PAYLOADS=0` omits payloads. Trace files are created owner-only
+(`0600`). `recent()` returns in-memory spans.
 
 ## Integrations
 

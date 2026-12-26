@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -130,6 +130,39 @@ describe("telemetry OTLP export", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       jl.telemetry.reset();
+    }
+  });
+
+  test("env-triggered tracing omits payloads and creates owner-only files", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "jackline-env-trace-"));
+    const file = join(dir, "traces.jsonl");
+    const savedFile = process.env.JACKLINE_TRACE_FILE;
+    const savedPayloads = process.env.JACKLINE_TRACE_PAYLOADS;
+    process.env.JACKLINE_TRACE_FILE = file;
+    delete process.env.JACKLINE_TRACE_PAYLOADS;
+    jl.telemetry.reset();
+    try {
+      const tool = jl.tool({ name: "privateEnvTool", effect: "read_only" }, async () => ({ secret: "x" }));
+      const result = await jl.start(async (run) => run.reveal(await run.call(tool)), [], {
+        journal: jl.journal.memory(),
+        runId: "env-trace-run",
+      });
+      expect(result.status, String(result.error)).toBe("completed");
+      const spans = readFileSync(file, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(spans.length).toBeGreaterThan(0);
+      expect(spans.every((s) => s.input === null && s.output === null)).toBe(true);
+      if (process.platform !== "win32") {
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+      }
+    } finally {
+      jl.telemetry.reset();
+      if (savedFile === undefined) delete process.env.JACKLINE_TRACE_FILE;
+      else process.env.JACKLINE_TRACE_FILE = savedFile;
+      if (savedPayloads === undefined) delete process.env.JACKLINE_TRACE_PAYLOADS;
+      else process.env.JACKLINE_TRACE_PAYLOADS = savedPayloads;
     }
   });
 });

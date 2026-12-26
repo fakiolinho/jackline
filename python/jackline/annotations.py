@@ -8,14 +8,14 @@ datasets.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import time
 import uuid
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+from ._filelock import file_lock
 
 _STATUSES = {"open", "in_progress", "resolved"}
 _POSITIVE_HUMAN_LABELS = {"good", "pass", "passed", "approved", "correct", "ok"}
@@ -31,21 +31,8 @@ def default_path(journal: str | Path | None = None) -> Path:
     return Path.cwd() / ".jackline" / "annotations.jsonl"
 
 
-@contextlib.contextmanager
-def _lock(path: Path) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_suffix(path.suffix + ".lock")
-    try:
-        import fcntl
-    except ImportError:
-        yield
-        return
-    with lock_path.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+def _lock(path: Path):
+    return file_lock(path.with_suffix(path.suffix + ".lock"))
 
 
 def _clean(value: Any, name: str, max_len: int) -> str:
@@ -94,9 +81,6 @@ def update(
         note = note.strip()[:2000]
     if status is _UNSET and assignee is _UNSET and note is _UNSET:
         raise ValueError("annotation update needs a status, assignee or note")
-    current = {row["id"]: row for row in all(path)}
-    if annotation_id not in current:
-        raise ValueError(f"no annotation with id `{annotation_id}`")
     update_record: dict[str, Any] = {
         "record": "annotation_update",
         "annotation_id": annotation_id,
@@ -112,6 +96,9 @@ def update(
     file = Path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
     with _lock(file):
+        current = {row["id"]: row for row in all(path)}
+        if annotation_id not in current:
+            raise ValueError(f"no annotation with id `{annotation_id}`")
         with file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(update_record, ensure_ascii=False) + "\n")
     merged = dict(current[annotation_id])
@@ -138,9 +125,6 @@ def _clean_comment(value: Any) -> str:
 def comment(path: str | Path, annotation_id: str, body: str, *, author: str = "local") -> dict[str, Any]:
     """Append a comment to an existing annotation (append-only)."""
     text = _clean_comment(body)
-    current = {row["id"] for row in all(path)}
-    if annotation_id not in current:
-        raise ValueError(f"no annotation with id `{annotation_id}`")
     record = {
         "record": "annotation_comment",
         "annotation_id": annotation_id,
@@ -152,6 +136,9 @@ def comment(path: str | Path, annotation_id: str, body: str, *, author: str = "l
     file = Path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
     with _lock(file):
+        current = {row["id"] for row in all(path)}
+        if annotation_id not in current:
+            raise ValueError(f"no annotation with id `{annotation_id}`")
         with file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     return {
@@ -186,15 +173,15 @@ def bulk_update(
     if status is _UNSET and assignee is _UNSET and note is _UNSET:
         raise ValueError("annotation update needs a status, assignee or note")
     ids = list(dict.fromkeys(str(i) for i in annotation_ids))
-    current = {row["id"] for row in all(path)}
-    missing = [i for i in ids if i not in current]
-    if missing:
-        raise ValueError(f"no annotation with id `{missing[0]}`")
     now = int(time.time() * 1000)
     actor_name = (actor or "local").strip()[:128] or "local"
     file = Path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
     with _lock(file):
+        current = {row["id"] for row in all(path)}
+        missing = [i for i in ids if i not in current]
+        if missing:
+            raise ValueError(f"no annotation with id `{missing[0]}`")
         with file.open("a", encoding="utf-8") as fh:
             for annotation_id in ids:
                 update_record: dict[str, Any] = {
@@ -228,9 +215,6 @@ def adjudicate(
         raise ValueError("adjudication note must be a string")
     note = note.strip()[:2000]
     actor = (author or "local").strip()[:128] or "local"
-    current = {row["id"]: row for row in all(path)}
-    if annotation_id not in current:
-        raise ValueError(f"no annotation with id `{annotation_id}`")
     record = {
         "record": "annotation_adjudication",
         "annotation_id": annotation_id,
@@ -243,6 +227,9 @@ def adjudicate(
     file = Path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
     with _lock(file):
+        current = {row["id"]: row for row in all(path)}
+        if annotation_id not in current:
+            raise ValueError(f"no annotation with id `{annotation_id}`")
         with file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     merged = dict(current[annotation_id])

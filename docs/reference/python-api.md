@@ -445,8 +445,11 @@ your custom spans. Spans include `input.value`/`output.value`/mime-type
 attributes; LLM spans include `llm.system`, `llm.model_name` and
 `llm.token_count.*`. `otlp_endpoint=` or `JACKLINE_TRACE_OTLP_ENDPOINT` exports
 OTLP/HTTP protobuf as well; `flush()` waits for queued exports.
-`JACKLINE_TRACE_PAYLOADS=0` or `capture_payloads=False` omits inputs/outputs.
-`recent()` returns the in-memory spans; `reset()` clears state.
+Explicit `configure()` captures inputs/outputs by default; tracing enabled only
+through `JACKLINE_TRACE_FILE` or the OTLP env vars is metadata-only unless
+`JACKLINE_TRACE_PAYLOADS=1` is set. `JACKLINE_TRACE_PAYLOADS=0` or
+`capture_payloads=False` omits inputs/outputs. Trace files are created
+owner-only (`0600`). `recent()` returns the in-memory spans; `reset()` clears state.
 
 ### `jl.evals`
 

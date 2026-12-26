@@ -25,7 +25,11 @@ export interface StrictOptions {
   mode?: "refuse" | "warn";
 }
 
-const mediated = new AsyncLocalStorage<boolean>();
+interface EffectState {
+  active: boolean;
+}
+
+const mediated = new AsyncLocalStorage<EffectState>();
 
 let depth = 0;
 let refuse = 0;
@@ -35,16 +39,32 @@ let savedDgramSend: PropertyDescriptor | undefined;
 let savedFetch: PropertyDescriptor | undefined;
 let savedDns: Record<string, unknown> | undefined;
 let savedDnsPromises: Record<string, unknown> | undefined;
+let savedResolver: Record<string, unknown> | undefined;
+let savedResolverPromises: Record<string, unknown> | undefined;
 let savedWorker: PropertyDescriptor | undefined;
 let savedSync: Record<string, unknown> | undefined;
 
 /** Internal: mark the current async context as inside a mediated effect. */
 export function withMediatedEffect<T>(fn: () => T): T {
-  return mediated.run(true, fn);
+  const state: EffectState = { active: true };
+  const deactivate = () => {
+    state.active = false;
+  };
+  try {
+    const result = mediated.run(state, fn);
+    if (isPromiseLike(result)) {
+      return Promise.resolve(result).finally(deactivate) as T;
+    }
+    deactivate();
+    return result;
+  } catch (err) {
+    deactivate();
+    throw err;
+  }
 }
 
 function check(what: string): void {
-  if (mediated.getStore()) return;
+  if (mediated.getStore()?.active) return;
   const message = `unmediated ${what} outside a Jackline-mediated effect; call it through a Jackline tool or model adapter`;
   if (refuse > 0) throw new UnmediatedCall(message);
   process.emitWarning(message, { code: "JACKLINE_UNMEDIATED_CALL", type: "JacklineUnmediatedCallWarning" });
@@ -137,6 +157,30 @@ function install(): void {
       };
     }
   }
+  // `new dns.Resolver()` instances use methods on the class prototype rather
+  // than the module functions patched above.
+  const patchResolver = (target: unknown, saved: Record<string, unknown>): boolean => {
+    const proto = (target as { prototype?: Record<string, unknown> } | undefined)?.prototype;
+    if (proto === undefined) return false;
+    let patched = false;
+    for (const name of dnsNames) {
+      const originalFn = proto[name];
+      if (typeof originalFn !== "function") continue;
+      saved[name] = originalFn;
+      proto[name] = function (this: unknown, ...args: unknown[]): unknown {
+        check("DNS lookup");
+        return (originalFn as AnyFn).apply(this, args);
+      };
+      patched = true;
+    }
+    return patched;
+  };
+  savedResolver = {};
+  if (!patchResolver(dns.Resolver, savedResolver)) savedResolver = undefined;
+  if (dns.promises !== undefined) {
+    savedResolverPromises = {};
+    if (!patchResolver(dns.promises.Resolver, savedResolverPromises)) savedResolverPromises = undefined;
+  }
 
   const dgram = require("node:dgram") as {
     Socket?: { prototype: Record<string, unknown> };
@@ -225,6 +269,24 @@ function uninstall(): void {
     }
     savedDns = undefined;
     savedDnsPromises = undefined;
+    if (savedResolver !== undefined || savedResolverPromises !== undefined) {
+      const dnsTypes = dns as Record<string, unknown> & {
+        Resolver?: { prototype?: Record<string, unknown> };
+        promises?: { Resolver?: { prototype?: Record<string, unknown> } };
+      };
+      if (dnsTypes.Resolver?.prototype !== undefined) {
+        for (const [name, fn] of Object.entries(savedResolver ?? {})) {
+          dnsTypes.Resolver.prototype[name] = fn;
+        }
+      }
+      if (dnsTypes.promises?.Resolver?.prototype !== undefined) {
+        for (const [name, fn] of Object.entries(savedResolverPromises ?? {})) {
+          dnsTypes.promises.Resolver.prototype[name] = fn;
+        }
+      }
+      savedResolver = undefined;
+      savedResolverPromises = undefined;
+    }
   }
   if (savedDgramSend !== undefined) {
     const require = createRequire(import.meta.url);

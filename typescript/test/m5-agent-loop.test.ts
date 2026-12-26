@@ -173,4 +173,16 @@ describe("the Anthropic adapter in a loop", () => {
     expect(typeof block.content).toBe("string");
     expect((JSON.parse(block.content as string) as string[])[0]).toMatch(/^To rotate a key/);
   });
+
+  test("refuses tools whose sanitized names collide", async () => {
+    const first = jl.tool({ name: "a.b", effect: "read_only" }, () => "first");
+    const second = jl.tool({ name: "a/b", effect: "read_only" }, () => "second");
+    const model = jl.mock.model(["never reached"]);
+    const result = await jl.start(async (run) => run.agent(model, "hi", { tools: [first, second] }), {
+      journal: jl.journal.memory(),
+    });
+    expect(result.status).toBe("failed");
+    expect(String(result.error)).toContain("same model tool name");
+    expect(model.calls).toHaveLength(0);
+  });
 });
