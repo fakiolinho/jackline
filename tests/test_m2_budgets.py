@@ -207,6 +207,36 @@ async def test_a_call_still_running_at_the_deadline_is_cut_off(tmp_path):
     assert replayed.value == "stopped"
 
 
+async def test_a_synchronous_tool_is_cut_off_at_the_deadline(tmp_path):
+    import threading
+    import time
+
+    db = tmp_path / "runs.db"
+    release = threading.Event()
+
+    @jl.tool(effect="read_only")
+    def slow_sync() -> str:
+        release.wait(5)
+        return "done"
+
+    async def agent(run):
+        try:
+            await run.call(slow_sync)
+        except jl.DeadlineExceeded:
+            return "stopped"
+
+    started = time.monotonic()
+    try:
+        live = await jl.start(agent, budget=jl.Budget(seconds=0.05), journal=db, run_id="r-sync")
+        elapsed = time.monotonic() - started
+        assert live.value == "stopped"
+        assert elapsed < 0.4, f"sync tool blocked the deadline (elapsed {elapsed:.2f}s)"
+        replayed = await jl.replay(agent, "r-sync", journal=db)
+        assert replayed.value == "stopped"
+    finally:
+        release.set()
+
+
 async def test_no_new_calls_after_the_deadline():
     @jl.tool(effect="read_only")
     def ping() -> str:

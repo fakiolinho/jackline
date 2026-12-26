@@ -62,7 +62,7 @@ Each workstream ends with an exit criterion that can be checked.
 
 ### 5. Correctness gaps
 
-- Cut synchronous Python tools off at the run's deadline.
+- ~~Cut synchronous Python tools off at the run's deadline.~~ (done: sync tools run in a daemon worker thread so `asyncio` deadlines cut the run off and replay consistently; Python can't kill the thread, so late work may finish in the background but loses strict-mode mediation and the run records `DeadlineExceeded`.)
 - ~~Test the Windows builds in CI, Python and Node.js~~ (done: `checks.yml` runs Python 3.12 and TypeScript Node 20/22 tests plus demos on `windows-latest`, with cross-platform venv paths and SQLite fallback; release builds Windows wheels and packages). Still to do: publish the Windows npm package (the build exists; publication is blocked by npm's automated false positive on the platform package and needs a follow-up with npm support).
 - Test the MCP adapter against real MCP servers.
 - A conservative input bound for Claude models (Anthropic's tokenizer isn't public).

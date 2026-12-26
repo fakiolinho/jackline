@@ -159,7 +159,7 @@ The gateway's egress proxy allows only listed hosts and records every connection
 
 - **Resume can't tell a crashed run from one still running** in another process. Only resume a run whose process is gone.
 - **Code changes are only compared when both versions are set.** Resuming without `code_version` skips the check, and the policy and Jackline version aren't compared at all.
-- **Deadlines cancel at the next `await`.** A synchronous tool, or one that ignores cancellation, can run past the deadline.
+- **Deadlines cancel at the next `await`; Python cannot kill threads.** Synchronous tools run in a daemon worker thread so the run stops waiting at the deadline and journals `DeadlineExceeded`, but a tool that ignores cancellation can keep running late in the background. Late Python work loses strict-mode mediation when the effect ends; native code or work outside Python's mediation is not stopped. Use a sandbox for hard isolation.
 - **A value settled with `jl.resolve(..., committed=True)` is labelled untrusted and private**, whatever the tool declares.
 - **Model refusal messages include the error type** of a failed tool (`The tool failed (ValueError).`) but never its message or arguments.
 - **LLM-as-judge quality gates are model-based.** Judge payloads are wrapped as untrusted data and verdicts require strict JSON `{"pass": bool}` (prose and string truthiness are rejected), but a persuasive injection in evaluated output can still influence a judge model. Combine judges with deterministic checks, calibration against SME labels and rollout gates.

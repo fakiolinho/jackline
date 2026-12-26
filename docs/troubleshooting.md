@@ -65,7 +65,7 @@ For a mock model, either drop `price_as=` or use a model ID from the table, e.g.
 
 ### `DeadlineExceeded`
 
-The run's deadline (`minutes` + `seconds`) has passed, or a call was still running when it did. A synchronous tool can't be interrupted, so it may finish past the deadline before the run notices; make long tools `async`.
+The run's deadline (`minutes` + `seconds`) has passed, or a call was still running when it did. Synchronous and async tools are both cut off at the deadline; Python cannot kill a thread, so a synchronous (`def`) tool may keep running late in the background, but the run stops waiting, records the deadline failure, and later calls are refused. Prefer `async` tools for cancellable long-running work.
 
 ### Every tool call is refused after my code reads something
 

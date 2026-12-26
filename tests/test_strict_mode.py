@@ -120,6 +120,37 @@ async def test_a_model_adapter_inside_strict_mode_can_connect():
         server.close()
 
 
+async def test_late_sync_tool_work_loses_mediation_after_a_deadline():
+    import threading
+    import time
+
+    captured: list[BaseException] = []
+    finished = threading.Event()
+
+    @jl.tool(effect="read_only")
+    def late_network():
+        time.sleep(0.1)
+        try:
+            socket.create_connection(("127.0.0.1", 1), timeout=0.2)
+        except BaseException as exc:
+            captured.append(exc)
+        finally:
+            finished.set()
+        return "late"
+
+    async def agent(run: jl.Run):
+        try:
+            await run.call(late_network)
+        except jl.DeadlineExceeded:
+            return "stopped"
+
+    with jl.strict():
+        result = await jl.start(agent, budget=jl.Budget(seconds=0.03), journal=jl.journal.memory())
+        assert result.value == "stopped", result.error
+        assert finished.wait(timeout=2)
+    assert captured and isinstance(captured[0], jl.UnmediatedCall), captured
+
+
 def test_strict_refuses_unmediated_subprocesses():
     import os
     import subprocess
