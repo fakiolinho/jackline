@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/jackline-bindings",
   "crates/jackline-budget",
   "crates/jackline-core",
   "crates/jackline-journal",
@@ -23,6 +24,7 @@ categories = ["development-tools"]
 # Internal crates. Their version must equal [workspace.package] version above;
 # bump both together (see RELEASING.md).
 [workspace.dependencies]
+jackline-bindings = { version = "=0.8.1", path = "crates/jackline-bindings" }
 jackline-budget = { version = "=0.8.1", path = "crates/jackline-budget" }
 jackline-core = { version = "=0.8.1", path = "crates/jackline-core" }
 jackline-journal = { version = "=0.8.1", path = "crates/jackline-journal" }

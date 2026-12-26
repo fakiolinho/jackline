@@ -1,0 +1,16 @@
+[package]
+name = "jackline-bindings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared JSON <-> kernel conversion helpers for Jackline's Python and Node bindings."
+publish = false
+
+[dependencies]
+jackline-core = { workspace = true }
+serde = "1.0.229"
+serde_json = "1.0.154"
+
+[lints]
+workspace = true

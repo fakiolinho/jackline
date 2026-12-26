@@ -6,12 +6,12 @@
 use std::sync::{Arc, Mutex};
 
 use jackline_core::entry::{
-    BudgetConfig, Constraint, CostVector, LabelSpec, Limits, Policy, Readers, Refusal,
+    BudgetConfig, Constraint, CostVector, LabelSpec, Policy, Readers, Refusal,
 };
 use jackline_core::kernel::{
     AccountStatus, ApprovalDecision, ArgSource, CostRequest, InputRef, Narrowing,
 };
-use jackline_core::pricing::{Price, PriceBook, Usage};
+use jackline_core::pricing::{PriceBook, Usage};
 use jackline_core::CallIdentity;
 use jackline_core::{
     canonical::hex, EffectClass, EffectRequest, Kernel as CoreKernel, KernelError, Outcome,
@@ -76,9 +76,7 @@ create_exception!(
 );
 
 fn refusal_json(r: &Refusal) -> Value {
-    let mut v = serde_json::to_value(r).expect("refusals serialize");
-    v["model_message"] = Value::String(jackline_core::kernel::model_message(&r.code).into());
-    v
+    jackline_bindings::refusal_json(r)
 }
 
 fn to_py_err(e: KernelError) -> PyErr {
@@ -190,12 +188,10 @@ fn to_py<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>> {
 
 // ---------------------------------------------------------------- dict helpers
 
-fn opt_u64(v: &Value, key: &str) -> PyResult<Option<u64>> {
-    match v.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(x) => x.as_u64().map(Some).ok_or_else(|| {
-            PyValueError::new_err(format!("`{key}` must be a non-negative integer"))
-        }),
+fn bind_err(err: jackline_bindings::BindError) -> PyErr {
+    match err.kind {
+        jackline_bindings::BindErrorKind::Type => PyTypeError::new_err(err.message),
+        jackline_bindings::BindErrorKind::Value => PyValueError::new_err(err.message),
     }
 }
 
@@ -203,77 +199,21 @@ fn budget_from(obj: Option<&Bound<'_, PyAny>>) -> PyResult<BudgetConfig> {
     let Some(obj) = obj else {
         return Ok(BudgetConfig::default());
     };
-    let v = to_json(obj)?;
-    Ok(BudgetConfig {
-        limits: Limits {
-            usd_micros: opt_u64(&v, "usd_micros")?,
-            input_tokens: opt_u64(&v, "input_tokens")?,
-            output_tokens: opt_u64(&v, "output_tokens")?,
-            steps: opt_u64(&v, "steps")?,
-        },
-        deadline_ms: opt_u64(&v, "deadline_ms")?,
-        max_call_input_tokens: opt_u64(&v, "max_call_input_tokens")?,
-        max_tool_result_tokens: opt_u64(&v, "max_tool_result_tokens")?,
-        max_approvals: opt_u64(&v, "max_approvals")?,
-        approval_ttl_ms: opt_u64(&v, "approval_ttl_ms")?,
-    })
+    jackline_bindings::budget_from_json(&to_json(obj)?).map_err(bind_err)
 }
 
-/// `{model: {"input": $/MTok, "output": $/MTok, "cache_write"?: ..., "cache_read"?: ...}}`
 fn prices_from(obj: Option<&Bound<'_, PyAny>>) -> PyResult<PriceBook> {
-    let mut book = PriceBook::default();
-    let Some(obj) = obj else { return Ok(book) };
-    let Value::Object(map) = to_json(obj)? else {
-        return Err(PyTypeError::new_err("prices must be a dict"));
+    let Some(obj) = obj else {
+        return Ok(PriceBook::default());
     };
-    let micro = |v: &Value, key: &str| -> PyResult<Option<u64>> {
-        match v.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(x) => x
-                .as_f64()
-                .filter(|f| *f >= 0.0)
-                .map(|f| Some((f * 1e6).round() as u64))
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "price `{key}` must be a non-negative number of dollars per million tokens"
-                    ))
-                }),
-        }
-    };
-    for (model, p) in map {
-        let input = micro(&p, "input")?
-            .ok_or_else(|| PyValueError::new_err(format!("price for `{model}` needs `input`")))?;
-        let output = micro(&p, "output")?
-            .ok_or_else(|| PyValueError::new_err(format!("price for `{model}` needs `output`")))?;
-        book.overrides.insert(
-            model,
-            Price {
-                input,
-                output,
-                cache_write: micro(&p, "cache_write")?.unwrap_or(input / 4 * 5),
-                cache_write_1h: Some(
-                    micro(&p, "cache_write_1h")?.unwrap_or(input.saturating_mul(2)),
-                ),
-                cache_read: micro(&p, "cache_read")?.unwrap_or(input / 10),
-                long_context: None,
-            },
-        );
-    }
-    Ok(book)
+    jackline_bindings::prices_from_json(&to_json(obj)?).map_err(bind_err)
 }
 
 fn cost_from(obj: Option<&Bound<'_, PyAny>>) -> PyResult<CostRequest> {
     let Some(obj) = obj else {
         return Ok(CostRequest::default());
     };
-    let v = to_json(obj)?;
-    Ok(CostRequest {
-        model: v.get("model").and_then(|m| m.as_str()).map(str::to_owned),
-        input_tokens: opt_u64(&v, "input_tokens")?.unwrap_or(0),
-        output_tokens: opt_u64(&v, "output_tokens")?.unwrap_or(0),
-        usd_micros: opt_u64(&v, "usd_micros")?.unwrap_or(0),
-        fallback: v.get("fallback").and_then(|f| f.as_bool()).unwrap_or(false),
-    })
+    jackline_bindings::cost_from_json(&to_json(obj)?).map_err(bind_err)
 }
 
 fn usage_from(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<(Usage, Option<String>)>> {
@@ -281,75 +221,34 @@ fn usage_from(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<(Usage, Option<
     if obj.is_none() {
         return Ok(None);
     }
-    let v = to_json(obj)?;
-    let usage = Usage {
-        input_tokens: opt_u64(&v, "input_tokens")?.unwrap_or(0),
-        output_tokens: opt_u64(&v, "output_tokens")?.unwrap_or(0),
-        cache_write_tokens: opt_u64(&v, "cache_write_tokens")?.unwrap_or(0),
-        cache_write_1h_tokens: opt_u64(&v, "cache_write_1h_tokens")?.unwrap_or(0),
-        cache_read_tokens: opt_u64(&v, "cache_read_tokens")?.unwrap_or(0),
-    };
-    Ok(Some((
-        usage,
-        v.get("served_model")
-            .and_then(|m| m.as_str())
-            .map(str::to_owned),
-    )))
+    jackline_bindings::usage_from_json(&to_json(obj)?).map_err(bind_err)
 }
 
 fn from_json<T: serde::de::DeserializeOwned>(v: Value, what: &str) -> PyResult<T> {
-    serde_json::from_value(v).map_err(|e| PyValueError::new_err(format!("invalid {what}: {e}")))
+    jackline_bindings::from_json(v, what).map_err(bind_err)
 }
 
-/// `[value_id, field or None]`
 fn input_ref(v: &Value) -> PyResult<InputRef> {
-    let bad = || PyValueError::new_err("a handle reference is [value_id, field or None]");
-    let arr = v.as_array().ok_or_else(bad)?;
-    let value_id = arr.first().and_then(|x| x.as_u64()).ok_or_else(bad)?;
-    let field = arr.get(1).and_then(|f| f.as_str()).map(str::to_owned);
-    Ok(InputRef { value_id, field })
+    jackline_bindings::input_ref(v).map_err(bind_err)
 }
 
 fn input_refs(v: &Value) -> PyResult<Vec<InputRef>> {
-    v.as_array()
-        .map(|a| a.iter().map(input_ref).collect())
-        .unwrap_or_else(|| Ok(vec![]))
+    jackline_bindings::input_refs(v).map_err(bind_err)
 }
 
-/// `{arg: {"bare": ref or None, "nested": [ref, ...]}}`
 fn arg_sources_from(obj: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<String, ArgSource>> {
-    let mut out = BTreeMap::new();
-    let Some(obj) = obj else { return Ok(out) };
-    let Value::Object(map) = to_json(obj)? else {
-        return Ok(out);
+    let Some(obj) = obj else {
+        return Ok(BTreeMap::new());
     };
-    for (name, src) in map {
-        let bare = match src.get("bare") {
-            None | Some(Value::Null) => None,
-            Some(r) => Some(input_ref(r)?),
-        };
-        let nested = src
-            .get("nested")
-            .map(input_refs)
-            .transpose()?
-            .unwrap_or_default();
-        out.insert(name, ArgSource { bare, nested });
-    }
-    Ok(out)
+    jackline_bindings::arg_sources_from_json(&to_json(obj)?).map_err(bind_err)
 }
 
 fn cost_json(c: &CostVector) -> Value {
-    json!({"usd_micros": c.usd_micros, "input_tokens": c.input_tokens, "output_tokens": c.output_tokens, "steps": c.steps})
+    jackline_bindings::cost_json(c)
 }
 
 fn status_json(s: &AccountStatus) -> Value {
-    let [usd, input, output, steps] = s.remaining;
-    json!({
-        "remaining": {"usd_micros": usd, "input_tokens": input, "output_tokens": output, "steps": steps},
-        "spent": cost_json(&s.spent),
-        "deadline_ms": s.deadline_ms,
-        "context": serde_json::to_value(&s.context).expect("labels serialize"),
-    })
+    jackline_bindings::status_json(s)
 }
 
 /// A kernel proposal as a Python dict, with a `status` key.
