@@ -152,6 +152,7 @@ pub struct ResponseChain {
 /// A call the gateway stopped in the middle of, closed at the next start.
 #[derive(Debug, Clone)]
 pub struct Interrupted {
+    pub id: i64,
     pub scope: String,
     pub started_ms: u64,
     pub reserved_micros: u64,
@@ -725,6 +726,7 @@ impl Journal {
                 },
             )?;
             closed.push(Interrupted {
+                id,
                 scope,
                 started_ms: started as u64,
                 reserved_micros: reserved as u64,

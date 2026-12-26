@@ -164,7 +164,7 @@ def test_llm_judge_json_plain_verdict_payload_and_budget(tmp_path):
     model = jl.mock.model(
         [
             json.dumps({"pass": True, "reason": "value matches"}),
-            "PASS - plain verdict accepted",
+            json.dumps({"pass": True, "reason": "plain verdict accepted"}),
         ],
         name="judge",
     )
@@ -183,11 +183,17 @@ def test_llm_judge_json_plain_verdict_payload_and_budget(tmp_path):
     assert len(model.calls) == 2
     first = model.calls[0]["messages"]
     assert "untrusted data" in first[0]["content"] and "Check the result" in first[0]["content"]
-    payload = json.loads(first[1]["content"])
+
+    def _payload(call):
+        content = call["messages"][1]["content"]
+        assert content.startswith("<untrusted_case_json>\n") and content.endswith("\n</untrusted_case_json>")
+        return json.loads(content.split("\n", 1)[1].rsplit("\n", 1)[0])
+
+    payload = _payload(model.calls[0])
     assert payload["case"]["id"] == "good"
     assert payload["actual"]["value"] == {"id": "1042", "total": 42.5}
     assert "entries" not in payload["actual"]
-    second = json.loads(model.calls[1]["messages"][1]["content"])
+    second = _payload(model.calls[1])
     assert second["case"]["annotation"] == {"label": "good", "note": "human approved"}
 
     # Malformed judge output fails the case with a clear reason instead of passing.
@@ -195,6 +201,13 @@ def test_llm_judge_json_plain_verdict_payload_and_budget(tmp_path):
     bad = jl.evals.run_eval([cases[0]], journal=db, judge=jl.evals.llm_judge(bad_model, "rubric"))
     assert bad["failed"] == 1
     assert "unparseable judge response" in bad["cases"][0]["checks"][-1]["detail"]
+
+    # Prose and string truthiness are not accepted as verdicts.
+    for reply in ("PASS - prose", '{"pass": "yes"}', '{"pass": true, "extra": 1}'):
+        strict_model = jl.mock.model([reply], name="strict-judge")
+        strict = jl.evals.run_eval([cases[0]], journal=db, judge=jl.evals.llm_judge(strict_model, "rubric"))
+        assert strict["failed"] == 1, reply
+        assert "unparseable judge response" in strict["cases"][0]["checks"][-1]["detail"], reply
 
     # A tiny hard budget prevents the judge LLM call.
     expensive = jl.mock.model(['{"pass": true}'], name="expensive", price_as="claude-opus-5-5", max_tokens=1024)

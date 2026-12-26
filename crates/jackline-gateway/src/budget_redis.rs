@@ -60,7 +60,12 @@ return {exceeded, would}
 const SETTLE: &str = r#"
 local reserved = tonumber(ARGV[1])
 local actual = tonumber(ARGV[2])
-for k = 1, #KEYS do
+if ARGV[3] == "1" then
+  if not redis.call("SET", KEYS[1], "1", "NX", "EX", 604800) then
+    return 0
+  end
+end
+for k = 2, #KEYS do
   local current = tonumber(redis.call("HGET", KEYS[k], "reserved")) or 0
   local take = math.min(current, reserved)
   if take > 0 then redis.call("HINCRBY", KEYS[k], "reserved", -take) end
@@ -176,6 +181,7 @@ impl RedisBudgets {
             .collect();
         Ok((
             Reservation {
+                id: crate::budget::new_reservation_id(now_ms),
                 money,
                 amount_micros,
             },
@@ -183,21 +189,34 @@ impl RedisBudgets {
         ))
     }
 
+    async fn settle_once(&self, reservation: &Reservation, actual_micros: u64) -> Result<i64> {
+        let mut invocation = self.settle.prepare_invoke();
+        invocation.key(self.settled_key(&reservation.id));
+        for (scope, window) in &reservation.money {
+            invocation.key(self.key(scope, *window));
+        }
+        invocation
+            .arg(reservation.amount_micros)
+            .arg(actual_micros)
+            .arg(if reservation.id.is_empty() { "0" } else { "1" });
+        let mut conn = self.conn.clone();
+        let applied: i64 = invocation
+            .invoke_async(&mut conn)
+            .await
+            .context("Redis budget settlement failed")?;
+        Ok(applied)
+    }
+
     pub async fn settle(&self, reservation: &Reservation, actual_micros: u64) -> Result<()> {
         if reservation.money.is_empty() {
             return Ok(());
         }
-        let mut invocation = self.settle.prepare_invoke();
-        for (scope, window) in &reservation.money {
-            invocation.key(self.key(scope, *window));
-        }
-        invocation.arg(reservation.amount_micros).arg(actual_micros);
-        let mut conn = self.conn.clone();
-        let _: i64 = invocation
-            .invoke_async(&mut conn)
-            .await
-            .context("Redis budget settlement failed")?;
+        let _ = self.settle_once(reservation, actual_micros).await?;
         Ok(())
+    }
+
+    fn settled_key(&self, id: &str) -> String {
+        format!("{{{}}}settled|{id}", self.prefix)
     }
 
     /// Settle without waiting (from a `Drop`). Needs a Tokio runtime; the
@@ -211,6 +230,8 @@ impl RedisBudgets {
             return;
         };
         let job = SettleJob {
+            marker: self.settled_key(&reservation.id),
+            idempotent: !reservation.id.is_empty(),
             keys: reservation
                 .money
                 .iter()
@@ -222,7 +243,21 @@ impl RedisBudgets {
             script: self.settle.clone(),
         };
         handle.spawn(async move {
-            if let Err(e) = job.run().await {
+            let mut last = None;
+            for attempt in 0..3u64 {
+                match job.run().await {
+                    Ok(()) => {
+                        last = None;
+                        break;
+                    }
+                    Err(e) => {
+                        last = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1)))
+                            .await;
+                    }
+                }
+            }
+            if let Some(e) = last {
                 tracing::error!(error = %e, "Redis budget settlement failed");
             }
         });
@@ -386,7 +421,13 @@ impl RedisBudgets {
 
     /// The reservation a call made, rebuilt from its scope and start time (to
     /// settle calls a crashed gateway left open).
-    pub fn reservation_for(&self, scope: &Scope, started_ms: u64, amount: u64) -> Reservation {
+    pub fn reservation_for(
+        &self,
+        scope: &Scope,
+        started_ms: u64,
+        amount: u64,
+        id: String,
+    ) -> Reservation {
         let mut money: Vec<(String, Window)> = Vec::new();
         for c in self.rules.checks(scope, started_ms) {
             if c.money && !money.contains(&c.key) {
@@ -394,6 +435,7 @@ impl RedisBudgets {
             }
         }
         Reservation {
+            id,
             money,
             amount_micros: amount,
         }
@@ -427,6 +469,8 @@ impl RedisBudgets {
 }
 
 struct SettleJob {
+    marker: String,
+    idempotent: bool,
     keys: Vec<String>,
     reserved: u64,
     actual: u64,
@@ -435,13 +479,18 @@ struct SettleJob {
 }
 
 impl SettleJob {
-    async fn run(mut self) -> Result<()> {
+    async fn run(&self) -> Result<()> {
         let mut invocation = self.script.prepare_invoke();
+        invocation.key(&self.marker);
         for k in &self.keys {
             invocation.key(k);
         }
-        invocation.arg(self.reserved).arg(self.actual);
-        let _: i64 = invocation.invoke_async(&mut self.conn).await?;
+        invocation
+            .arg(self.reserved)
+            .arg(self.actual)
+            .arg(if self.idempotent { "1" } else { "0" });
+        let mut conn = self.conn.clone();
+        let _: i64 = invocation.invoke_async(&mut conn).await?;
         Ok(())
     }
 }
@@ -487,6 +536,24 @@ mod tests {
             std::process::id(),
             crate::server::now_ms()
         )
+    }
+
+    #[tokio::test]
+    async fn settling_the_same_reservation_twice_charges_once() {
+        let Some(url) = redis_url() else { return };
+        let r = RedisBudgets::connect(rules(), &url, &prefix())
+            .await
+            .unwrap();
+        let scope = Scope::parse("p/s:1").unwrap();
+        let (res, e) = r.reserve(&scope, 500, NOW, true).await.unwrap();
+        assert!(e.is_none() && !res.id.is_empty());
+        r.settle(&res, 300).await.unwrap();
+        r.settle(&res, 300).await.unwrap();
+        assert_eq!(r.lifetime("p").await.unwrap(), (300, 0));
+        // A rebuilt reservation keeps the same id, as crash recovery does.
+        let rebuilt = r.reservation_for(&scope, NOW, 500, res.id.clone());
+        r.settle(&rebuilt, 500).await.unwrap();
+        assert_eq!(r.lifetime("p").await.unwrap(), (300, 0));
     }
 
     #[tokio::test]

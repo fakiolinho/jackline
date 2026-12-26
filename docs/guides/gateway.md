@@ -100,7 +100,7 @@ key_prefix = "jackline"         # also the Redis Cluster hash tag
 on_error = "closed"             # refuse calls if Redis is down; "open" lets them through unchecked
 ```
 
-Each reservation is one Lua script, so every limit on a call's path is checked and reserved atomically across all gateways. Daily counters expire after three days, per-minute counters after two minutes. Each gateway keeps its own journal. A gateway that stops mid-call settles that call's reservation as spent when it next starts; if it never restarts, that reservation stays held in Redis until the daily key expires (lifetime limits keep it).
+Each reservation is one Lua script, so every limit on a call's path is checked and reserved atomically across all gateways. Daily counters expire after three days, per-minute counters after two minutes. Reservations carry a stable id derived from the journal call row, so settling the same reservation twice (a retried background settlement or crash recovery after a settle already landed) is idempotent and cannot double-charge; background settlements retry three times. Each gateway keeps its own journal. A gateway that stops mid-call settles that call's reservation as spent when it next starts; if it never restarts, that reservation stays held in Redis until the daily key expires (lifetime limits keep it).
 
 PostgreSQL works the same way when your team already runs Postgres:
 
@@ -112,7 +112,7 @@ key_prefix = "jackline"             # namespaces rows in shared tables
 on_error = "closed"                 # refuse calls if Postgres is down; "open" lets them through unchecked
 ```
 
-The gateway creates `jackline_budget_counters`, `jackline_budget_runs` and `jackline_budget_run_sets` on first start. Each reservation is one transaction serialized by a transaction-scoped advisory lock per `key_prefix`, so checks and reservations are atomic across gateways; settlements and run-label writes use the same tables. TLS uses rustls with Mozilla roots for `sslmode=require`/`verify-full`; `sslmode=disable` is for a local or already-isolated connection. Daily/minute counter rows and expired run sets are cleaned up on reservations, and crash settlement works as for Redis. Tests run against PostgreSQL when `JACKLINE_TEST_POSTGRES_URL` is set (Linux CI starts a Postgres container).
+The gateway creates `jackline_budget_counters`, `jackline_budget_runs`, `jackline_budget_run_sets` and `jackline_budget_settlements` on first start. Each reservation is one transaction serialized by a transaction-scoped advisory lock per `key_prefix`, so checks and reservations are atomic across gateways; settlements and run-label writes use the same tables. TLS uses rustls with Mozilla roots for `sslmode=require`/`verify-full`; `sslmode=disable` is for a local or already-isolated connection. Daily/minute counter rows, expired run sets and expired settlement markers are cleaned up on reservations; settlement markers make retries and crash recovery idempotent, and background settlements retry three times. Tests run against PostgreSQL when `JACKLINE_TEST_POSTGRES_URL` is set (Linux CI starts a Postgres container).
 
 ```bash
 OPENAI_API_KEY=sk-... JACKLINE_GATEWAY_KEYS=gw-key-1 jackline-gateway serve --config jackline.toml

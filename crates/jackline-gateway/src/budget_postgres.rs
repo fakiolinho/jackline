@@ -56,6 +56,14 @@ CREATE TABLE IF NOT EXISTS jackline_budget_run_sets (
 );
 CREATE INDEX IF NOT EXISTS jackline_budget_run_sets_expires
     ON jackline_budget_run_sets (expires_ms);
+CREATE TABLE IF NOT EXISTS jackline_budget_settlements (
+    prefix      TEXT    NOT NULL,
+    id          TEXT    NOT NULL,
+    expires_ms  BIGINT  NOT NULL,
+    PRIMARY KEY (prefix, id)
+);
+CREATE INDEX IF NOT EXISTS jackline_budget_settlements_expires
+    ON jackline_budget_settlements (expires_ms);
 ";
 
 pub struct PostgresBudgets {
@@ -112,7 +120,22 @@ impl PostgresBudgets {
             )
             .await
             .context("can't lock the Postgres budget schema")?;
-        let created = client.batch_execute(SCHEMA).await;
+        // Only run DDL when the schema is missing or being upgraded. Running
+        // `CREATE INDEX IF NOT EXISTS` on every connect takes table locks that
+        // can deadlock with concurrent reservation transactions.
+        let has_tables: bool = client
+            .query_one(
+                "SELECT to_regclass('jackline_budget_settlements') IS NOT NULL",
+                &[],
+            )
+            .await
+            .context("can't inspect the Postgres budget schema")?
+            .get(0);
+        let created = if has_tables {
+            Ok(())
+        } else {
+            client.batch_execute(SCHEMA).await
+        };
         let _ = client
             .query_one(
                 "SELECT pg_advisory_unlock(hashtextextended('jackline_budget_schema', 0))",
@@ -189,6 +212,11 @@ impl PostgresBudgets {
             &[&self.prefix, &millis(now_ms)],
         )
         .await?;
+        tx.execute(
+            "DELETE FROM jackline_budget_settlements WHERE prefix = $1 AND expires_ms < $2",
+            &[&self.prefix, &millis(now_ms)],
+        )
+        .await?;
         let mut counters: Vec<(u64, u64, u64)> = Vec::with_capacity(keys.len());
         for ((scope_key, window), _, _) in &keys {
             let w = window_name(*window);
@@ -256,6 +284,7 @@ impl PostgresBudgets {
         tx.commit().await?;
         Ok((
             Reservation {
+                id: crate::budget::new_reservation_id(now_ms),
                 money,
                 amount_micros,
             },
@@ -279,7 +308,21 @@ impl PostgresBudgets {
         let prefix = self.prefix.clone();
         let reservation = reservation.clone();
         handle.spawn(async move {
-            if let Err(e) = settle_with(&pool, &prefix, &reservation, actual_micros).await {
+            let mut last = None;
+            for attempt in 0..3u64 {
+                match settle_with(&pool, &prefix, &reservation, actual_micros).await {
+                    Ok(()) => {
+                        last = None;
+                        break;
+                    }
+                    Err(e) => {
+                        last = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1)))
+                            .await;
+                    }
+                }
+            }
+            if let Some(e) = last {
                 tracing::error!(error = %e, "Postgres budget settlement failed");
             }
         });
@@ -441,8 +484,14 @@ impl PostgresBudgets {
         Ok(row.map(|r| r.get::<_, i64>(0).max(0) as u64))
     }
 
-    pub fn reservation_for(&self, scope: &Scope, started_ms: u64, amount: u64) -> Reservation {
-        self.rules.reservation_for(scope, started_ms, amount)
+    pub fn reservation_for(
+        &self,
+        scope: &Scope,
+        started_ms: u64,
+        amount: u64,
+        id: String,
+    ) -> Reservation {
+        self.rules.reservation_for(scope, started_ms, amount, id)
     }
 
     pub async fn lifetime(&self, scope: &str) -> Result<(u64, u64)> {
@@ -500,6 +549,22 @@ async fn settle_with(
         &[&prefix],
     )
     .await?;
+    if !reservation.id.is_empty() {
+        let expires = millis(crate::server::now_ms().saturating_add(7 * 86_400_000));
+        let inserted = tx
+            .query_opt(
+                "INSERT INTO jackline_budget_settlements (prefix, id, expires_ms)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (prefix, id) DO NOTHING
+                 RETURNING id",
+                &[&prefix, &reservation.id, &expires],
+            )
+            .await?;
+        if inserted.is_none() {
+            tx.commit().await?;
+            return Ok(());
+        }
+    }
     for (scope, window) in &reservation.money {
         let w = window_name(*window);
         tx.execute(
@@ -672,10 +737,27 @@ mod tests {
         let (_, e) = r.reserve(&scope, 500, NOW, true).await.unwrap();
         assert!(e.is_none());
         assert_eq!(r.today("p/s:1", NOW).await.unwrap(), (0, 500));
-        let rebuilt = r.reservation_for(&scope, NOW, 500);
+        let rebuilt = r.reservation_for(&scope, NOW, 500, "r1".into());
         r.settle(&rebuilt, 500).await.unwrap();
         assert_eq!(r.lifetime("p").await.unwrap(), (500, 0));
         assert_eq!(r.today("p/s:1", NOW).await.unwrap(), (500, 0));
+    }
+
+    #[tokio::test]
+    async fn settling_the_same_reservation_twice_charges_once() {
+        let Some(url) = postgres_url() else { return };
+        let r = PostgresBudgets::connect(rules(), &url, &prefix())
+            .await
+            .unwrap();
+        let scope = Scope::parse("p/s:1").unwrap();
+        let (res, e) = r.reserve(&scope, 500, NOW, true).await.unwrap();
+        assert!(e.is_none() && !res.id.is_empty());
+        r.settle(&res, 300).await.unwrap();
+        r.settle(&res, 300).await.unwrap();
+        assert_eq!(r.lifetime("p").await.unwrap(), (300, 0));
+        let rebuilt = r.reservation_for(&scope, NOW, 500, res.id.clone());
+        r.settle(&rebuilt, 500).await.unwrap();
+        assert_eq!(r.lifetime("p").await.unwrap(), (300, 0));
     }
 
     #[tokio::test]
