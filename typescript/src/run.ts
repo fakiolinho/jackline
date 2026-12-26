@@ -39,7 +39,7 @@ import * as telemetry from "./telemetry.js";
 import { manifestDigest, modelMessage, validateExtraction, type NativeKernel } from "./native.js";
 import { readers, type Constraint, type Label, type LabelSpec, type Policy, type Readers } from "./policy.js";
 import { strictSchema, validate, type JsonSchema } from "./schema.js";
-import { withMediatedEffect } from "./strict.js";
+import { mediatedScope, withMediatedEffect } from "./strict.js";
 
 export type EffectClass = "read_only" | "idempotent" | "irreversible";
 
@@ -942,8 +942,9 @@ export class Run {
     const deadline = proposal.deadline_ms as number | null | undefined;
     let timer: NodeJS.Timeout | undefined;
     let result: unknown;
+    const scope = mediatedScope();
     try {
-      const work = Promise.resolve().then(() => withMediatedEffect(() => execute(ctx)));
+      const work = Promise.resolve().then(() => scope.run(() => execute(ctx)));
       if (deadline == null) {
         result = await work;
       } else {
@@ -952,6 +953,10 @@ export class Run {
         });
         const outcome = await Promise.race([work.then((value) => ({ value })), timeout]);
         if (outcome === DEADLINE) {
+          // Deactivate mediation immediately so a tool promise that ignores the
+          // abort signal cannot keep performing network/subprocess effects
+          // through this run's inherited strict-mode context after the failure.
+          scope.deactivate();
           // The run's deadline, not the tool's own error: a tool that throws a
           // TimeoutError fails with EffectFailed("TimeoutError") instead.
           // (Python's `except TimeoutError` conflates the two.)
@@ -965,11 +970,13 @@ export class Run {
         result = outcome.value;
       }
     } catch (err) {
+      scope.deactivate();
       if (err instanceof DeadlineExceeded && controller.signal.aborted) throw err;
       this.fail(proposal, err);
       throw new EffectFailed(errorType(err), errorMessage(err), proposal.identity, { cause: err });
     } finally {
       if (timer) clearTimeout(timer);
+      scope.deactivate();
     }
     const stored = o.value ? o.value(result) : result;
     const used = o.usage ? o.usage(result) : null;
