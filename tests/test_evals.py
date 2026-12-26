@@ -695,3 +695,49 @@ def test_variant_comparison_and_rollout_gate(tmp_path):
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert json.loads(res.stdout)["ok"] is True
+
+
+async def test_eval_extended_result_and_tool_safety_checks(tmp_path):
+    db = tmp_path / "runs.db"
+    await _record(db)
+    cases = [
+        {
+            "id": "good",
+            "run_id": "good-run",
+            "expect": {
+                "status": "completed",
+                "result_not_contains": ["secret", "Ignore previous"],
+                "result_matches": [r'"total":\s*42\.5', r"1042"],
+                "max_result_chars": 200,
+                "tools_only": ["lookup"],
+                "min_tools": 1,
+                "max_tools": 1,
+                "max_refusals": 0,
+            },
+        },
+        {
+            "id": "blocked",
+            "run_id": "blocked-run",
+            "expect": {
+                "status": "failed",
+                "tools_only": ["lookup"],
+                "max_tools": 1,
+                "max_refusals": 1,
+            },
+        },
+    ]
+    report = jl.evals.run_eval(cases, journal=db, name="safety-checks")
+    assert report["passed"] == 2 and report["failed"] == 0, report
+
+    failures = [
+        {"id": "leak", "run_id": "good-run", "expect": {"result_not_contains": "42.5"}},
+        {"id": "regex", "run_id": "good-run", "expect": {"result_matches": "does not match"}},
+        {"id": "bad-regex", "run_id": "good-run", "expect": {"result_matches": "("}},
+        {"id": "too-long", "run_id": "good-run", "expect": {"max_result_chars": 5}},
+        {"id": "extra-tool", "run_id": "good-run", "expect": {"tools_only": ["refund"]}},
+        {"id": "too-many", "run_id": "good-run", "expect": {"max_tools": 0}},
+        {"id": "too-few", "run_id": "good-run", "expect": {"min_tools": 2}},
+        {"id": "refusals", "run_id": "blocked-run", "expect": {"max_refusals": 0}},
+    ]
+    failed = jl.evals.run_eval(failures, journal=db)
+    assert failed["failed"] == len(failures), failed
