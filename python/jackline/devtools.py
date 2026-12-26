@@ -771,6 +771,103 @@ def _handler(
                     return
                 self._json(report)
                 return
+            if parsed.path == "/api/datasets/promote":
+                if not self._same_origin():
+                    self._json({"error": "cross-origin dataset writes are not allowed"}, 403)
+                    return
+                if journal_path is None:
+                    self._json({"error": "no journal configured"}, 503)
+                    return
+                try:
+                    length = int(self.headers.get("content-length") or 0)
+                except ValueError:
+                    length = 0
+                if length <= 0 or length > 64 * 1024:
+                    self._json({"error": "body is too large or empty"}, 400)
+                    return
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._json({"error": "body must be JSON"}, 400)
+                    return
+                if not isinstance(body, dict):
+                    self._json({"error": "body must be an object"}, 400)
+                    return
+                wanted = body.get("path")
+                available = _datasets(datasets)
+                chosen = next(  # exact configured path only; never accept arbitrary filesystem paths
+                    (d for d in available if d["path"] == wanted or str(Path(d["path"]).resolve()) == wanted),
+                    None,
+                )
+                if chosen is None:
+                    self._json({"error": "dataset is not configured in this server"}, 404)
+                    return
+                run_id = body.get("run_id")
+                if not isinstance(run_id, str) or not run_id.strip() or len(run_id) > 256:
+                    self._json({"error": "promote needs a run_id"}, 400)
+                    return
+                run_id = run_id.strip()
+                try:
+                    _journal.entries(run_id, journal=journal_path)
+                except Exception:
+                    self._json({"error": f"run `{run_id}` is not in this journal"}, 404)
+                    return
+                case_id = body.get("id") or run_id
+                if not isinstance(case_id, str) or not case_id.strip() or len(case_id) > 256:
+                    self._json({"error": "case id must be a non-empty string up to 256 characters"}, 400)
+                    return
+                case_id = case_id.strip()
+                expect = body.get("expect", {})
+                if not isinstance(expect, dict):
+                    self._json({"error": "case expect must be an object"}, 400)
+                    return
+                annotation = body.get("annotation")
+                if annotation is not None and not isinstance(annotation, dict):
+                    self._json({"error": "case annotation must be an object"}, 400)
+                    return
+                from . import evals as _evals
+
+                try:
+                    name, cases = _evals.load_cases(chosen["path"])
+                except Exception as exc:
+                    self._json({"error": f"{type(exc).__name__}: {exc}"}, 400)
+                    return
+                if any(str(case.get("id") or case.get("run_id")) == case_id for case in cases):
+                    self._json({"error": f"dataset already has a case with id `{case_id}`"}, 409)
+                    return
+                case: dict[str, Any] = {"id": case_id, "run_id": run_id}
+                if expect:
+                    case["expect"] = expect
+                if annotation is not None:
+                    case["annotation"] = annotation
+                metadata = None
+                try:
+                    existing = json.loads(Path(chosen["path"]).read_text(encoding="utf-8"))
+                    if isinstance(existing, dict) and isinstance(existing.get("metadata"), dict):
+                        metadata = existing["metadata"]
+                except (OSError, json.JSONDecodeError):
+                    pass
+                try:
+                    saved = _evals.save_dataset(
+                        chosen["path"],
+                        [*cases, case],
+                        name=name,
+                        metadata=metadata,
+                    )
+                except Exception as exc:
+                    self._json({"error": f"{type(exc).__name__}: {exc}"}, 400)
+                    return
+                self._json(
+                    {
+                        "ok": True,
+                        "path": chosen["path"],
+                        "name": saved["name"],
+                        "total": len(saved["cases"]),
+                        "version": saved["version"],
+                        "case": case,
+                    }
+                )
+                return
             if parsed.path.startswith("/api/approvals/"):
                 if not self._same_origin():
                     self._json({"error": "cross-origin approval writes are not allowed"}, 403)
@@ -2157,6 +2254,8 @@ async function loadTrace(traceId) {
   const data = await getJSON(`/api/traces/${encodeURIComponent(traceId)}`);
   const spans = data.spans || [];
   if (!spans.length) { $("content").innerHTML = `<div class="empty">Trace not found</div>`; return; }
+  let datasetList = [];
+  try { datasetList = (await getJSON("/api/datasets")).datasets || []; } catch (_) { datasetList = []; }
   const start = Math.min(...spans.map(s => s.start_ms || 0));
   const end = Math.max(...spans.map(s => s.end_ms || start + 1));
   const total = Math.max(1, end - start);
@@ -2169,9 +2268,17 @@ async function loadTrace(traceId) {
   walk("", 0);
   spans.filter(s => !ordered.find(o => o.s===s)).forEach(s => ordered.push({s, depth:0}));
   const root = spans.find(s => !s.parent_span_id) || spans[0];
+  const datasetOptions = datasetList.map(d => `<option value="${esc(d.path)}">${esc(d.name)} (${d.total})</option>`).join("");
+  const promoteHtml = root.run_id && datasetList.length ? `
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+      <select id="promoteDataset" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px 6px">${datasetOptions}</select>
+      <input id="promoteExpect" placeholder="expect JSON (optional)" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px 6px;flex:1;min-width:180px">
+      <button class="secondary" id="promoteBtn">Add run to dataset</button>
+      <span id="promoteMsg" class="kv"></span>
+    </div>` : "";
   $("content").innerHTML = `
     <div class="card"><div class="card-head"><span>${esc(root.name)}</span><span class="pill">${esc(root.run_id || traceId)}</span></div>
-    <div class="spans">${ordered.map(({s,depth}) => {
+    <div class="spans">${promoteHtml}${ordered.map(({s,depth}) => {
       const left = ((s.start_ms - start) / total) * 100;
       const width = Math.max(1, ((s.end_ms - s.start_ms) / total) * 100);
       const active = selectedSpan === s.span_id ? "active" : "";
@@ -2188,6 +2295,26 @@ async function loadTrace(traceId) {
     renderSpanDetail(spans.find(s => s.span_id === selectedSpan));
   });
   if (ordered.length) { selectedSpan = ordered.find(o => o.depth === 1)?.s.span_id || root.span_id; renderSpanDetail(spans.find(s => s.span_id === selectedSpan)); document.querySelectorAll(".span-row").forEach(n => n.classList.toggle("active", n.dataset.id === selectedSpan)); }
+  const promoteBtn = $("promoteBtn");
+  if (promoteBtn) promoteBtn.onclick = async () => {
+    let expect = {};
+    const rawExpect = $("promoteExpect").value.trim();
+    if (rawExpect) {
+      try { expect = JSON.parse(rawExpect); } catch (_) { $("promoteMsg").textContent = "expect must be valid JSON"; return; }
+      if (!expect || typeof expect !== "object" || Array.isArray(expect)) { $("promoteMsg").textContent = "expect must be a JSON object"; return; }
+    }
+    promoteBtn.disabled = true;
+    $("promoteMsg").textContent = "Saving…";
+    try {
+      const r = await fetch("/api/datasets/promote", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({path:$("promoteDataset").value, run_id:root.run_id, id:root.run_id, expect})});
+      const result = await r.json();
+      if (!r.ok) throw new Error(result.error || "promote failed");
+      $("promoteMsg").textContent = `Added ${result.case.id} to ${result.name} (${result.total} cases, ${result.version})`;
+    } catch (err) {
+      $("promoteMsg").textContent = err.message || String(err);
+      promoteBtn.disabled = false;
+    }
+  };
 }
 
 function renderSpanDetail(s) {

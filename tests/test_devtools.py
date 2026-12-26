@@ -733,3 +733,90 @@ def test_devtools_rejects_non_loopback_host_headers_and_cleartext_gateway_urls(t
     finally:
         server.shutdown()
         server.server_close()
+
+
+async def test_devtools_promotes_a_trace_run_into_a_versioned_dataset(tmp_path):
+    from urllib.error import HTTPError
+    from urllib.request import Request
+
+    db = tmp_path / "runs.db"
+
+    @jl.tool(effect="read_only")
+    def lookup(q: str) -> str:
+        return f"result:{q}"
+
+    async def agent(run, q: str):
+        return run.reveal(await run.call(lookup, q=q))
+
+    await jl.start(agent, "ok", run_id="promote-run", journal=db)
+    dataset_file = tmp_path / "cases.json"
+    jl.evals.save_dataset(
+        dataset_file,
+        [{"id": "existing", "run_id": "promote-run", "expect": {"status": "completed"}}],
+        name="smoke",
+        metadata={"owner": "qa"},
+    )
+    before = jl.evals.load_dataset(dataset_file)
+    server = create_server(journal=db, datasets=[dataset_file], port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def post(path, body, headers=None):
+        req = Request(
+            f"{base}{path}",
+            data=json.dumps(body).encode(),
+            headers={"content-type": "application/json", **(headers or {})},
+            method="POST",
+        )
+        try:
+            with urlopen(req) as resp:
+                return resp.status, json.loads(resp.read())
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        html = urlopen(f"{base}/").read().decode()
+        assert "/api/datasets/promote" in html and "promoteDataset" in html
+        ds_path = str(dataset_file.resolve())
+        status, err = post(
+            "/api/datasets/promote",
+            {"path": ds_path, "run_id": "promote-run", "id": "new-case"},
+            headers={"origin": "http://evil.example"},
+        )
+        assert status == 403 and "cross-origin" in err["error"]
+        status, err = post("/api/datasets/promote", {"path": "/etc/passwd", "run_id": "promote-run"})
+        assert status == 404 and "not configured" in err["error"]
+        status, err = post("/api/datasets/promote", {"path": ds_path, "run_id": "missing-run"})
+        assert status == 404 and "not in this journal" in err["error"]
+        status, err = post("/api/datasets/promote", {"path": ds_path, "run_id": "promote-run", "id": "existing"})
+        assert status == 409 and "already has a case" in err["error"]
+        status, err = post(
+            "/api/datasets/promote",
+            {"path": ds_path, "run_id": "promote-run", "id": "bad", "expect": ["not", "an", "object"]},
+        )
+        assert status == 400 and "expect must be an object" in err["error"]
+        status, result = post(
+            "/api/datasets/promote",
+            {
+                "path": ds_path,
+                "run_id": "promote-run",
+                "id": "promoted",
+                "expect": {"status": "completed", "result_not_contains": ["secret"], "tools_only": ["lookup"]},
+                "annotation": {"source": "devtools"},
+            },
+        )
+        assert status == 200, result
+        assert result["ok"] is True and result["total"] == 2
+        after = jl.evals.load_dataset(dataset_file)
+        assert after["name"] == "smoke" and after["metadata"] == {"owner": "qa"}
+        assert after["version"] != before["version"]
+        assert [c["id"] for c in after["cases"]] == ["existing", "promoted"]
+        assert after["cases"][1]["expect"]["tools_only"] == ["lookup"]
+        assert after["cases"][1]["annotation"] == {"source": "devtools"}
+        # The promoted dataset still runs through the existing eval API.
+        status, report = post("/api/datasets/run", {"path": ds_path})
+        assert status == 200 and report["passed"] == 2, report
+    finally:
+        server.shutdown()
+        server.server_close()

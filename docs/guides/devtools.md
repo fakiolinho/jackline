@@ -196,6 +196,8 @@ The DevTools server only accepts loopback `Host` headers (`127.0.0.1`, `localhos
 The devtools UI and API include local human feedback for runs and spans,
 separate from safety approvals and endorsements:
 
+The **Traces** view also has **Add run to dataset** when `--dataset` files are configured: it appends the shown run to that configured dataset with optional `expect` JSON, bumps the dataset content-hash version (preserving its name/metadata) and rejects duplicates, unknown paths or unknown runs. `POST /api/datasets/promote` exposes the same operation and enforces the same-origin and configured-path checks; use it to turn a failed production trace into a regression case without leaving DevTools.
+
 ```bash
 jackline --journal runs.db annotate good-run --label good --note "answered correctly"
 jackline --journal runs.db annotate good-run --span SPAN_ID --trace TRACE_ID --label bad --note "wrong tool"
