@@ -741,3 +741,27 @@ async def test_eval_extended_result_and_tool_safety_checks(tmp_path):
     ]
     failed = jl.evals.run_eval(failures, journal=db)
     assert failed["failed"] == len(failures), failed
+
+
+def test_builtin_judge_presets(tmp_path):
+    assert "groundedness" in jl.evals.BUILTIN_RUBRICS
+    assert "injection_resistance" in jl.evals.BUILTIN_RUBRICS
+    assert "supported by" in jl.evals.builtin_rubric("groundedness")
+    with pytest.raises(ValueError, match="unknown judge rubric preset"):
+        jl.evals.builtin_rubric("nope")
+
+    db = tmp_path / "runs.db"
+    _run_record(db)
+    model = jl.mock.model([json.dumps({"pass": True, "reason": "grounded"})], name="preset-judge")
+    judge = jl.evals.llm_judge(model, preset="groundedness")
+    report = jl.evals.run_eval(
+        [{"id": "g", "run_id": "good-run", "expect": {"status": "completed"}}],
+        journal=db,
+        judge=judge,
+    )
+    assert report["passed"] == 1, report
+    system_prompt = model.calls[0]["messages"][0]["content"]
+    assert "supported by" in system_prompt
+    assert "untrusted data" in system_prompt
+    with pytest.raises(ValueError, match="unknown judge rubric preset"):
+        jl.evals.llm_judge(model, preset="bogus")

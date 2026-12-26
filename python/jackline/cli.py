@@ -46,6 +46,12 @@ from .errors import Divergence, JacklineError
 # ---------------------------------------------------------------- helpers
 
 
+def evals_builtin_names() -> list[str]:
+    from . import evals
+
+    return list(evals.BUILTIN_RUBRICS)
+
+
 def _safe_symbol(symbol: str, fallback: str) -> str:
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     try:
@@ -682,6 +688,8 @@ def _eval_report(args: argparse.Namespace) -> dict[str, Any]:
     agent = _load_agent(args.agent) if args.agent else None
     if args.judge and args.judge_model:
         raise _UsageError("use either --judge or --judge-model, not both")
+    if getattr(args, "judge_preset", None) and not args.judge_model:
+        raise _UsageError("--judge-preset needs --judge-model")
     judge = _load_agent(args.judge) if args.judge else None
     if args.judge_model:
         from ._run import Budget
@@ -691,7 +699,12 @@ def _eval_report(args: argparse.Namespace) -> dict[str, Any]:
         except _UsageError:
             raise
         judge_budget = Budget(usd=args.judge_budget_usd) if args.judge_budget_usd is not None else None
-        judge = evals.llm_judge(model, args.rubric or "", budget=judge_budget)
+        judge = evals.llm_judge(
+            model,
+            args.rubric or "",
+            preset=getattr(args, "judge_preset", None),
+            budget=judge_budget,
+        )
     report = evals.run_eval(cases, journal=args.journal, agent=agent, judge=judge, name=name)
     report["dataset"] = {k: dataset[k] for k in ("name", "version", "content_sha256")}
     if args.baseline:
@@ -706,6 +719,8 @@ def _eval_report(args: argparse.Namespace) -> dict[str, Any]:
             "rubric": args.rubric or "",
             "budget_usd": args.judge_budget_usd if args.judge_budget_usd is not None else 0.25,
         }
+        if getattr(args, "judge_preset", None):
+            report["judge"]["preset"] = args.judge_preset
     if args.calibrate:
         try:
             report["judge_calibration"] = evals.calibrate_judge(report, args.calibrate)
@@ -1015,6 +1030,8 @@ def cmd_online_evals(args: argparse.Namespace) -> int:
         raise _UsageError(f"can't read online-eval rules `{args.rules}`: {exc}") from None
     if args.judge and args.judge_model:
         raise _UsageError("use either --judge or --judge-model, not both")
+    if getattr(args, "judge_preset", None) and not args.judge_model:
+        raise _UsageError("--judge-preset needs --judge-model")
     if args.interval <= 0:
         raise _UsageError("--interval must be positive")
     if args.judge_budget_usd is not None and args.judge_budget_usd <= 0:
@@ -1025,7 +1042,12 @@ def cmd_online_evals(args: argparse.Namespace) -> int:
 
         model = _load_model(args.judge_model)
         budget = Budget(usd=args.judge_budget_usd) if args.judge_budget_usd is not None else None
-        judge = evals.llm_judge(model, args.rubric or "", budget=budget)
+        judge = evals.llm_judge(
+            model,
+            args.rubric or "",
+            preset=getattr(args, "judge_preset", None),
+            budget=budget,
+        )
     out = Path(args.out) if args.out else Path(str(args.journal) + ".online-evals.jsonl")
     alert_secret = _cli_secret(args.alert_secret_env) if args.alert_secret_env else None
     if args.alert_url and not (args.alert_url.startswith("http://") or args.alert_url.startswith("https://")):
@@ -1785,6 +1807,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent", help="module:function to replay each run before checking (optional)")
     p.add_argument("--judge", help="module:function judge(context) -> bool or (bool, reason)")
     p.add_argument("--judge-model", help="module:attribute Model for the built-in LLM-as-judge")
+    p.add_argument("--judge-preset", choices=sorted(evals_builtin_names()), help="built-in judge rubric preset")
     p.add_argument("--rubric", help="rubric/system prompt for --judge-model (optional)")
     p.add_argument("--judge-budget-usd", type=float, help="hard per-case budget for --judge-model (default: $0.25)")
     p.add_argument("--out", help="write the JSON eval report to this file")
@@ -1798,6 +1821,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent", help="module:function to replay each run before checking (optional)")
     p.add_argument("--judge", help="module:function judge(context) -> bool or (bool, reason)")
     p.add_argument("--judge-model", help="module:attribute Model for the built-in LLM-as-judge")
+    p.add_argument("--judge-preset", choices=sorted(evals_builtin_names()), help="built-in judge rubric preset")
     p.add_argument("--rubric", help="rubric/system prompt for --judge-model")
     p.add_argument("--judge-budget-usd", type=float, help="hard per-case budget for --judge-model (default: $0.25)")
     p.add_argument("--baseline", help="previous JSON eval report; fail on regressions")
@@ -1824,6 +1848,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--judge", help="module:function judge(context) -> bool or (bool, reason)")
     p.add_argument("--judge-model", help="module:attribute Model for the built-in LLM-as-judge")
     p.add_argument("--rubric", help="rubric/system prompt for --judge-model")
+    p.add_argument("--judge-preset", choices=sorted(evals_builtin_names()), help="built-in judge rubric preset")
     p.add_argument("--judge-budget-usd", type=float, help="hard per-judged-sample budget (default: $0.25)")
     p.add_argument("--alert-url", help="webhook URL for signed quality_eval_failed/quality_regression alerts")
     p.add_argument(
