@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -523,12 +524,49 @@ def evaluate_case(
             actual["effects"] <= int(expect["max_effects"]),
             f"{actual['effects']} (max {expect['max_effects']})",
         )
+    result_text = _json_text(result_value)
     if "result_contains" in expect:
         needle = expect["result_contains"]
         needles = [needle] if isinstance(needle, str) else [str(x) for x in needle]
-        text = _json_text(result_value)
-        missing = [n for n in needles if n not in text]
+        missing = [n for n in needles if n not in result_text]
         check("result_contains", not missing, f"missing {missing}" if missing else "ok")
+    if "result_not_contains" in expect:
+        needle = expect["result_not_contains"]
+        needles = [needle] if isinstance(needle, str) else [str(x) for x in needle]
+        present = [n for n in needles if n in result_text]
+        check("result_not_contains", not present, f"present {present}" if present else "ok")
+    if "result_matches" in expect:
+        patterns = expect["result_matches"]
+        patterns = [patterns] if isinstance(patterns, str) else [str(x) for x in patterns]
+        failed: list[str] = []
+        invalid: list[str] = []
+        for pattern in patterns:
+            try:
+                if re.search(pattern, result_text) is None:
+                    failed.append(pattern)
+            except re.error as exc:
+                invalid.append(f"{pattern}: {exc.msg}")
+        detail = f"invalid regex {invalid}" if invalid else (f"no match for {failed}" if failed else "ok")
+        check("result_matches", not failed and not invalid, detail)
+    if "max_result_chars" in expect:
+        limit = int(expect["max_result_chars"])
+        size = len(result_text)
+        check("max_result_chars", size <= limit, f"{size} chars (max {limit})")
+    if "tools_only" in expect:
+        allowed = {str(t) for t in expect["tools_only"]}
+        unexpected = sorted({str(t) for t in actual["tools"] if str(t) not in allowed})
+        check("tools_only", not unexpected, f"unexpected {unexpected}" if unexpected else "ok")
+    if "min_tools" in expect:
+        count = len(actual["tools"])
+        minimum = int(expect["min_tools"])
+        check("min_tools", count >= minimum, f"{count} (min {minimum})")
+    if "max_tools" in expect:
+        count = len(actual["tools"])
+        maximum = int(expect["max_tools"])
+        check("max_tools", count <= maximum, f"{count} (max {maximum})")
+    if "max_refusals" in expect:
+        maximum = int(expect["max_refusals"])
+        check("max_refusals", actual["refusals"] <= maximum, f"{actual['refusals']} (max {maximum})")
     if "max_cost_usd" in expect:
         usd_micros = actual.get("usd_micros")
         ok = usd_micros is not None and usd_micros <= round(float(expect["max_cost_usd"]) * 1_000_000)

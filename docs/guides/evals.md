@@ -44,7 +44,13 @@ JSONL with one case object per line works too. Supported checks:
 | `refused` / `refusals` | Any refusal, or an exact refusal count |
 | `tools_include` / `tools_exclude` | Tool names present or absent from `intent` entries |
 | `min_effects` / `max_effects` | Bounds on recorded intents |
+| `min_tools` / `max_tools` | Bounds on the number of recorded tool intents |
+| `tools_only` | Every recorded tool must be in this allow-list (no unexpected tools) |
+| `max_refusals` | Maximum number of refusals (for example `0` when no refusal is expected) |
 | `result_contains` | Substring or substrings in the result/output JSON |
+| `result_not_contains` | Substring or substrings that must not appear in the result (leaks, secrets, forbidden claims) |
+| `result_matches` | Regex or list of regexes that must all match the result text |
+| `max_result_chars` | Maximum size of the JSON-serialized result |
 | `max_cost_usd` | Recorded spent cost ceiling |
 
 ## Run an eval
