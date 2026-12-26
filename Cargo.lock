@@ -1325,6 +1325,7 @@ dependencies = [
  "hyper-util",
  "jackline-core",
  "jackline-journal",
+ "jackline-policy",
  "rcgen",
  "redis",
  "regex",
