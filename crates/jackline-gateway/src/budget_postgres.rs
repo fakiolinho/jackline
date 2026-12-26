@@ -120,7 +120,22 @@ impl PostgresBudgets {
             )
             .await
             .context("can't lock the Postgres budget schema")?;
-        let created = client.batch_execute(SCHEMA).await;
+        // Only run DDL when the schema is missing or being upgraded. Running
+        // `CREATE INDEX IF NOT EXISTS` on every connect takes table locks that
+        // can deadlock with concurrent reservation transactions.
+        let has_tables: bool = client
+            .query_one(
+                "SELECT to_regclass('jackline_budget_settlements') IS NOT NULL",
+                &[],
+            )
+            .await
+            .context("can't inspect the Postgres budget schema")?
+            .get(0);
+        let created = if has_tables {
+            Ok(())
+        } else {
+            client.batch_execute(SCHEMA).await
+        };
         let _ = client
             .query_one(
                 "SELECT pg_advisory_unlock(hashtextextended('jackline_budget_schema', 0))",
