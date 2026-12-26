@@ -3,6 +3,7 @@
 //! holds are consistent across gateways on different hosts.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
@@ -49,6 +50,7 @@ pub(crate) enum DelegationError {
     Completed,
     NotFound,
     Forbidden,
+    InUse,
     Budget(Exceeded),
     Store(String),
 }
@@ -249,13 +251,27 @@ impl DelegationLedger {
         caller_key_id: &str,
         now_ms: u64,
     ) -> Result<CompleteResult, DelegationError> {
-        match self {
-            DelegationLedger::Journal(journal) => {
-                journal_complete(journal, token_id, caller_key_id, now_ms)
-            }
-            DelegationLedger::Redis(store) => store.complete(token_id, caller_key_id, now_ms).await,
-            DelegationLedger::Postgres(store) => {
-                store.complete(token_id, caller_key_id, now_ms).await
+        // Shared-store settlement runs in the background; let an in-flight
+        // settlement for this token land before reading its spend, otherwise
+        // completion could release the parent hold using stale spend.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let result = match self {
+                DelegationLedger::Journal(journal) => {
+                    journal_complete(journal, token_id, caller_key_id, now_ms)
+                }
+                DelegationLedger::Redis(store) => {
+                    store.complete(token_id, caller_key_id, now_ms).await
+                }
+                DelegationLedger::Postgres(store) => {
+                    store.complete(token_id, caller_key_id, now_ms).await
+                }
+            };
+            match result {
+                Err(DelegationError::InUse) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                other => return other,
             }
         }
     }
@@ -488,6 +504,9 @@ fn journal_complete(
             if state.completed {
                 return Err(DelegationError::Completed);
             }
+            if state.reserved_usd > 0 || state.reserved_tokens > 0 {
+                return Err(DelegationError::InUse);
+            }
             state.completed = true;
             let hold = state.parent_hold.take();
             let cap = state.budget.usd_micros.unwrap_or(0);
@@ -569,6 +588,9 @@ if not raw then return {"notfound"} end
 local state = cjson.decode(raw)
 if state.owner_key_id ~= ARGV[2] then return {"forbidden"} end
 if state.completed then return {"completed"} end
+if (tonumber(state.reserved_usd) or 0) > 0 or (tonumber(state.reserved_tokens) or 0) > 0 then
+  return {"inuse"}
+end
 state.completed = true
 local hold = state.parent_hold
 state.parent_hold = cjson.null
@@ -767,6 +789,7 @@ impl RedisDelegations {
         match reply.first().map(String::as_str) {
             Some("notfound") => Err(DelegationError::NotFound),
             Some("forbidden") => Err(DelegationError::Forbidden),
+            Some("inuse") => Err(DelegationError::InUse),
             Some("completed") => Err(DelegationError::Completed),
             Some("ok") if reply.len() >= 6 => {
                 let hold: Option<Reservation> = serde_json::from_str(&reply[1]).map_err(|e| {
@@ -1051,6 +1074,9 @@ impl PostgresDelegations {
         }
         if state.completed {
             return Err(DelegationError::Completed);
+        }
+        if state.reserved_usd > 0 || state.reserved_tokens > 0 {
+            return Err(DelegationError::InUse);
         }
         state.completed = true;
         let hold = state.parent_hold.take();

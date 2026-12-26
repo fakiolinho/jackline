@@ -3816,6 +3816,16 @@ async fn complete_delegation(
                 Value::Null,
             )
         }
+        Err(DelegationError::InUse) => {
+            return api_error(
+                endpoint,
+                StatusCode::CONFLICT,
+                "invalid_request_error",
+                "capability_in_use",
+                "Jackline gateway: this capability still has a call in flight; wait for it to finish before completing.",
+                Value::Null,
+            )
+        }
         Err(DelegationError::Store(e)) => {
             return api_error(
                 endpoint,
@@ -5090,6 +5100,14 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                             Value::Null,
                         )
                     }
+                    Err(DelegationError::InUse) => return api_error(
+                        endpoint,
+                        StatusCode::CONFLICT,
+                        "invalid_request_error",
+                        "capability_in_use",
+                        "Jackline gateway: this delegated capability still has a call in flight.",
+                        Value::Null,
+                    ),
                     Err(DelegationError::Store(e)) => {
                         return api_error(
                             endpoint,

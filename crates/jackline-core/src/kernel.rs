@@ -520,6 +520,7 @@ struct Settings {
 const DEFAULT_APPROVAL_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Everything needed to finish a proposal once a human decides.
+#[derive(Clone)]
 struct PendingApproval {
     req: EffectRequest,
     identity: CallIdentity,
@@ -564,6 +565,7 @@ struct Capability {
     manifest_digest: Option<String>,
 }
 
+#[derive(Clone)]
 struct Pending {
     reservation: ReservationId,
     bound: CostVector,
@@ -1064,11 +1066,17 @@ impl Kernel {
                 }
                 Entry::ApprovalRequested {
                     identity,
+                    account,
                     digest,
                     requested_at_ms,
                     expires_ms,
                     ..
                 } => {
+                    if let Some(run) = run.as_mut() {
+                        if let Some(settings) = run.settings.get_mut(&account) {
+                            settings.approvals_used = settings.approvals_used.saturating_add(1);
+                        }
+                    }
                     requests.insert(
                         identity,
                         RecordedRequest {
@@ -1569,7 +1577,7 @@ impl Kernel {
             .settings
             .get_mut(&req.account)
             .ok_or(KernelError::UnknownAccount(req.account))?;
-        settings.approvals_used += 1;
+        settings.approvals_used = settings.approvals_used.saturating_add(1);
         let ttl = settings.approval_ttl_ms;
         let labels: BTreeMap<String, Label> = c
             .arg_labels
@@ -1623,7 +1631,13 @@ impl Kernel {
                 requested_at_ms: request.requested_at_ms,
                 expires_ms: request.expires_ms,
             };
-            Self::append(store, run_id, run, entry)?;
+            if let Err(e) = Self::append(store, run_id, run, entry) {
+                if let Some(settings) = run.settings.get_mut(&req.account) {
+                    settings.approvals_used = settings.approvals_used.saturating_sub(1);
+                }
+                let _ = run.ledger.settle(c.reservation, CostVector::default());
+                return Err(e);
+            }
         }
         let approval_id = request.approval_id.clone();
         run.pending_approvals.insert(
@@ -1660,13 +1674,55 @@ impl Kernel {
     ) -> Result<Proposal, KernelError> {
         let p = run
             .pending_approvals
-            .remove(approval_id)
+            .get(approval_id)
+            .cloned()
             .ok_or_else(|| KernelError::UnknownApproval(approval_id.into()))?;
         let expired = now_ms > p.request.expires_ms;
-        let approved = decision.approve && !expired;
+        let human_approved = decision.approve && !expired;
+        let mut time_block: Option<(&'static str, String)> = None;
+        if human_approved {
+            if let Some(deadline) = p.deadline_ms.filter(|d| now_ms >= *d) {
+                time_block = Some((
+                    "deadline",
+                    format!(
+                        "the approval for `{}` arrived after the run's deadline ({} ms ago)",
+                        p.req.target,
+                        now_ms - deadline
+                    ),
+                ));
+            } else {
+                for id in &p.chain {
+                    let cap = &run.capabilities[*id as usize];
+                    if let Some(exp) = cap.expires_ms {
+                        if now_ms >= exp {
+                            time_block = Some((
+                                "capability",
+                                format!(
+                                    "the approval for `{}` arrived after its capability expired",
+                                    p.req.target
+                                ),
+                            ));
+                            break;
+                        }
+                    }
+                    if let Some(max) = cap.max_calls {
+                        if cap.calls >= max {
+                            time_block = Some((
+                                "capability",
+                                format!(
+                                    "the approval for `{}` arrived after its capability's call limit was used",
+                                    p.req.target
+                                ),
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let entry = Entry::ApprovalDecided {
             identity: p.identity.clone(),
-            approved,
+            approved: human_approved,
             by: decision.by.clone(),
             reason: if expired {
                 "the approval request expired".into()
@@ -1676,7 +1732,8 @@ impl Kernel {
             decided_at_ms: now_ms,
         };
         Self::append(store, run_id, run, entry)?;
-        if approved {
+        run.pending_approvals.remove(approval_id);
+        if human_approved && time_block.is_none() {
             // Approving a call is a one-time exception for that call only; labels are unchanged (spec G4, G5).
             return Self::allow(
                 store,
@@ -1694,7 +1751,9 @@ impl Kernel {
             );
         }
         let _ = run.ledger.settle(p.reservation, CostVector::default());
-        let refusal = if expired {
+        let refusal = if let Some((code, message)) = time_block {
+            refusal(code, message)
+        } else if expired {
             refusal(
                 "approval_expired",
                 format!(
@@ -2045,7 +2104,7 @@ impl Kernel {
                 let labels = if spec.independent_of_args {
                     declared
                 } else {
-                    declared.cap_integrity(&flow)
+                    declared.join_label(&flow)
                 }
                 .with_source(&format!("{}@{}", st.req.target, st.identity));
                 let entry = Entry::Result {
@@ -2138,7 +2197,8 @@ impl Kernel {
         let run = self.run_mut(run_id)?;
         let p = run
             .pending
-            .remove(&effect_id)
+            .get(&effect_id)
+            .cloned()
             .ok_or(KernelError::UnknownEffect(effect_id))?;
 
         let cost = match &usage {
@@ -2161,10 +2221,7 @@ impl Kernel {
             // usage report is charged its worst case.
             None => p.bound,
         };
-        let settlement = run
-            .ledger
-            .settle(p.reservation, cost)
-            .map_err(|_| KernelError::UnknownAccount(p.account))?;
+        let overshoot = cost.exceeds(&p.bound);
 
         let oversized = match (
             &outcome,
@@ -2190,7 +2247,7 @@ impl Kernel {
                 if spec.independent_of_args {
                     declared
                 } else {
-                    declared.cap_integrity(&p.flow_label)
+                    declared.join_label(&p.flow_label)
                 }
             }
             "extract" => {
@@ -2244,11 +2301,17 @@ impl Kernel {
             effect_id,
             outcome: outcome.clone(),
             cost,
-            overshoot: settlement.overshoot,
+            overshoot,
             oversized,
             labels: Some(labels.clone()),
         };
+        // Durable result first: a failed append leaves the pending effect and
+        // its budget reservation intact so the host can retry completion.
         Self::append(store.as_ref(), run_id, run, entry)?;
+        run.pending.remove(&effect_id);
+        run.ledger
+            .settle(p.reservation, cost)
+            .map_err(|_| KernelError::UnknownAccount(p.account))?;
         Ok(match outcome {
             Outcome::Ok { value } => Some(run.store_value(value, oversized, labels)),
             Outcome::Error { .. } => None,
@@ -2609,7 +2672,10 @@ impl Kernel {
                         budget: budget.clone(),
                         digest,
                     };
-                    Self::append(store.as_ref(), run_id, run, entry)?;
+                    if let Err(e) = Self::append(store.as_ref(), run_id, run, entry) {
+                        let _ = run.ledger.discard_child(account);
+                        return Err(e);
+                    }
                     account
                 }
                 Err(e) => {
@@ -2728,7 +2794,6 @@ impl Kernel {
             }
             child += 1;
         }
-        run.ended = true;
         let spent = run
             .ledger
             .account(Ledger::ROOT)
@@ -2762,6 +2827,7 @@ impl Kernel {
                     spent,
                 };
                 Self::append(store.as_ref(), run_id, run, entry)?;
+                run.ended = true;
             }
             Mode::Replay => {
                 let unconsumed: Vec<CallIdentity> = run
@@ -2781,6 +2847,7 @@ impl Kernel {
                 {
                     return Err(KernelError::Divergence(Divergence::OutputChanged));
                 }
+                run.ended = true;
             }
         }
         Ok(spent)

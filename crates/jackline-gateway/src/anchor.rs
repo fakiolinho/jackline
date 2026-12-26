@@ -24,8 +24,18 @@ fn sign(secret: &str, body: &[u8]) -> Result<String> {
 
 /// Build a signed anchor document for every run head in the journal.
 pub fn export(journal: &Journal, secret: &str, generated_ms: u64) -> Result<Value> {
-    let runs: Vec<Value> = journal
-        .run_heads()?
+    let problems = journal.verify()?;
+    if !problems.is_empty() {
+        bail!(
+            "refusing to anchor a journal that failed verification: {}",
+            problems[0]
+        );
+    }
+    let heads = journal.run_heads()?;
+    if heads.iter().any(|h| h.signature_valid == Some(false)) {
+        bail!("refusing to anchor a journal with an invalid run-head signature");
+    }
+    let runs: Vec<Value> = heads
         .into_iter()
         .map(|head| {
             json!({

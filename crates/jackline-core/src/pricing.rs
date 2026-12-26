@@ -193,9 +193,9 @@ pub struct Usage {
 impl Usage {
     pub fn total_input(&self) -> u64 {
         self.input_tokens
-            + self.cache_write_tokens
-            + self.cache_write_1h_tokens
-            + self.cache_read_tokens
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.cache_write_1h_tokens)
+            .saturating_add(self.cache_read_tokens)
     }
 }
 

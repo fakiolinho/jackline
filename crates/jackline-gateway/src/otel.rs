@@ -495,7 +495,13 @@ impl OtelExporter {
                 .get("blocked")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let message = finding.get("message").and_then(Value::as_str).unwrap_or("");
+            // Never export raw finding messages: they include command/argument
+            // values and other tool data. Export the rule and verdict instead.
+            let message = if blocked {
+                format!("blocked by policy rule {rule}")
+            } else {
+                format!("checked by policy rule {rule}")
+            };
             let call_id = finding.get("call_id").and_then(Value::as_str).unwrap_or("");
             let approval = finding.get("approval");
             let approval_status = approval
@@ -513,12 +519,8 @@ impl OtelExporter {
                 if let Some(by) = approval.and_then(|a| a.get("by")).and_then(Value::as_str) {
                     f_attrs.push(("jackline.approval_by", json!(by)));
                 }
-                if let Some(reason) = approval
-                    .and_then(|a| a.get("reason"))
-                    .and_then(Value::as_str)
-                {
-                    f_attrs.push(("jackline.approval_reason", json!(reason)));
-                }
+                // Approval reasons are free text from a human/webhook and are
+                // not exported to external telemetry.
             }
             let f_attrs_json = attrs(f_attrs.clone());
             events.push(json!({
