@@ -410,7 +410,11 @@ def llm_judge(
                 "usd_micros": actual.get("usd_micros"),
             },
         }
-        payload_text = json.dumps(payload, ensure_ascii=False, default=str)
+        # Escape angle brackets so case/tool text cannot close the data block
+        # (or open new tags) and place instructions outside the untrusted payload.
+        payload_text = (
+            json.dumps(payload, ensure_ascii=False, default=str).replace("<", "\\u003c").replace(">", "\\u003e")
+        )
         if len(payload_text) > max_payload_chars:
             payload_text = payload_text[:max_payload_chars] + "…[truncated]"
         user_content = f"<untrusted_case_json>\n{payload_text}\n</untrusted_case_json>"

@@ -162,7 +162,7 @@ The gateway's egress proxy allows only listed hosts and records every connection
 - **Deadlines cancel at the next `await`.** A synchronous tool, or one that ignores cancellation, can run past the deadline.
 - **A value settled with `jl.resolve(..., committed=True)` is labelled untrusted and private**, whatever the tool declares.
 - **Model refusal messages include the error type** of a failed tool (`The tool failed (ValueError).`) but never its message or arguments.
-- **LLM-as-judge quality gates are model-based.** Judge payloads are wrapped as untrusted data and verdicts require strict JSON `{"pass": bool}` (prose and string truthiness are rejected), but a persuasive injection in evaluated output can still influence a judge model. Combine judges with deterministic checks, calibration against SME labels and rollout gates.
+- **LLM-as-judge quality gates are model-based.** Judge payloads are wrapped as untrusted data with angle brackets escaped so evaluated output cannot close the `<untrusted_case_json>` block, and verdicts require strict JSON `{"pass": bool}` (prose, trailing instructions and string truthiness are rejected), but a persuasive injection inside the data can still influence a judge model. Combine judges with deterministic checks, calibration against SME labels and rollout gates.
 
 ## Implementation status
 
