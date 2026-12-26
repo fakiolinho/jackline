@@ -10,6 +10,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+jackline-bindings = { workspace = true }
 jackline-core = { workspace = true }
 jackline-journal = { workspace = true }
 napi = { version = "3.16.3", default-features = false, features = ["dyn-symbols", "napi6", "serde-json"] }
