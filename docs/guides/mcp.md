@@ -166,3 +166,30 @@ Re-granting is a decision in your code, visible in review and recorded as a new 
 - **The description in a loop is a snapshot.** `run.agent` shows the model the description captured when you called `server.tool(...)`, and the input schema as currently reported. Any change is still refused by the pin.
 - **Results:** a call returns the server's `structuredContent` if present, otherwise its text blocks joined with newlines. Images and other non-text content are dropped.
 - **No transport is managed for you.** Jackline doesn't start servers or keep sessions alive. Keep the session open for as long as runs use its tools.
+
+
+## Jackline as an MCP server (coding-agent bridge)
+
+`jackline mcp --journal runs.db [--dataset FILE|DIR]... [--annotations FILE] [--eval-report FILE]...` starts a **read-only** Model Context Protocol server over stdio (newline-delimited JSON-RPC 2.0). Point Claude Code, Codex, Cursor or any MCP client at it to inspect Jackline data while debugging:
+
+Tools:
+- `list_runs` / `show_run` — journal run summaries and verified entries (status, refusals, tools, effects, cost)
+- `list_datasets` / `show_dataset` — configured eval datasets and cases
+- `run_eval` — deterministic eval over a configured dataset against the journal
+- `list_annotations` — human annotations, filterable by `run_id`/`label`/`status`
+- `list_eval_reports` / `show_eval_report` — configured eval report files
+
+Example MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "jackline": {
+      "command": "jackline",
+      "args": ["--journal", "runs.db", "mcp", "--dataset", "cases.json"]
+    }
+  }
+}
+```
+
+The server only reads the configured journal/dataset/report paths; it never runs agents, mutates journals or accepts arbitrary filesystem paths. Dataset/report paths passed to tools must match ones configured on the command line.
