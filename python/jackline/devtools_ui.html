@@ -1,0 +1,813 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Jackline DevTools</title>
+<style>
+:root { color-scheme: dark; --bg:#0b1220; --panel:#111827; --line:#1f2937; --text:#e5e7eb; --muted:#94a3b8; --accent:#60a5fa; --ok:#34d399; --bad:#f87171; --warn:#fbbf24; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:13px/1.45 ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif; }
+header { display:flex; align-items:center; gap:12px; padding:10px 14px; border-bottom:1px solid var(--line); background:var(--panel); }
+header h1 { font-size:14px; margin:0; font-weight:650; }
+header .badge { font-size:11px; color:var(--muted); border:1px solid var(--line); border-radius:999px; padding:2px 8px; }
+button { background:#1d4ed8; color:#fff; border:0; border-radius:6px; padding:5px 10px; cursor:pointer; }
+button.secondary { background:#1f2937; color:var(--text); }
+main { display:grid; grid-template-columns:minmax(240px, 320px) 1fr; min-height:calc(100vh - 45px); }
+#sidebar { border-right:1px solid var(--line); overflow:auto; max-height:calc(100vh - 45px); }
+.item { padding:8px 12px; border-bottom:1px solid var(--line); cursor:pointer; }
+.item:hover, .item.active { background:#172033; }
+.item .title { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.item .meta { color:var(--muted); font-size:11px; display:flex; gap:8px; margin-top:2px; }
+.badge-ok { color:var(--ok); } .badge-bad { color:var(--bad); } .badge-warn { color:var(--warn); }
+#content { padding:12px; overflow:auto; max-height:calc(100vh - 45px); }
+.toolbar { display:flex; gap:8px; align-items:center; margin-bottom:10px; flex-wrap:wrap; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:8px; margin-bottom:10px; }
+.card-head { padding:7px 10px; border-bottom:1px solid var(--line); font-weight:600; display:flex; justify-content:space-between; gap:10px; }
+.spans { padding:8px 10px; }
+.span-row { display:grid; grid-template-columns: 1fr 90px 110px; gap:8px; align-items:center; padding:5px 4px; border-radius:5px; cursor:pointer; border:1px solid transparent; }
+.span-row:hover { background:#172033; }
+.span-row.active { background:#172033; border-color:#2563eb; }
+.span-name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.kind { display:inline-block; min-width:58px; font-size:10px; color:#cbd5f5; background:#1d2b46; border-radius:4px; padding:1px 5px; margin-right:6px; text-align:center; }
+.waterfall { height:10px; background:#0f172a; position:relative; border-radius:3px; overflow:hidden; }
+.waterfall > i { position:absolute; top:0; bottom:0; background:var(--accent); border-radius:3px; opacity:.8; }
+pre { margin:0; padding:10px; background:#0a0f1a; border-radius:6px; overflow:auto; max-height:230px; font-size:11px; }
+.detail-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.kv { color:var(--muted); font-size:11px; margin-bottom:2px; }
+.pill { border:1px solid var(--line); border-radius:999px; padding:1px 7px; font-size:10px; }
+.error-text { color:var(--bad); }
+.bubble { padding:7px 9px; border-radius:7px; margin:6px 0; border:1px solid var(--line); background:#0f172a; }
+.bubble.user { border-left:3px solid #34d399; }
+.bubble.assistant { border-left:3px solid #818cf8; }
+.bubble.system { border-left:3px solid #fbbf24; }
+.bubble.tool { border-left:3px solid #60a5fa; }
+.bubble.other { border-left:3px solid #64748b; }
+.bubble .role { display:block; font-size:10px; letter-spacing:.04em; text-transform:uppercase; color:var(--muted); margin-bottom:4px; }
+.bubble pre { background:#0a0f1a; max-height:260px; }
+.empty { color:var(--muted); padding:20px; text-align:center; }
+@media (max-width:720px) { main { grid-template-columns:1fr; } #sidebar { max-height:32vh; border-right:0; border-bottom:1px solid var(--line); } #content { max-height:none; } .detail-grid { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Jackline DevTools</h1>
+  <span class="badge" id="mode">traces</span>
+  <button class="secondary" id="tabTraces">Traces</button>
+  <button class="secondary" id="tabRuns">Journal runs</button>
+  <button class="secondary" id="tabDialogue">Dialogue</button>
+  <button class="secondary" id="tabEvals">Evals</button>
+  <button class="secondary" id="tabOnlineEvals">Online evals</button>
+  <button class="secondary" id="tabDatasets">Datasets</button>
+  <button class="secondary" id="tabApprovals">Approvals</button>
+  <button class="secondary" id="tabCompare">Compare</button>
+  <input id="search" placeholder="Search…" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 8px;width:170px">
+  <select id="traceFilter" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 6px">
+    <option value="all">All traces</option>
+    <option value="error">Errors</option>
+    <option value="annotated">Annotated</option>
+    <option value="eval-fail">Eval failed</option>
+    <option value="eval-pass">Eval passed</option>
+  </select>
+  <label class="kv" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="live"> Live</label>
+  <span style="flex:1"></span>
+  <button id="refresh">Refresh</button>
+</header>
+<main>
+  <aside id="sidebar"></aside>
+  <section id="content"><div class="empty">Select a trace or run.</div></section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let tab = "traces";
+let traces = [];
+let selectedTrace = null;
+let selectedSpan = null;
+let runs = [];
+let evalReports = [];
+let selectedReport = null;
+let onlineEvalsData = {rules: [], records: [], total: 0};
+let datasets = [];
+let selectedDataset = null;
+let datasetReport = null;
+let approvalsData = {configured: false, pending: [], recent: [], required_approvals: 1};
+let selectedApproval = null;
+let selectedDialogue = null;
+let searchQuery = "";
+let traceFilter = "all";
+let compareLeft = null;
+let compareRight = null;
+let liveTimer = null;
+
+function traceQuery() {
+  if (traceFilter === "error") return "?status=error";
+  if (traceFilter === "annotated") return "?annotated=1";
+  if (traceFilter === "eval-fail") return "?eval=fail";
+  if (traceFilter === "eval-pass") return "?eval=pass";
+  return "";
+}
+
+async function getJSON(url) {
+  const r = await fetch(url, {cache:"no-store"});
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function fmtMs(ms) { return ms == null ? "—" : `${Math.round(ms)} ms`; }
+function fmtTime(ms) { return ms ? new Date(ms).toLocaleTimeString() : "—"; }
+function kindColor(kind) { return kind === "LLM" ? "#818cf8" : kind === "TOOL" ? "#34d399" : kind === "RETRIEVER" ? "#fbbf24" : "#60a5fa"; }
+
+function matchesSearch(...values) {
+  if (!searchQuery) return true;
+  const hay = values.map(v => String(v ?? "").toLowerCase()).join(" ");
+  return hay.includes(searchQuery);
+}
+
+async function refresh() {
+  if (tab === "dialogue") {
+    const data = await getJSON("/api/traces" + traceQuery());
+    traces = data.traces || [];
+    $("mode").textContent = `${traces.length} trace${traces.length === 1 ? "" : "s"}`;
+    if (selectedDialogue && !traces.find(t => t.trace_id === selectedDialogue)) selectedDialogue = null;
+    if (!selectedDialogue && traces.length) selectedDialogue = traces[0].trace_id;
+    renderSidebar();
+    if (selectedDialogue) await loadDialogue(selectedDialogue);
+    else $("content").innerHTML = `<div class="empty">No traces recorded yet. Enable jl.telemetry.configure(...) or set JACKLINE_TRACE_FILE.</div>`;
+    return;
+  }
+  if (tab === "compare") {
+    const data = await getJSON("/api/traces" + traceQuery());
+    traces = data.traces || [];
+    $("mode").textContent = `${traces.length} trace${traces.length === 1 ? "" : "s"}`;
+    if (compareLeft && !traces.find(t => t.trace_id === compareLeft)) compareLeft = null;
+    if (compareRight && !traces.find(t => t.trace_id === compareRight)) compareRight = null;
+    if (!compareLeft && traces.length) compareLeft = traces[0].trace_id;
+    if (!compareRight && traces.length > 1) compareRight = traces[1].trace_id;
+    else if (!compareRight && traces.length) compareRight = traces[0].trace_id;
+    renderSidebar();
+    renderCompareView();
+    return;
+  }
+  if (tab === "approvals") {
+    let data = {configured: false, pending: [], recent: [], required_approvals: 1};
+    try { data = await getJSON("/api/approvals"); } catch (err) { data = {configured: true, error: String(err.message || err), pending: [], recent: []}; }
+    approvalsData = data;
+    $("mode").textContent = `${(data.pending || []).length} pending approval${(data.pending || []).length === 1 ? "" : "s"}`;
+    const all = (data.pending || []).concat(data.recent || []);
+    if (selectedApproval && !all.find(a => a.id === selectedApproval)) selectedApproval = null;
+    if (!selectedApproval && (data.pending || []).length) selectedApproval = data.pending[0].id;
+    renderSidebar();
+    renderApprovals();
+    return;
+  }
+  if (tab === "datasets") {
+    const data = await getJSON("/api/datasets");
+    datasets = data.datasets || [];
+    $("mode").textContent = `${datasets.length} dataset${datasets.length === 1 ? "" : "s"}`;
+    if (selectedDataset && !datasets.find(d => d.path === selectedDataset)) selectedDataset = null;
+    if (!selectedDataset && datasets.length) selectedDataset = datasets[0].path;
+    renderSidebar();
+    renderDataset();
+    return;
+  }
+  if (tab === "evals") {
+    const data = await getJSON("/api/evals");
+    evalReports = data.reports || [];
+    $("mode").textContent = `${evalReports.length} report${evalReports.length === 1 ? "" : "s"}`;
+    if (selectedReport && !evalReports.find(r => r.path === selectedReport)) selectedReport = null;
+    if (!selectedReport && evalReports.length) selectedReport = evalReports[0].path;
+    renderSidebar();
+    if (selectedReport) renderEvalReport(evalReports.find(r => r.path === selectedReport));
+    else $("content").innerHTML = `<div class="empty">No eval reports. Run <code>jackline eval cases.json --out report.json</code> and start <code>jackline ui --eval-report report.json</code>.</div>`;
+    return;
+  }
+  if (tab === "online-evals") {
+    onlineEvalsData = await getJSON("/api/online-evals");
+    const n = onlineEvalsData.total || 0;
+    $("mode").textContent = `${n} online eval${n === 1 ? "" : "s"}`;
+    renderSidebar();
+    renderOnlineEvals();
+    return;
+  }
+  if (tab === "traces") {
+    const data = await getJSON("/api/traces" + traceQuery());
+    traces = data.traces || [];
+    $("mode").textContent = `${traces.length} trace${traces.length === 1 ? "" : "s"}`;
+    renderSidebar();
+    if (selectedTrace && !traces.find(t => t.trace_id === selectedTrace)) selectedTrace = null;
+    if (!selectedTrace && traces.length) selectedTrace = traces[0].trace_id;
+    if (selectedTrace) await loadTrace(selectedTrace); else $("content").innerHTML = `<div class="empty">No traces recorded yet. Enable jl.telemetry.configure(...) or set JACKLINE_TRACE_FILE.</div>`;
+  } else {
+    const data = await getJSON("/api/journal/runs");
+    runs = data.runs || [];
+    $("mode").textContent = `${runs.length} run${runs.length === 1 ? "" : "s"}`;
+    renderSidebar();
+    if (!selectedTrace && runs.length) selectedTrace = runs[0].run_id;
+    if (selectedTrace) await loadRun(selectedTrace);
+  }
+}
+
+function renderSidebar() {
+  const el = $("sidebar");
+  if (tab === "dialogue") {
+    const visible = traces.filter(t => matchesSearch(t.name, t.run_id, t.trace_id, (t.kinds||[]).join(" ")));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No traces</div>`; return; }
+    el.innerHTML = visible.map(t => `<div class="item ${t.trace_id===selectedDialogue?"active":""}" data-id="${esc(t.trace_id)}">
+      <div class="title">${esc(t.name)}</div>
+      <div class="meta"><span class="${t.has_error?"badge-bad":"badge-ok"}">${t.has_error?"error":"ok"}</span><span>${t.span_count} spans</span><span>${esc(t.run_id||"")}</span></div>
+    </div>`).join("");
+    el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedDialogue = node.dataset.id; renderSidebar(); loadDialogue(selectedDialogue); });
+    return;
+  }
+  if (tab === "compare") {
+    const visible = traces.filter(t => matchesSearch(t.name, t.run_id, t.trace_id));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No traces</div>`; return; }
+    el.innerHTML = visible.map(t => `<div class="item ${t.trace_id===compareLeft?"active":""}" data-id="${esc(t.trace_id)}">
+      <div class="title">${esc(t.name)}</div>
+      <div class="meta"><span class="${t.has_error?"badge-bad":"badge-ok"}">${t.has_error?"error":"ok"}</span><span>${t.span_count} spans</span><span>${esc(t.run_id||"")}</span></div>
+    </div>`).join("");
+    el.querySelectorAll(".item").forEach(node => node.onclick = () => { compareLeft = node.dataset.id; renderSidebar(); renderCompareView(); });
+    return;
+  }
+  if (tab === "approvals") {
+    if (approvalsData.configured === false) { el.innerHTML = `<div class="empty">Approvals proxy disabled</div>`; return; }
+    if (approvalsData.error) { el.innerHTML = `<div class="empty error-text">${esc(approvalsData.error)}</div>`; return; }
+    const pending = (approvalsData.pending || []).filter(a => matchesSearch(a.tool, a.run_id, a.scope, a.reason));
+    if (!pending.length) { el.innerHTML = `<div class="empty">No pending approvals</div>`; return; }
+    el.innerHTML = pending.map(a => `<div class="item ${a.id===selectedApproval?"active":""}" data-id="${esc(a.id)}">
+      <div class="title">${esc(a.tool)}</div>
+      <div class="meta"><span>${esc(a.status)}</span><span>${esc(a.run_id||"")}</span><span>${esc(a.scope||"")}</span></div>
+    </div>`).join("");
+    el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedApproval = node.dataset.id; renderSidebar(); renderApprovals(); });
+    return;
+  }
+  if (tab === "datasets") {
+    const visible = datasets.filter(d => matchesSearch(d.name, d.path));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No datasets</div>`; return; }
+    el.innerHTML = visible.map(d => `<div class="item ${d.path===selectedDataset?"active":""}" data-id="${esc(d.path)}">
+      <div class="title">${esc(d.name)}</div>
+      <div class="meta"><span>${d.total} cases</span></div>
+    </div>`).join("");
+    el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedDataset = node.dataset.id; datasetReport = null; renderSidebar(); renderDataset(); });
+    return;
+  }
+  if (tab === "evals") {
+    const visible = evalReports.filter(r => matchesSearch(r.name, r.path));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No eval reports</div>`; return; }
+    el.innerHTML = visible.map(r => `<div class="item ${r.path===selectedReport?"active":""}" data-id="${esc(r.path)}">
+      <div class="title">${esc(r.name)}</div>
+      <div class="meta"><span class="${r.failed?"badge-bad":"badge-ok"}">${r.passed}/${r.total} passed</span><span>${r.failed} failed</span></div>
+    </div>`).join("");
+    el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedReport = node.dataset.id; renderSidebar(); renderEvalReport(evalReports.find(r => r.path === selectedReport)); });
+    return;
+  }
+  if (tab === "online-evals") {
+    const visible = (onlineEvalsData.rules || []).filter(r => matchesSearch(r.rule_set, r.rule_id, r.last_run_id));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No online evals</div>`; return; }
+    el.innerHTML = visible.map(r => `<div class="item">
+      <div class="title">${esc((r.rule_set ? r.rule_set + " / " : "") + r.rule_id)}</div>
+      <div class="meta"><span class="${r.failed ? "badge-bad" : "badge-ok"}">${r.passed}/${r.total} passed</span><span>${r.failed} failed</span></div>
+    </div>`).join("");
+    return;
+  }
+  if (tab === "traces") {
+    const visible = traces.filter(t => matchesSearch(t.name, t.run_id, t.trace_id, (t.kinds||[]).join(" "), (t.annotation_labels||[]).join(" ")));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No traces</div>`; return; }
+    el.innerHTML = visible.map(t => {
+      const anns = (t.annotation_labels||[]).map(l => `<span class="pill">${esc(l)}</span>`).join("");
+      const evalBadge = (t.eval_failed||t.eval_passed) ? `<span class="${t.eval_failed?"badge-bad":"badge-ok"}">eval ${t.eval_passed||0}/${(t.eval_passed||0)+(t.eval_failed||0)}</span>` : "";
+      return `<div class="item ${t.trace_id===selectedTrace?"active":""}" data-id="${esc(t.trace_id)}">
+      <div class="title">${esc(t.name)}</div>
+      <div class="meta"><span class="${t.has_error?"badge-bad":"badge-ok"}">${t.has_error?"error":"ok"}</span><span>${t.span_count} spans</span><span>${fmtMs(t.duration_ms)}</span><span>${esc(t.run_id||"")}</span>${anns}${evalBadge}</div>
+    </div>`;
+    }).join("");
+    el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedTrace = node.dataset.id; selectedSpan = null; renderSidebar(); loadTrace(selectedTrace); });
+  } else {
+    const visible = runs.filter(r => matchesSearch(r.run_id, r.status));
+    if (!visible.length) { el.innerHTML = `<div class="empty">No journal runs</div>`; return; }
+    el.innerHTML = visible.map(r => `<div class="item ${r.run_id===selectedTrace?"active":""}" data-id="${esc(r.run_id)}">
+      <div class="title">${esc(r.run_id)}</div>
+      <div class="meta"><span>${esc(r.status)}</span><span>${r.effects ?? 0} effects</span><span>${fmtTime(r.started_ms)}</span></div>
+    </div>`).join("");
+    el.querySelectorAll(".item").forEach(node => node.onclick = () => { selectedTrace = node.dataset.id; renderSidebar(); loadRun(selectedTrace); });
+  }
+}
+
+function messageText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map(b => {
+      if (typeof b === "string") return b;
+      if (b && typeof b === "object" && typeof b.text === "string") return b.text;
+      if (b && typeof b === "object" && b.type) return b.type === "tool_use" ? `[tool_use ${b.name || ""}: ${JSON.stringify(b.input || {})}]` : (b.type || "");
+      return typeof b === "object" ? JSON.stringify(b) : String(b ?? "");
+    }).filter(Boolean).join("\n");
+  }
+  if (content && typeof content === "object") return JSON.stringify(content, null, 2);
+  return String(content ?? "");
+}
+
+function flattenMessages(messages) {
+  if (!Array.isArray(messages)) return [];
+  let flat = messages;
+  if (flat.length && flat.every(Array.isArray)) flat = flat.flat();
+  return flat.map(m => (m && typeof m === "object") ? m : {role:"message", content:String(m ?? "")});
+}
+
+function renderBubble(role, text, raw) {
+  const safeRole = String(role || "message");
+  const lower = safeRole.toLowerCase();
+  const cls = ["assistant","system","user","tool"].includes(lower) ? lower : "other";
+  const name = raw && raw.name ? ` <span class="pill">${esc(raw.name)}</span>` : "";
+  return `<div class="bubble ${cls}"><span class="role">${esc(safeRole)}${name}</span><pre>${esc(text)}</pre></div>`;
+}
+
+async function loadDialogue(traceId) {
+  const data = await getJSON(`/api/traces/${encodeURIComponent(traceId)}`);
+  const spans = (data.spans || []).slice().sort((a,b) => (a.start_ms || 0) - (b.start_ms || 0));
+  if (!spans.length) { $("content").innerHTML = `<div class="empty">Trace not found</div>`; return; }
+  const root = spans.find(s => !s.parent_span_id) || spans[0];
+  const events = [];
+  for (const s of spans) {
+    if (s.kind === "LLM") {
+      let msgs = [];
+      if (s.input && Array.isArray(s.input.messages)) msgs = flattenMessages(s.input.messages);
+      else if (s.input && Array.isArray(s.input.prompts)) msgs = s.input.prompts.map(p => ({role:"user", content:p}));
+      else if (s.input && typeof s.input.prompt === "string") msgs = [{role:"user", content:s.input.prompt}];
+      let outputText = null;
+      if (s.output && typeof s.output === "object") {
+        if (typeof s.output.text === "string") outputText = s.output.text;
+        else if (Array.isArray(s.output.content)) outputText = messageText(s.output.content);
+      } else if (typeof s.output === "string") {
+        outputText = s.output;
+      }
+      events.push({type:"llm", span:s, messages:msgs, output:outputText});
+    } else if (s.kind === "TOOL" || s.kind === "RETRIEVER") {
+      events.push({type:s.kind.toLowerCase(), span:s});
+    }
+  }
+  const cards = events.map(e => {
+    const s = e.span;
+    if (e.type === "llm") {
+      const model = (s.input && s.input.model) || (s.attributes && (s.attributes["llm.model_name"] || s.attributes["jackline.target"])) || s.name;
+      const bubbles = e.messages.map(m => {
+        let body = m.content ?? m.text;
+        if (body === undefined && m.tool_calls) body = JSON.stringify(m.tool_calls, null, 2);
+        return renderBubble(m.role || m.type, messageText(body), m);
+      }).join("");
+      const out = e.output ? renderBubble("assistant", e.output) : "";
+      return `<div class="card"><div class="card-head"><span>LLM · ${esc(model)}</span><span class="pill">${fmtMs(s.duration_ms)} · ${esc(s.status || "")}</span></div>
+        <div class="spans">${bubbles || `<div class="kv">No recorded messages in this span.</div>`}${out}</div></div>`;
+    }
+    const name = (s.attributes && (s.attributes["tool.name"] || s.attributes["retriever.name"])) || s.name;
+    const out = typeof s.output === "string" ? s.output : JSON.stringify(s.output, null, 2);
+    return `<div class="card"><div class="card-head"><span>${e.type === "tool" ? "TOOL" : "RETRIEVER"} · ${esc(name)}</span><span class="pill">${fmtMs(s.duration_ms)}</span></div>
+      <div class="spans"><div class="detail-grid">
+        <div><div class="kv">Input</div><pre>${esc(JSON.stringify(s.input, null, 2))}</pre></div>
+        <div><div class="kv">Output</div><pre>${esc(out)}</pre></div>
+      </div></div></div>`;
+  }).join("");
+  $("content").innerHTML = `<div class="card"><div class="card-head"><span>${esc(root.name || traceId)}</span><span class="pill">${esc(root.run_id || data.trace_id)} · dialogue</span></div>
+    <div class="spans"><div class="kv">Reconstructed from recorded LLM messages, tool calls and retriever spans (${events.length} events).</div></div></div>${cards || `<div class="empty">No dialogue events found.</div>`}`;
+}
+
+function renderCompareView() {
+  const content = $("content");
+  if (!traces.length) { content.innerHTML = `<div class="empty">Need at least one trace to compare.</div>`; return; }
+  const opts = (selected) => traces.map(t => `<option value="${esc(t.trace_id)}" ${t.trace_id===selected?"selected":""}>${esc(t.name)} — ${esc(t.run_id || t.trace_id)}</option>`).join("");
+  content.innerHTML = `<div class="card"><div class="card-head"><span>Before / after trace diff</span><span class="pill">semantic span diff</span></div>
+    <div class="spans"><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <label class="kv">Before <select id="cmpLeft" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px">${opts(compareLeft)}</select></label>
+      <label class="kv">After <select id="cmpRight" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px">${opts(compareRight)}</select></label>
+      <button id="cmpRun">Compare</button>
+    </div></div></div><div id="diffResult"></div>`;
+  $("cmpLeft").onchange = () => { compareLeft = $("cmpLeft").value; renderSidebar(); };
+  $("cmpRight").onchange = () => { compareRight = $("cmpRight").value; renderSidebar(); };
+  $("cmpRun").onclick = () => { compareLeft = $("cmpLeft").value; compareRight = $("cmpRight").value; renderSidebar(); loadDiff(compareLeft, compareRight); };
+  if (compareLeft && compareRight) loadDiff(compareLeft, compareRight);
+}
+
+async function loadDiff(left, right) {
+  const box = $("diffResult");
+  if (!box) return;
+  let diff;
+  try { diff = await getJSON(`/api/diff?left=${encodeURIComponent(left)}&right=${encodeURIComponent(right)}`); }
+  catch (e) { box.innerHTML = `<div class="card"><div class="spans error-text">${esc(e.message || e)}</div></div>`; return; }
+  const s = diff.summary || {};
+  const badge = (st) => st === "added" ? "badge-ok" : st === "removed" ? "badge-bad" : st === "changed" ? "badge-warn" : "kv";
+  const rows = (diff.rows || []).map(row => {
+    const changed = row.status !== "same";
+    const side = (span, label) => span ? `<div><div class="kv">${label} (${esc(span.status || "")}${span.error?` — ${esc(span.error)}`:""})</div><pre>${esc(JSON.stringify({input:span.input, output:span.output}, null, 2))}</pre></div>` : `<div class="kv">${label}: absent</div>`;
+    return `<div style="padding:7px 0;border-bottom:1px solid var(--line)">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span class="${badge(row.status)}">${esc(row.status.toUpperCase())}</span>
+        <b>${esc(row.key)}</b>
+        ${(row.changes||[]).filter(c => c !== row.status).map(c => `<span class="pill">${esc(c)}</span>`).join("")}
+        <span class="kv">${row.left?fmtMs(row.left.duration_ms):""}${row.left&&row.right?" → ":""}${row.right?fmtMs(row.right.duration_ms):""}</span>
+      </div>
+      ${changed ? `<div class="detail-grid" style="margin-top:6px">${side(row.left, "Before")}${side(row.right, "After")}</div>` : ""}
+    </div>`;
+  }).join("");
+  box.innerHTML = `<div class="card"><div class="card-head"><span>Diff</span><span class="pill">${s.changed || 0} changed · ${s.added || 0} added · ${s.removed || 0} removed · ${s.same || 0} same</span></div>
+    <div class="spans">${rows || `<div class="empty">No spans</div>`}</div></div>`;
+}
+
+function renderConversation(s) {
+  const msgs = s && s.input && Array.isArray(s.input.messages) ? flattenMessages(s.input.messages) : null;
+  if (!msgs || !msgs.length) return "";
+  return `<div class="card"><div class="card-head"><span>Conversation (${msgs.length})</span><span class="pill">reconstructed from recorded input</span></div>
+    <div class="spans">${msgs.map(m => renderBubble(m.role || m.type, messageText(m.content ?? m.text), m)).join("")}</div></div>`;
+}
+
+function renderApprovals() {
+  const content = $("content");
+  const data = approvalsData;
+  if (data.configured === false) {
+    content.innerHTML = `<div class="empty">Approvals queue is disabled. Start with <code>jackline ui --gateway-url http://127.0.0.1:8080 --admin-key-env JACKLINE_ADMIN_KEY</code>; the admin key stays server-side.</div>`;
+    return;
+  }
+  if (data.error) { content.innerHTML = `<div class="empty error-text">${esc(data.error)}</div>`; return; }
+  const requiredNum = Number(data.required_approvals ?? 1);
+  const required = Number.isFinite(requiredNum) && requiredNum > 0 ? Math.floor(requiredNum) : 1;
+  const requiredText = esc(String(required));
+  const card = (a, pending) => {
+    const votes = a.votes || [];
+    const approved = votes.filter(v => v.decision === "approved").length;
+    const remaining = a.remaining_approvals != null ? a.remaining_approvals : Math.max(0, required - approved);
+    const args = esc(JSON.stringify(a.arguments ?? {}, null, 2));
+    const labels = (a.labels || []).map(l => `<span class="pill">${esc(l)}</span>`).join(" ");
+    const voteText = votes.length ? votes.map(v => `${esc(v.actor)}:${esc(v.decision)}`).join(", ") : "none";
+    const actions = pending ? `<div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
+        <input id="apprReason-${esc(a.id)}" placeholder="reason (optional)" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px 6px;flex:1;min-width:160px">
+        <button data-approve="${esc(a.id)}">Approve</button>
+        <button class="secondary" data-deny="${esc(a.id)}">Deny</button>
+      </div>` : "";
+    return `<div class="card" data-approval="${esc(a.id)}" style="${a.id===selectedApproval?"outline:1px solid #60a5fa":""}">
+      <div class="card-head"><span>${esc(a.tool)}</span><span class="pill ${pending?"badge-warn":a.status==="approved"?"badge-ok":"badge-bad"}">${esc(a.status)}</span></div>
+      <div class="spans">
+        <div class="kv">id ${esc(a.id)} · run ${esc(a.run_id||"")} · scope ${esc(a.scope||"")} · requested ${fmtTime(a.requested_at_ms)} · expires ${fmtTime(a.expires_at_ms)}</div>
+        <div style="padding:4px 0">${esc(a.reason || "")}</div>
+        <div>${labels}</div>
+        ${pending ? `<div class="kv">Quorum: ${esc(String(approved))}/${requiredText} approved · remaining ${esc(String(remaining))} · votes: ${voteText}</div>` : `<div class="kv">decided by ${esc(a.by || "—")} · ${esc(a.decision_reason || "")} · votes: ${voteText}</div>`}
+        <pre>${args}</pre>
+        ${actions}
+      </div></div>`;
+  };
+  const pending = data.pending || [];
+  const recent = data.recent || [];
+  content.innerHTML = `<div class="card"><div class="card-head"><span>Pending approvals (${esc(String(pending.length))})</span><span class="pill">required approvals: ${requiredText}</span></div><div class="spans"><div class="kv">Decisions are proxied server-side to the gateway admin API; the browser never sees the admin key.</div></div></div>
+    ${pending.map(a => card(a, true)).join("") || `<div class="empty">No pending approvals.</div>`}
+    <div class="card"><div class="card-head"><span>Recent approvals (${esc(String(recent.length))})</span></div><div class="spans"></div></div>
+    ${recent.map(a => card(a, false)).join("") || `<div class="empty">No recent approvals.</div>`}`;
+  const decide = async (id, action) => {
+    const reasonInput = document.getElementById(`apprReason-${id}`);
+    const body = reasonInput && reasonInput.value.trim() ? {reason: reasonInput.value.trim()} : {};
+    try {
+      const r = await fetch(`/api/approvals/${encodeURIComponent(id)}/${action}`, {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error && typeof d.error === "object" ? (d.error.message || JSON.stringify(d.error)) : (d.error || "request failed"));
+      await refresh();
+    } catch (err) { alert(err.message || String(err)); }
+  };
+  content.querySelectorAll("[data-approve]").forEach(btn => btn.onclick = () => decide(btn.dataset.approve, "approve"));
+  content.querySelectorAll("[data-deny]").forEach(btn => btn.onclick = () => decide(btn.dataset.deny, "deny"));
+}
+
+function renderDataset() {
+  const d = datasets.find(x => x.path === selectedDataset);
+  if (!d) { $("content").innerHTML = `<div class="empty">Configure datasets with jackline ui --dataset FILE|DIR.</div>`; return; }
+  const expectText = (c) => JSON.stringify(c.expect || {});
+  const cases = (d.cases || []).map(c => `<div style="padding:6px 0;border-bottom:1px solid var(--line)">
+    <b>${esc(c.id)}</b> <span class="kv">run ${esc(c.run_id)}</span>
+    ${c.annotation && c.annotation.label ? `<span class="pill">${esc(c.annotation.label)}</span>` : ""}
+    <div class="kv" style="margin-top:2px">expect ${esc(expectText(c))}</div>
+  </div>`).join("");
+  let reportHtml = "";
+  if (datasetReport && datasetReport.path === d.path && !datasetReport.error) {
+    const rep = datasetReport.report || datasetReport;
+    const rows = (rep.cases || []).map(c => `<div style="padding:5px 0;border-bottom:1px solid var(--line)">
+      <span class="${c.passed?"badge-ok":"badge-bad"}">${c.passed?"PASS":"FAIL"}</span> ${esc(c.id)}
+      ${(c.checks||[]).filter(x=>!x.passed).map(x=>`<span class="error-text"> · ${esc(x.name)}: ${esc(x.detail || "failed")}</span>`).join("")}
+    </div>`).join("");
+    reportHtml = `<div class="card"><div class="card-head"><span>Run result</span><span class="pill ${rep.failed?"badge-bad":"badge-ok"}">${rep.passed}/${rep.total} passed</span></div><div class="spans">${rows}</div></div>`;
+  } else if (datasetReport && datasetReport.path === d.path && datasetReport.error) {
+    reportHtml = `<div class="error-text">${esc(datasetReport.error)}</div>`;
+  }
+  $("content").innerHTML = `<div class="card"><div class="card-head"><span>${esc(d.name)}</span><span class="pill">${d.total} cases</span></div>
+    <div class="spans"><div style="display:flex;gap:8px;align-items:center"><button id="dsRun">Run eval</button><span class="kv">Evaluates recorded/replayed journal cases only; no agent or judge execution.</span></div>
+    <div id="dsReport">${reportHtml}</div></div></div>
+    <div class="card"><div class="card-head"><span>Cases</span></div><div class="spans">${cases || `<div class="empty">No cases</div>`}</div></div>`;
+  $("dsRun").onclick = async () => {
+    $("dsRun").disabled = true;
+    $("dsReport").innerHTML = `<div class="kv">Running…</div>`;
+    try {
+      const r = await fetch("/api/datasets/run", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({path:d.path})});
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || "eval failed");
+      datasetReport = {path:d.path, report:data};
+    } catch (err) {
+      datasetReport = {path:d.path, error:err.message || String(err)};
+    } finally {
+      renderDataset();
+    }
+  };
+}
+
+function renderEvalReport(r) {
+  if (!r) { $("content").innerHTML = ""; return; }
+  const comp = r.comparison;
+  let compHtml = "";
+  if (comp) {
+    const regressions = (comp.regressions || []).map(x => esc(x.id || x)).join(", ");
+    const fixed = (comp.fixed || []).map(x => esc(x.id || x)).join(", ");
+    compHtml = `<div class="card"><div class="card-head"><span>Baseline comparison</span></div><div class="spans">
+      <div class="${regressions ? "error-text" : "badge-ok"}">Regressions: ${regressions || "none"}</div>
+      <div class="badge-ok" style="margin-top:4px">Fixed: ${fixed || "none"}</div>
+    </div></div>`;
+  }
+  const rows = (r.cases || []).map(c => {
+    const failedChecks = (c.checks || []).filter(x => !x.passed);
+    return `<div style="padding:7px 0;border-bottom:1px solid var(--line)">
+      <div style="display:grid;grid-template-columns:1fr 1fr 90px;gap:8px;align-items:center">
+        <div><span class="${c.passed?"badge-ok":"badge-bad"}">${c.passed?"PASS":"FAIL"}</span> ${esc(c.id)}</div>
+        <div class="kv">${esc(c.run_id)}</div>
+        <div class="kv">${esc(c.status || "")}</div>
+      </div>
+      ${failedChecks.map(x => `<div class="error-text" style="margin-top:3px">${esc(x.name)}: ${esc(x.detail || "failed")}</div>`).join("")}
+      ${(c.checks || []).filter(x => x.passed).length ? `<div class="kv" style="margin-top:3px">${(c.checks||[]).filter(x=>x.passed).map(x=>esc(x.name)).join(", ")}</div>` : ""}
+    </div>`;
+  }).join("");
+  $("content").innerHTML = `<div class="card"><div class="card-head"><span>${esc(r.name)}</span><span class="pill ${r.failed?"badge-bad":"badge-ok"}">${r.passed}/${r.total} passed</span></div>
+    <div class="spans">${rows || `<div class="empty">No cases</div>`}</div></div>${compHtml}`;
+}
+
+async function loadTrace(traceId) {
+  const data = await getJSON(`/api/traces/${encodeURIComponent(traceId)}`);
+  const spans = data.spans || [];
+  if (!spans.length) { $("content").innerHTML = `<div class="empty">Trace not found</div>`; return; }
+  let datasetList = [];
+  try { datasetList = (await getJSON("/api/datasets")).datasets || []; } catch (_) { datasetList = []; }
+  const start = Math.min(...spans.map(s => s.start_ms || 0));
+  const end = Math.max(...spans.map(s => s.end_ms || start + 1));
+  const total = Math.max(1, end - start);
+  const byParent = new Map();
+  spans.forEach(s => { const p = s.parent_span_id || ""; if (!byParent.has(p)) byParent.set(p, []); byParent.get(p).push(s); });
+  const ordered = [];
+  function walk(parent, depth) {
+    (byParent.get(parent) || []).forEach(s => { ordered.push({s, depth}); walk(s.span_id, depth + 1); });
+  }
+  walk("", 0);
+  spans.filter(s => !ordered.find(o => o.s===s)).forEach(s => ordered.push({s, depth:0}));
+  const root = spans.find(s => !s.parent_span_id) || spans[0];
+  const datasetOptions = datasetList.map(d => `<option value="${esc(d.path)}">${esc(d.name)} (${d.total})</option>`).join("");
+  const promoteHtml = root.run_id && datasetList.length ? `
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+      <select id="promoteDataset" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px 6px">${datasetOptions}</select>
+      <input id="promoteExpect" placeholder="expect JSON (optional)" style="background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px 6px;flex:1;min-width:180px">
+      <button class="secondary" id="promoteBtn">Add run to dataset</button>
+      <span id="promoteMsg" class="kv"></span>
+    </div>` : "";
+  const traceAnns = (data.annotation_labels || []).map(l => `<span class="pill">${esc(l)}</span>`).join("");
+  const traceEval = (data.eval_failed || data.eval_passed) ? `<span class="${data.eval_failed?"badge-bad":"badge-ok"}">eval ${data.eval_passed||0}/${(data.eval_passed||0)+(data.eval_failed||0)}</span>` : "";
+  $("content").innerHTML = `
+    <div class="card"><div class="card-head"><span>${esc(root.name)}</span><span class="pill">${esc(root.run_id || traceId)}</span></div>
+    <div class="spans">${traceAnns} ${traceEval}${promoteHtml}${ordered.map(({s,depth}) => {
+      const left = ((s.start_ms - start) / total) * 100;
+      const width = Math.max(1, ((s.end_ms - s.start_ms) / total) * 100);
+      const active = selectedSpan === s.span_id ? "active" : "";
+      return `<div class="span-row ${active}" data-id="${esc(s.span_id)}">
+        <div class="span-name" style="padding-left:${depth*14}px"><span class="kind" style="border-left:3px solid ${kindColor(s.kind)}">${esc(s.kind)}</span>${esc(s.name)} ${s.error?`<span class="error-text">• ${esc(s.error)}</span>`:""}</div>
+        <div>${fmtMs(s.duration_ms)}</div>
+        <div class="waterfall"><i style="left:${left}%;width:${width}%;background:${s.status==="ERROR"?"var(--bad)":kindColor(s.kind)}"></i></div>
+      </div>`;
+    }).join("")}</div></div>
+    <div id="spanDetail"></div>`;
+  document.querySelectorAll(".span-row").forEach(node => node.onclick = () => {
+    selectedSpan = node.dataset.id;
+    document.querySelectorAll(".span-row").forEach(n => n.classList.toggle("active", n.dataset.id === selectedSpan));
+    renderSpanDetail(spans.find(s => s.span_id === selectedSpan));
+  });
+  if (ordered.length) { selectedSpan = ordered.find(o => o.depth === 1)?.s.span_id || root.span_id; renderSpanDetail(spans.find(s => s.span_id === selectedSpan)); document.querySelectorAll(".span-row").forEach(n => n.classList.toggle("active", n.dataset.id === selectedSpan)); }
+  const promoteBtn = $("promoteBtn");
+  if (promoteBtn) promoteBtn.onclick = async () => {
+    let expect = {};
+    const rawExpect = $("promoteExpect").value.trim();
+    if (rawExpect) {
+      try { expect = JSON.parse(rawExpect); } catch (_) { $("promoteMsg").textContent = "expect must be valid JSON"; return; }
+      if (!expect || typeof expect !== "object" || Array.isArray(expect)) { $("promoteMsg").textContent = "expect must be a JSON object"; return; }
+    }
+    promoteBtn.disabled = true;
+    $("promoteMsg").textContent = "Saving…";
+    try {
+      const r = await fetch("/api/datasets/promote", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({path:$("promoteDataset").value, run_id:root.run_id, id:root.run_id, expect})});
+      const result = await r.json();
+      if (!r.ok) throw new Error(result.error || "promote failed");
+      $("promoteMsg").textContent = `Added ${result.case.id} to ${result.name} (${result.total} cases, ${result.version})`;
+    } catch (err) {
+      $("promoteMsg").textContent = err.message || String(err);
+      promoteBtn.disabled = false;
+    }
+  };
+}
+
+function renderSpanDetail(s) {
+  if (!s) { $("spanDetail").innerHTML = ""; return; }
+  $("spanDetail").innerHTML = `${renderConversation(s)}<div class="card"><div class="card-head"><span>${esc(s.name)}</span><span class="pill">${esc(s.kind)} · ${fmtMs(s.duration_ms)}</span></div>
+    <div class="spans detail-grid">
+      <div><div class="kv">Input</div><pre>${esc(JSON.stringify(s.input, null, 2))}</pre></div>
+      <div><div class="kv">Output</div><pre>${esc(JSON.stringify(s.output, null, 2))}</pre></div>
+      <div><div class="kv">Attributes</div><pre>${esc(JSON.stringify(s.attributes, null, 2))}</pre></div>
+      <div><div class="kv">Timing</div><pre>${esc(JSON.stringify({start_ms:s.start_ms,end_ms:s.end_ms,status:s.status,error:s.error,span_id:s.span_id,parent_span_id:s.parent_span_id,trace_id:s.trace_id}, null, 2))}</pre></div>
+    </div></div>
+    <div id="annotationPanel"></div>`;
+  loadAnnotations("annotationPanel", {target:"span", target_id:s.span_id, run_id:s.run_id, span_id:s.span_id, trace_id:s.trace_id}, `span_id=${encodeURIComponent(s.span_id)}`);
+}
+
+async function loadAnnotations(panelId, payload, query) {
+  const box = $(panelId);
+  if (!box) return;
+  let data = {annotations: []};
+  let agreement = null;
+  try { data = await getJSON(`/api/annotations?${query}`); } catch (_) {}
+  try { agreement = await getJSON("/api/annotations/agreement"); } catch (_) {}
+  const inputStyle = "background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:4px 6px";
+  const agreementLine = agreement && (agreement.pairwise || []).length
+    ? `<div class="kv">Inter-annotator: ${agreement.pairwise.map(p => `${esc(p.left)} vs ${esc(p.right)} · agreement ${p.agreement} · kappa ${p.kappa === null ? "n/a" : p.kappa}`).join(" · ")}</div>`
+    : "";
+  const rows = (data.annotations || []).map(a => `<div style="padding:6px 0;border-bottom:1px solid var(--line)">
+      <div><b>${esc(a.label)}</b> <span class="kv">${esc(a.author||"local")}</span>
+        <span class="pill">${esc(a.status || "open")}</span>
+        ${a.assignee ? `<span class="pill">@${esc(a.assignee)}</span>` : ""}
+        ${a.adjudicated_label ? `<span class="pill">adjudicated: ${esc(a.adjudicated_label)}${a.adjudicated_by ? ` (${esc(a.adjudicated_by)})` : ""}</span>` : ""}
+        ${(a.tags||[]).length?` <span class="pill">${esc((a.tags||[]).join(","))}</span>`:""}
+        <span class="kv">${esc(a.id)}</span>
+      </div>
+      <div class="kv">${esc(a.note||"")}</div>
+      ${a.adjudication_note ? `<div class="kv">Adjudication: ${esc(a.adjudication_note)}</div>` : ""}
+      ${(a.comments||[]).map(c => `<div class="kv">💬 ${esc(c.author||"local")}: ${esc(c.body||"")}</div>`).join("")}
+      <div style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap">
+        <select data-ann-status="${esc(a.id)}" style="${inputStyle}">
+          ${["open","in_progress","resolved"].map(st => `<option value="${st}" ${(a.status||"open")===st?"selected":""}>${st}</option>`).join("")}
+        </select>
+        <input data-ann-assignee="${esc(a.id)}" value="${esc(a.assignee||"")}" placeholder="assignee" style="${inputStyle};width:130px">
+        <button class="secondary" data-ann-save="${esc(a.id)}">Update</button>
+        <input data-ann-comment="${esc(a.id)}" placeholder="comment" style="${inputStyle};width:160px">
+        <button class="secondary" data-ann-comment-save="${esc(a.id)}">Comment</button>
+        <input data-ann-adjudicate="${esc(a.id)}" placeholder="adjudicated label" value="${esc(a.adjudicated_label||"")}" style="${inputStyle};width:140px">
+        <button class="secondary" data-ann-adjudicate-save="${esc(a.id)}">Adjudicate</button>
+      </div>
+    </div>`).join("");
+  box.innerHTML = `<div class="card"><div class="card-head"><span>Annotations (${(data.annotations||[]).length})</span></div>
+    <div class="spans">
+      ${agreementLine}
+      ${rows}
+      <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
+        <input id="${panelId}-label" placeholder="label (good/bad/unsafe)" style="${inputStyle};flex:1;min-width:140px">
+        <input id="${panelId}-note" placeholder="note" style="${inputStyle};flex:2;min-width:160px">
+        <input id="${panelId}-tags" placeholder="tags (comma separated)" style="${inputStyle};flex:1;min-width:140px">
+        <input id="${panelId}-assignee" placeholder="assignee" style="${inputStyle};width:120px">
+        <button id="${panelId}-add">Annotate</button>
+      </div>
+    </div></div>`;
+  box.querySelectorAll("[data-ann-save]").forEach(btn => btn.onclick = async () => {
+    const id = btn.dataset.annSave;
+    const status = box.querySelector(`[data-ann-status="${CSS.escape(id)}"]`).value;
+    const assignee = box.querySelector(`[data-ann-assignee="${CSS.escape(id)}"]`).value.trim();
+    const r = await fetch(`/api/annotations/${encodeURIComponent(id)}`, {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({status, assignee})});
+    if (r.ok) await loadAnnotations(panelId, payload, query);
+  });
+  box.querySelectorAll("[data-ann-comment-save]").forEach(btn => btn.onclick = async () => {
+    const id = btn.dataset.annCommentSave;
+    const text = box.querySelector(`[data-ann-comment="${CSS.escape(id)}"]`).value.trim();
+    if (!text) return;
+    const r = await fetch(`/api/annotations/${encodeURIComponent(id)}/comment`, {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({text})});
+    if (r.ok) await loadAnnotations(panelId, payload, query);
+  });
+  box.querySelectorAll("[data-ann-adjudicate-save]").forEach(btn => btn.onclick = async () => {
+    const id = btn.dataset.annAdjudicateSave;
+    const label = box.querySelector(`[data-ann-adjudicate="${CSS.escape(id)}"]`).value.trim();
+    if (!label) return;
+    const r = await fetch(`/api/annotations/${encodeURIComponent(id)}/adjudicate`, {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({label})});
+    if (r.ok) await loadAnnotations(panelId, payload, query);
+  });
+  $(`${panelId}-add`).onclick = async () => {
+    const label = $(`${panelId}-label`).value.trim();
+    if (!label) return;
+    const tags = $(`${panelId}-tags`).value.split(",").map(x => x.trim()).filter(Boolean);
+    const body = {...payload, label, note: $(`${panelId}-note`).value.trim(), tags, assignee: $(`${panelId}-assignee`).value.trim() || null};
+    const r = await fetch("/api/annotations", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
+    if (r.ok) await loadAnnotations(panelId, payload, query);
+  };
+}
+
+function renderOnlineEvals() {
+  const data = onlineEvalsData || {rules: [], records: [], total: 0};
+  const rules = data.rules || [];
+  if (!rules.length) {
+    $("content").innerHTML = `<div class="empty">No online eval results. Run <code>jackline online-evals --rules rules.json --out online.jsonl</code> and start <code>jackline ui --online-eval online.jsonl</code>.</div>`;
+    return;
+  }
+  const cards = rules.map(r => `<div class="card"><div class="card-head">
+      <span>${esc((r.rule_set ? r.rule_set + " / " : "") + r.rule_id)}</span>
+      <span class="pill ${r.failed ? "badge-bad" : "badge-ok"}">${r.passed}/${r.total} passed (${Math.round((r.pass_rate || 0) * 100)}%)</span>
+    </div><div class="spans"><div class="kv">failed ${r.failed} · last run ${esc(r.last_run_id || "—")} · ${fmtTime(r.last_at_ms)}</div></div></div>`).join("");
+  const rows = (data.records || []).slice(0, 50).map(rec => {
+    const failed = (rec.checks || []).filter(c => !c.passed).map(c => `${esc(c.name)}: ${esc(c.detail || "failed")}`).join(" · ");
+    return `<div style="padding:5px 0;border-bottom:1px solid var(--line)">
+      <span class="${rec.passed ? "badge-ok" : "badge-bad"}">${rec.passed ? "PASS" : "FAIL"}</span>
+      <b>${esc((rec.rule_set ? rec.rule_set + " / " : "") + rec.rule_id)}</b>
+      <span class="kv">${esc(rec.run_id || "")} · ${fmtTime(rec.at_ms)}</span>
+      ${rec.passed ? "" : `<div class="kv">${failed || "failed"}</div>`}
+    </div>`;
+  }).join("");
+  $("content").innerHTML = cards + `<div class="card"><div class="card-head"><span>Recent online evals (${(data.records || []).length})</span></div>
+    <div class="spans">${rows || '<div class="empty">No records</div>'}</div></div>`;
+}
+
+async function loadRun(runId) {
+  const data = await getJSON(`/api/journal/runs/${encodeURIComponent(runId)}`);
+  const entries = data.entries || [];
+  let health = {playground:false};
+  try { health = await getJSON("/api/health"); } catch (_) {}
+  const inputStyle = "width:100%;background:#0b1220;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px;font:inherit;margin:5px 0";
+  $("content").innerHTML = `<div id="postmortemPanel"></div>
+    ${health.playground ? `<div class="card"><div class="card-head"><span>Playground</span><span class="pill">live agent · hard budget</span></div>
+      <div class="spans">
+        <div class="kv">Re-runs the recorded input args with this run's policy/grants. Tool calls are real; edits are for the first prompt/system. A hard budget caps spend.</div>
+        <textarea id="pgPrompt" placeholder="Optional replacement user prompt" style="${inputStyle};min-height:64px"></textarea>
+        <textarea id="pgSystem" placeholder="Optional replacement system prompt" style="${inputStyle};min-height:48px"></textarea>
+        <button id="pgRun">Run playground</button>
+        <div id="pgResult" style="margin-top:8px"></div>
+      </div></div>` : ""}
+    <div class="card"><div class="card-head"><span>Journal run ${esc(runId)}</span><span class="pill">${entries.length} entries</span></div>
+    <div class="spans">${entries.map(e => `<div class="span-row" style="grid-template-columns:1fr 120px 80px"><div class="span-name"><span class="kind">${esc(e.kind)}</span>${esc((e.identity && (e.identity.task_path+"#"+e.identity.seq)) || e.target || "")}</div><div>${esc(e.effect_kind || "")}</div><div>${esc(e.status || "")}</div></div>`).join("")}</div></div>
+    <div id="runAnnotationPanel"></div>`;
+  if (health.playground) {
+    $("pgRun").onclick = async () => {
+      const btn = $("pgRun");
+      const box = $("pgResult");
+      btn.disabled = true;
+      box.innerHTML = `<div class="kv">Running…</div>`;
+      try {
+        const r = await fetch("/api/playground", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({
+          run_id: runId,
+          prompt: $("pgPrompt").value || null,
+          system: $("pgSystem").value || null,
+        })});
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || "playground failed");
+        const fmt = (v) => typeof v === "string" ? v : JSON.stringify(v, null, 2);
+        const spent = d.spent && d.spent.usd != null ? `$${Number(d.spent.usd).toFixed(4)}` : (d.spent && d.spent.usd_micros != null ? `$${(d.spent.usd_micros / 1e6).toFixed(4)}` : "—");
+        box.innerHTML = `<div class="card"><div class="card-head"><span>${esc(d.new_run_id)}</span><span class="pill ${d.status === "completed" ? "badge-ok" : "badge-bad"}">${esc(d.status)}</span></div>
+          <div class="spans detail-grid">
+            <div><div class="kv">Before · ${esc(d.old && d.old.status)}</div><pre>${esc(fmt(d.old && d.old.output))}</pre></div>
+            <div><div class="kv">After · ${esc(d.status)} · ${esc(spent)}</div><pre>${esc(fmt(d.value))}</pre></div>
+          </div></div>`;
+      } catch (err) {
+        box.innerHTML = `<div class="error-text">${esc(err.message || err)}</div>`;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+  loadPostmortem(runId);
+  loadAnnotations("runAnnotationPanel", {target:"run", target_id:runId, run_id:runId}, `run_id=${encodeURIComponent(runId)}`);
+}
+
+async function loadPostmortem(runId) {
+  const box = $("postmortemPanel");
+  if (!box) return;
+  try {
+    const p = await getJSON(`/api/postmortem/${encodeURIComponent(runId)}`);
+    const c = p.counts || {};
+    box.innerHTML = `<div class="card"><div class="card-head"><span>Postmortem</span><span class="pill ${p.tampered ? "badge-bad" : "badge-ok"}">${esc(p.status)}</span></div>
+      <div class="spans">
+        <div class="kv">${c.effects || 0} effects · ${c.tool_calls || 0} tools · ${c.llm_calls || 0} LLM · ${c.refusals || 0} refusals · ${c.approvals_denied || 0} denied · ${fmtMs(p.duration_ms)} · $${Number(p.spent_usd || 0).toFixed(6)}</div>
+        ${(p.findings || []).map(f => `<div style="padding:2px 0">• ${esc(f)}</div>`).join("")}
+      </div></div>`;
+  } catch (_) {
+    box.innerHTML = "";
+  }
+}
+
+$("tabTraces").onclick = () => { tab = "traces"; selectedTrace = null; selectedSpan = null; refresh(); };
+$("tabRuns").onclick = () => { tab = "runs"; selectedTrace = null; refresh(); };
+$("tabDialogue").onclick = () => { tab = "dialogue"; selectedDialogue = null; refresh(); };
+$("tabEvals").onclick = () => { tab = "evals"; selectedReport = null; refresh(); };
+$("tabOnlineEvals").onclick = () => { tab = "online-evals"; refresh(); };
+$("tabDatasets").onclick = () => { tab = "datasets"; selectedDataset = null; datasetReport = null; refresh(); };
+$("tabApprovals").onclick = () => { tab = "approvals"; selectedApproval = null; refresh(); };
+$("tabCompare").onclick = () => { tab = "compare"; refresh(); };
+$("refresh").onclick = () => refresh();
+$("search").oninput = (e) => { searchQuery = e.target.value.trim().toLowerCase(); renderSidebar(); };
+$("traceFilter").onchange = (e) => { traceFilter = e.target.value; refresh(); };
+$("live").onchange = (e) => {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+  if (e.target.checked) liveTimer = setInterval(refresh, 2000);
+};
+refresh();
+</script>
+</body>
+</html>
