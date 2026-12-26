@@ -63,6 +63,30 @@ export function withMediatedEffect<T>(fn: () => T): T {
   }
 }
 
+export interface MediatedScope {
+  /** Run `fn` inside this scope's mediated state. */
+  run<T>(fn: () => T): T;
+  /** Permanently deactivate the scope (for example when a deadline aborts work). */
+  deactivate(): void;
+}
+
+/**
+ * Create a mediated-effect scope that can be deactivated explicitly, so work
+ * that outlives a deadline loses mediation immediately instead of keeping the
+ * inherited async context marked as mediated until it settles.
+ */
+export function mediatedScope(): MediatedScope {
+  const state: EffectState = { active: true };
+  return {
+    run<T>(fn: () => T): T {
+      return mediated.run(state, fn);
+    },
+    deactivate() {
+      state.active = false;
+    },
+  };
+}
+
 function check(what: string): void {
   if (mediated.getStore()?.active) return;
   const message = `unmediated ${what} outside a Jackline-mediated effect; call it through a Jackline tool or model adapter`;
