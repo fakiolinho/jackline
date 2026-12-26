@@ -1238,10 +1238,6 @@ impl App {
         }
     }
 
-    fn authorized(&self, headers: &HeaderMap) -> bool {
-        self.key_scope(headers).is_some()
-    }
-
     /// The scope and run the request's gateway key stands for; `None` if the
     /// key isn't a gateway key.
     fn key_scope(&self, headers: &HeaderMap) -> Option<KeyScope> {
@@ -3153,7 +3149,7 @@ async fn extract(State(app): State<Arc<App>>, req: Request) -> Response {
 /// those tool results no longer taint the run's context.
 async fn endorse(State(app): State<Arc<App>>, req: Request) -> Response {
     let endpoint = Endpoint::Other;
-    if !app.authorized(req.headers()) {
+    let Some(key) = app.key_scope(req.headers()) else {
         return api_error(
             endpoint,
             StatusCode::UNAUTHORIZED,
@@ -3162,7 +3158,7 @@ async fn endorse(State(app): State<Arc<App>>, req: Request) -> Response {
             "Jackline gateway: missing or unknown gateway key.",
             Value::Null,
         );
-    }
+    };
     let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
         .await
         .unwrap_or_default();
@@ -3184,6 +3180,53 @@ async fn endorse(State(app): State<Arc<App>>, req: Request) -> Response {
             Value::Null,
         );
     };
+    if key.run.as_deref().is_some_and(|bound| bound != run) {
+        return api_error(
+            endpoint,
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "endorsement_scope",
+            "Jackline gateway: this key is bound to another run.",
+            Value::Null,
+        );
+    }
+    match app.journal.run_scope(run) {
+        Ok(Some(run_scope)) => {
+            if let Some(base) = &key.scope {
+                let inside = Scope::parse(&run_scope).is_ok_and(|s| base.is_prefix_of(&s));
+                if !inside {
+                    return api_error(
+                        endpoint,
+                        StatusCode::FORBIDDEN,
+                        "permission_error",
+                        "endorsement_scope",
+                        "Jackline gateway: this key can only endorse runs inside its own scope.",
+                        Value::Null,
+                    );
+                }
+            }
+        }
+        Ok(None) => {
+            return api_error(
+                endpoint,
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "run_not_found",
+                "Jackline gateway: no run with that id is known here.",
+                Value::Null,
+            );
+        }
+        Err(e) => {
+            return api_error(
+                endpoint,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "jackline_journal_unavailable",
+                "journal_unavailable",
+                &format!("Jackline gateway: {e}"),
+                Value::Null,
+            );
+        }
+    }
     if let Err(e) = app.budgets.add_to_run(run, "endorsed", &ids).await {
         return api_error(
             endpoint,
@@ -3665,7 +3708,14 @@ async fn delegate(State(app): State<Arc<App>>, req: Request) -> Response {
         }
         if let Err(e) = app
             .delegation_ledger
-            .initialize(&token.id, budget, parent_hold.clone(), now)
+            .initialize(
+                &token.id,
+                budget,
+                parent_hold.clone(),
+                &key.key_id,
+                token.expires_at_ms,
+                now,
+            )
             .await
         {
             if let Some(hold) = parent_hold {
@@ -3720,7 +3770,7 @@ async fn complete_delegation(
     req: Request,
 ) -> Response {
     let endpoint = Endpoint::Other;
-    if app.key_scope(req.headers()).is_none() {
+    let Some(key) = app.key_scope(req.headers()) else {
         return api_error(
             endpoint,
             StatusCode::UNAUTHORIZED,
@@ -3729,54 +3779,67 @@ async fn complete_delegation(
             "Jackline gateway: missing or unknown gateway key.",
             Value::Null,
         );
-    }
-    let (hold, spent_usd, spent_tokens, steps, released_usd) =
-        match app.delegation_ledger.complete(&id, now_ms()).await {
-            Ok(result) => result,
-            Err(DelegationError::NotFound) => {
-                return api_error(
-                    endpoint,
-                    StatusCode::NOT_FOUND,
-                    "invalid_request_error",
-                    "capability_not_found",
-                    "Jackline gateway: no delegated capability with that id is active here.",
-                    Value::Null,
-                )
-            }
-            Err(DelegationError::Completed) => {
-                return api_error(
-                    endpoint,
-                    StatusCode::CONFLICT,
-                    "invalid_request_error",
-                    "capability_completed",
-                    "Jackline gateway: this capability was already completed.",
-                    Value::Null,
-                )
-            }
-            Err(DelegationError::Store(e)) => {
-                return api_error(
-                    endpoint,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "jackline_delegation_ledger_unavailable",
-                    "delegation_ledger_unavailable",
-                    &format!("Jackline gateway: the delegation ledger can't be updated: {e}."),
-                    Value::Null,
-                )
-            }
-            Err(DelegationError::Budget(e)) => {
-                return api_error(
-                    endpoint,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                    "delegation_error",
-                    &format!(
-                        "Jackline gateway: unexpected delegation ledger error: {}",
-                        e.describe()
-                    ),
-                    Value::Null,
-                )
-            }
-        };
+    };
+    let (hold, spent_usd, spent_tokens, steps, released_usd) = match app
+        .delegation_ledger
+        .complete(&id, &key.key_id, now_ms())
+        .await
+    {
+        Ok(result) => result,
+        Err(DelegationError::NotFound) => {
+            return api_error(
+                endpoint,
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "capability_not_found",
+                "Jackline gateway: no delegated capability with that id is active here.",
+                Value::Null,
+            )
+        }
+        Err(DelegationError::Completed) => {
+            return api_error(
+                endpoint,
+                StatusCode::CONFLICT,
+                "invalid_request_error",
+                "capability_completed",
+                "Jackline gateway: this capability was already completed.",
+                Value::Null,
+            )
+        }
+        Err(DelegationError::Forbidden) => {
+            return api_error(
+                endpoint,
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "capability_forbidden",
+                "Jackline gateway: only the key that minted this capability may complete it.",
+                Value::Null,
+            )
+        }
+        Err(DelegationError::Store(e)) => {
+            return api_error(
+                endpoint,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "jackline_delegation_ledger_unavailable",
+                "delegation_ledger_unavailable",
+                &format!("Jackline gateway: the delegation ledger can't be updated: {e}."),
+                Value::Null,
+            )
+        }
+        Err(DelegationError::Budget(e)) => {
+            return api_error(
+                endpoint,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "delegation_error",
+                &format!(
+                    "Jackline gateway: unexpected delegation ledger error: {}",
+                    e.describe()
+                ),
+                Value::Null,
+            )
+        }
+    };
     if let Some(hold) = hold {
         app.budgets.settle(&hold, spent_usd);
     }
@@ -4241,6 +4304,19 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             Value::Null,
         );
     }
+    // Fail closed: an unrecognised path under /v1 (for example /v1/completions
+    // or an endpoint added by a provider later) has no metering, model allowlist
+    // or tool policy, so it must never reach the provider.
+    if endpoint == Endpoint::Other {
+        return api_error(
+            endpoint,
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "unsupported_endpoint",
+            "Jackline gateway: this endpoint isn't supported; only metered model endpoints are forwarded.",
+            Value::Null,
+        );
+    }
     // Gemini clients may send the key as `?key=`.
     let query_key = parts.uri.query().and_then(|q| {
         q.split('&')
@@ -4503,11 +4579,19 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         (m, _) => m,
     };
 
-    let mut json_body: Option<Value> = if endpoint == Endpoint::Other {
-        None
-    } else {
-        serde_json::from_slice(&body).ok()
-    };
+    let mut json_body: Option<Value> = Some(match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_json",
+                "Jackline gateway: the request body must be a JSON object so it can be metered and checked.",
+                Value::Null,
+            )
+        }
+    });
     // Gemini and Bedrock put the model, and whether it streams, in the path.
     let gemini = estimate::gemini_call(&path);
     let bedrock_call = estimate::bedrock_call(&path);
@@ -4994,6 +5078,16 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                             "capability_budget_exceeded",
                             &format!("Jackline gateway: {}", e.describe()),
                             json!({"exceeded": exceeded_json(&e), "capability_id": cap.id}),
+                        )
+                    }
+                    Err(DelegationError::Forbidden) => {
+                        return api_error(
+                            endpoint,
+                            StatusCode::FORBIDDEN,
+                            "permission_error",
+                            "capability_forbidden",
+                            "Jackline gateway: this capability doesn't belong to this key.",
+                            Value::Null,
                         )
                     }
                     Err(DelegationError::Store(e)) => {

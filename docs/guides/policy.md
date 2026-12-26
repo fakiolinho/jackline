@@ -66,11 +66,11 @@ args.amount = { at_most = 100, required = true }
 
 [approvals]
 webhook_url = "http://127.0.0.1:18999/approve"
-webhook_secret_env = "JACKLINE_APPROVAL_SECRET"  # HMAC-SHA256 over the body
+webhook_secret_env = "JACKLINE_APPROVAL_SECRET"  # required when webhook_url is set; HMAC-SHA256 over the body
 timeout_seconds = 60                              # timeout = deny, fail closed
 ```
 
-The webhook request carries `tool`, exact `arguments`, `run_id`, `scope`, context `labels`, `reason` and a `digest` that binds all of them. If `JACKLINE_APPROVAL_SECRET` (or the configured `webhook_secret_env`) is set, requests and responses are HMAC-SHA256 signed with `x-jackline-signature: sha256=...`; Jackline rejects a missing or invalid response signature. It must respond:
+The webhook request carries `tool`, exact `arguments`, `run_id`, `scope`, context `labels`, `reason` and a `digest` that binds all of them. The configured `webhook_secret_env` (or its `_FILE`) is required: startup fails closed without it, requests and responses are HMAC-SHA256 signed with `x-jackline-signature: sha256=...`, and Jackline rejects a missing or invalid response signature. It must respond:
 
 ```json
 {"decision": "approve", "digest": "<same digest>", "by": "alice@corp.example", "reason": "matches invoice 7"}

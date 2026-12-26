@@ -666,6 +666,41 @@ async fn bad_scopes_and_unknown_paths_are_refused() {
     assert_eq!(r.status(), 200);
 }
 
+#[tokio::test]
+async fn unmetered_endpoints_and_malformed_bodies_are_refused() {
+    let env = setup("endpoints", "enforce", "").await;
+    let body = json!({"model": "gpt-test", "prompt": "hi"});
+    for path in ["/v1/completions", "/v1/responses/", "/v1/files"] {
+        let r = env.post_to(path, body.clone(), "e:1").send().await.unwrap();
+        assert_eq!(r.status(), 404, "{path}");
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "unsupported_endpoint",
+            "{path}"
+        );
+    }
+    let r = env
+        .client
+        .post(format!("http://{}/v1/chat/completions", env.gateway))
+        .bearer_auth(GATEWAY_KEY)
+        .header("x-jackline-scope", "p")
+        .header("x-jackline-run", "e:2")
+        .header("content-type", "application/json")
+        .body("not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "invalid_json"
+    );
+    assert!(
+        env.log.lock().unwrap().is_empty(),
+        "nothing reached the provider"
+    );
+}
+
 impl Env {
     fn post_to(&self, path: &str, body: Value, run: &str) -> reqwest::RequestBuilder {
         self.client
@@ -1159,6 +1194,27 @@ async fn shadow_records_a_would_block_and_changes_nothing() {
 #[tokio::test]
 async fn an_endorsed_result_no_longer_taints_the_run() {
     let env = setup_with("policy-endorse", "enforce", SHOP_POLICY).await;
+    // Endorsement applies to an existing run; it is refused before any call
+    // created the run (so a guessed run id can't be pre-endorsed).
+    let r = env
+        .client
+        .post(format!("http://{}/jackline/v1/endorse", env.gateway))
+        .bearer_auth(GATEWAY_KEY)
+        .json(&json!({"run_id": "conv-9", "call_ids": ["call_docs"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let r = env
+        .post(tainted_request(true), "p", "conv-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body = drain(r).await;
+    assert!(body.contains("JACKLINE BLOCKED"), "{body}");
+    let rows = wait_for_finished(&env, 1).await;
+    assert_eq!(rows[0].tool_verdict.as_deref(), Some("blocked_flow"));
     let r = env
         .client
         .post(format!("http://{}/jackline/v1/endorse", env.gateway))
@@ -1178,8 +1234,8 @@ async fn an_endorsed_result_no_longer_taints_the_run() {
         body.contains("\"name\":\"add_to_cart\"") && !body.contains("JACKLINE BLOCKED"),
         "{body}"
     );
-    let rows = wait_for_finished(&env, 1).await;
-    assert_eq!(rows[0].tool_verdict.as_deref(), Some("ok"));
+    let rows = wait_for_finished(&env, 2).await;
+    assert_eq!(rows[1].tool_verdict.as_deref(), Some("ok"));
     // An unknown policy name is refused.
     let r = env
         .post(tainted_request(false), "p", "x")

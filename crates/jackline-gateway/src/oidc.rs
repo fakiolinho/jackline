@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use ring::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
 use serde_json::Value;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::config::{AdminRole, OidcConfig};
 
@@ -46,7 +46,18 @@ impl std::fmt::Display for OidcError {
 struct KeyCache {
     keys: Vec<JwkKey>,
     fetched: Instant,
+    /// When the last JWKS fetch was attempted, successful or not.
+    last_attempt: Option<Instant>,
 }
+
+/// How long past `cache_seconds` a stale signing key may still verify tokens
+/// when the provider cannot be reached. After this the verifier fails closed.
+const JWKS_STALE_GRACE: Duration = Duration::from_secs(300);
+/// Minimum gap between JWKS refresh attempts (an unknown `kid` can't force a
+/// fetch on every request).
+const JWKS_MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+/// Largest discovery document or JWKS body accepted (bytes).
+const JWKS_MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone)]
 enum JwkKey {
@@ -112,6 +123,7 @@ impl JwkKey {
 pub struct OidcVerifier {
     issuer: String,
     audience: String,
+    client_id: Option<String>,
     jwks_url: String,
     groups_claim: String,
     cache_seconds: u64,
@@ -119,6 +131,7 @@ pub struct OidcVerifier {
     subject_role_map: HashMap<String, AdminRole>,
     client: reqwest::Client,
     keys: RwLock<KeyCache>,
+    refresh_lock: Mutex<()>,
 }
 
 impl OidcVerifier {
@@ -134,10 +147,14 @@ impl OidcVerifier {
             Some(url) => url.clone(),
             None => discover_jwks_url(&client, &config.issuer).await?,
         };
+        if !crate::config::oidc_url_allowed(&jwks_url) {
+            bail!("OIDC jwks_uri must use https:// (plain http is allowed only for loopback)");
+        }
         let keys = fetch_jwks(&client, &jwks_url).await?;
         Ok(OidcVerifier {
             issuer: config.issuer.clone(),
             audience: config.audience.clone(),
+            client_id: config.client_id.clone(),
             jwks_url,
             groups_claim: config.groups_claim.clone(),
             cache_seconds: config.cache_seconds,
@@ -155,7 +172,9 @@ impl OidcVerifier {
             keys: RwLock::new(KeyCache {
                 keys,
                 fetched: Instant::now(),
+                last_attempt: Some(Instant::now()),
             }),
+            refresh_lock: Mutex::new(()),
         })
     }
 
@@ -196,20 +215,53 @@ impl OidcVerifier {
     }
 
     async fn find_key(&self, kid: &str, alg: &str) -> std::result::Result<JwkKey, OidcError> {
-        let mut stale = None;
+        let cache_ttl = Duration::from_secs(self.cache_seconds);
         {
             let cache = self.keys.read().await;
-            let fresh = cache.fetched.elapsed() < Duration::from_secs(self.cache_seconds);
-            if let Some(key) = cache.keys.iter().find(|k| k.matches(kid, alg)) {
-                if fresh {
+            if cache.fetched.elapsed() < cache_ttl {
+                if let Some(key) = cache.keys.iter().find(|k| k.matches(kid, alg)) {
                     return Ok(key.clone());
                 }
-                stale = Some(key.clone());
             }
         }
-        match self.refresh().await {
-            Ok(()) => {
-                let cache = self.keys.read().await;
+        // Serialize refreshes so an unknown-kid flood can't stampede the IdP or
+        // block every reader behind an unbounded network fetch.
+        let _refresh = self.refresh_lock.lock().await;
+        {
+            let cache = self.keys.read().await;
+            if cache.fetched.elapsed() < cache_ttl {
+                if let Some(key) = cache.keys.iter().find(|k| k.matches(kid, alg)) {
+                    return Ok(key.clone());
+                }
+            }
+            if cache
+                .last_attempt
+                .is_some_and(|t| t.elapsed() < JWKS_MIN_REFRESH_INTERVAL)
+            {
+                // A refresh just ran (or is about to); don't hammer the IdP.
+                if let Some(key) = cache.keys.iter().find(|k| k.matches(kid, alg)) {
+                    if cache.fetched.elapsed() <= cache_ttl + JWKS_STALE_GRACE {
+                        return Ok(key.clone());
+                    }
+                }
+                return Err(OidcError::Invalid(
+                    "no JWKS key matches the JWT kid/alg".into(),
+                ));
+            }
+        }
+        {
+            let mut cache = self.keys.write().await;
+            cache.last_attempt = Some(Instant::now());
+        }
+        let fetched = fetch_jwks(&self.client, &self.jwks_url).await;
+        match fetched {
+            Ok(keys) => {
+                let mut cache = self.keys.write().await;
+                *cache = KeyCache {
+                    keys,
+                    fetched: Instant::now(),
+                    last_attempt: Some(Instant::now()),
+                };
                 cache
                     .keys
                     .iter()
@@ -218,29 +270,21 @@ impl OidcVerifier {
                     .ok_or_else(|| OidcError::Invalid("no JWKS key matches the JWT kid/alg".into()))
             }
             Err(e) => {
-                if let Some(key) = stale {
-                    tracing::warn!(
-                        error = %e,
-                        "OIDC JWKS refresh failed; using the cached signing key"
-                    );
-                    Ok(key)
-                } else {
-                    Err(e)
+                let cache = self.keys.read().await;
+                if cache.fetched.elapsed() <= cache_ttl + JWKS_STALE_GRACE {
+                    if let Some(key) = cache.keys.iter().find(|k| k.matches(kid, alg)) {
+                        tracing::warn!(
+                            error = %e,
+                            "OIDC JWKS refresh failed; using the cached signing key within the stale grace period"
+                        );
+                        return Ok(key.clone());
+                    }
                 }
+                Err(OidcError::Unavailable(format!(
+                    "can't refresh OIDC JWKS: {e:#}"
+                )))
             }
         }
-    }
-
-    async fn refresh(&self) -> std::result::Result<(), OidcError> {
-        let mut cache = self.keys.write().await;
-        let keys = fetch_jwks(&self.client, &self.jwks_url)
-            .await
-            .map_err(|e| OidcError::Unavailable(format!("can't refresh OIDC JWKS: {e:#}")))?;
-        *cache = KeyCache {
-            keys,
-            fetched: Instant::now(),
-        };
-        Ok(())
     }
 
     fn claims_to_identity(&self, claims: &Value) -> std::result::Result<OidcIdentity, OidcError> {
@@ -257,6 +301,18 @@ impl OidcVerifier {
         };
         if !aud_ok {
             return Err(OidcError::Invalid("JWT audience doesn't match".into()));
+        }
+        let azp = obj.get("azp").and_then(Value::as_str);
+        if let Some(azp) = azp {
+            if let Some(expected) = &self.client_id {
+                if azp != expected {
+                    return Err(OidcError::Invalid("JWT azp doesn't match".into()));
+                }
+            }
+        } else if matches!(obj.get("aud"), Some(Value::Array(a)) if a.len() > 1) {
+            return Err(OidcError::Invalid(
+                "JWT has multiple audiences and no azp".into(),
+            ));
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -277,10 +333,15 @@ impl OidcVerifier {
                 return Err(OidcError::Invalid("JWT isn't valid yet".into()));
             }
         }
-        let actor = ["email", "preferred_username", "sub"]
-            .iter()
+        // Only trust `email` when the IdP explicitly marked it verified;
+        // otherwise a user who edits an unverified address could impersonate
+        // another approver/quorum voter. Fall back to username or `sub`.
+        let email_ok = obj.get("email_verified").and_then(Value::as_bool) == Some(true);
+        let actor = (if email_ok { Some("email") } else { None })
+            .into_iter()
+            .chain(["preferred_username", "sub"])
             .find_map(|k| {
-                obj.get(*k)
+                obj.get(k)
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -334,21 +395,39 @@ fn decode_b64(text: &str) -> std::result::Result<Vec<u8>, String> {
         .map_err(|_| "invalid base64url".to_string())
 }
 
+async fn read_bounded(response: reqwest::Response, url: &str, what: &str) -> Result<Vec<u8>> {
+    use futures_util::StreamExt;
+    if response
+        .content_length()
+        .is_some_and(|n| n as usize > JWKS_MAX_BYTES)
+    {
+        bail!("{what} at {url} is larger than {JWKS_MAX_BYTES} bytes");
+    }
+    let mut buf = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("can't read {what} from {url}"))?;
+        if buf.len() + chunk.len() > JWKS_MAX_BYTES {
+            bail!("{what} at {url} is larger than {JWKS_MAX_BYTES} bytes");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 async fn discovery(client: &reqwest::Client, issuer: &str) -> Result<Value> {
     let url = format!(
         "{}/.well-known/openid-configuration",
         issuer.trim_end_matches('/')
     );
-    let bytes = client
+    let response = client
         .get(&url)
         .send()
         .await
         .with_context(|| format!("can't fetch OIDC discovery from {url}"))?
         .error_for_status()
-        .with_context(|| format!("OIDC discovery at {url} failed"))?
-        .bytes()
-        .await
-        .with_context(|| format!("can't read OIDC discovery from {url}"))?;
+        .with_context(|| format!("OIDC discovery at {url} failed"))?;
+    let bytes = read_bounded(response, &url, "OIDC discovery").await?;
     serde_json::from_slice(&bytes).with_context(|| format!("OIDC discovery at {url} isn't JSON"))
 }
 
@@ -358,23 +437,21 @@ async fn discover_jwks_url(client: &reqwest::Client, issuer: &str) -> Result<Str
         .get("jwks_uri")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("OIDC discovery document has no jwks_uri"))?;
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        bail!("OIDC jwks_uri must start with http:// or https://");
+    if !crate::config::oidc_url_allowed(url) {
+        bail!("OIDC jwks_uri must be https:// (plain http is allowed only for loopback)");
     }
     Ok(url.to_string())
 }
 
 async fn fetch_jwks(client: &reqwest::Client, url: &str) -> Result<Vec<JwkKey>> {
-    let bytes = client
+    let response = client
         .get(url)
         .send()
         .await
         .with_context(|| format!("can't fetch JWKS from {url}"))?
         .error_for_status()
-        .with_context(|| format!("JWKS request to {url} failed"))?
-        .bytes()
-        .await
-        .with_context(|| format!("can't read JWKS from {url}"))?;
+        .with_context(|| format!("JWKS request to {url} failed"))?;
+    let bytes = read_bounded(response, url, "JWKS").await?;
     let doc: Value =
         serde_json::from_slice(&bytes).with_context(|| format!("JWKS at {url} isn't JSON"))?;
     let keys = parse_jwks(&doc)?;

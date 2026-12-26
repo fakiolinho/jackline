@@ -138,6 +138,7 @@ async fn oidc_tokens_authenticate_admin_roles_and_record_actors() {
         });
         if let Some(email) = email {
             c["email"] = json!(email);
+            c["email_verified"] = json!(true);
         }
         if let Some(username) = username {
             c["preferred_username"] = json!(username);

@@ -17,7 +17,7 @@
 //! - **Shadow mode** journals what would be blocked and lets it through.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -141,17 +141,40 @@ pub fn is_special(ip: IpAddr) -> bool {
                 || v4.is_documentation()
                 || v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64 // 100.64/10, shared
                 || v4.octets()[0] == 0
+                || v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18 // 198.18/15 benchmarking
+                || v4.octets()[0] >= 240 // reserved/future use
         }
         IpAddr::V6(v6) => {
+            // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) must
+            // be judged by their embedded IPv4 address.
+            let seg = v6.segments();
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_special(IpAddr::V4(v4));
             }
-            let seg = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg[0] & 0xfe00) == 0xfc00 // unique local
-                || (seg[0] & 0xffc0) == 0xfe80 // link-local
+            if seg[..6] == [0, 0, 0, 0, 0, 0] {
+                let embedded = Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                );
+                return is_special(IpAddr::V4(embedded));
+            }
+            // Only global unicast (2000::/3) is routable; everything else is
+            // special, including loopback, unique-local, link/site-local,
+            // multicast, NAT64 (64:ff9b::/96), discard (100::/64) and
+            // documentation (2001:db8::/32, 3fff::/20).
+            if (seg[0] & 0xe000) != 0x2000 {
+                return true;
+            }
+            let teredo = seg[0] == 0x2001 && seg[1] == 0x0000; // 2001::/32
+            let benchmarking = seg[0] == 0x2001 && seg[1] == 0x0002; // 2001:2::/48
+            let orchid = seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010; // 2001:10::/28
+            let orchid2 = seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020; // 2001:20::/28
+            let documentation = (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32
+                || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0); // 3fff::/20
+            let six_to_four = seg[0] == 0x2002; // 2002::/16 embeds IPv4
+            teredo || benchmarking || orchid || orchid2 || documentation || six_to_four
         }
     }
 }
@@ -170,12 +193,20 @@ pub async fn serve(app: Arc<App>) -> anyhow::Result<()> {
 /// Accept connections on `listener` until the task is dropped.
 pub async fn run(app: Arc<App>, listener: TcpListener) {
     let rates = Arc::new(Mutex::new(HashMap::<(String, u64), u64>::new()));
+    // Bound concurrent connections so slow or idle clients can't exhaust
+    // tasks/sockets (slowloris).
+    let slots = Arc::new(tokio::sync::Semaphore::new(256));
     loop {
         let Ok((client, _)) = listener.accept().await else {
             continue;
         };
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(client);
+            continue;
+        };
         let (app, rates) = (app.clone(), rates.clone());
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = handle(app, client, rates).await {
                 tracing::debug!(error = %e, "proxy connection ended");
             }
@@ -232,6 +263,9 @@ async fn read_request(client: &mut TcpStream) -> anyhow::Result<Request> {
             // One request per forwarded connection: the origin closes it after
             // the response, so the connection ends and is journaled.
             "proxy-connection" | "connection" | "keep-alive" => {}
+            // Never forward the client's Host: it may name a different virtual
+            // host than the allowlisted target. We set it below.
+            "host" => {}
             _ => kept.push(l),
         }
     }
@@ -259,6 +293,12 @@ async fn read_request(client: &mut TcpStream) -> anyhow::Result<Request> {
         None => url.path().to_string(),
     };
     let mut fwd = format!("{method} {path} {version}\r\n");
+    let host_header = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    fwd.push_str(&format!("host: {host_header}\r\n"));
     for l in kept {
         fwd.push_str(l);
         fwd.push_str("\r\n");
@@ -327,8 +367,10 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            let hi = (b[i + 1] as char).to_digit(16);
+            let lo = (b[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push((h * 16 + l) as u8);
                 i += 3;
                 continue;
             }
@@ -353,7 +395,12 @@ async fn handle(
     rates: Arc<Mutex<HashMap<(String, u64), u64>>>,
 ) -> anyhow::Result<()> {
     let t0 = Instant::now();
-    let req = match read_request(&mut client).await {
+    let read = match tokio::time::timeout(Duration::from_secs(30), read_request(&mut client)).await
+    {
+        Ok(r) => r,
+        Err(_) => Err(anyhow::anyhow!("timed out reading the request head")),
+    };
+    let req = match read {
         Ok(r) => r,
         Err(e) => {
             reply(
@@ -693,6 +740,13 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::7f00:1",
+            "2002:7f00:1::",
+            "2001::1",
+            "2001:db8::1",
+            "fec0::1",
+            "3fff::1",
         ] {
             assert!(is_special(a.parse().unwrap()), "{a}");
         }
@@ -705,6 +759,7 @@ mod tests {
     fn credentials_carry_the_scope_and_run() {
         assert_eq!(percent_decode("agents%2Ftask%3A1"), "agents/task:1");
         assert_eq!(percent_decode("a%zz%2"), "a%zz%2");
+        assert_eq!(percent_decode("é%4"), "é%4");
         assert_eq!(
             split_host_port("[::1]:8443", 443).unwrap(),
             ("::1".to_string(), 8443)

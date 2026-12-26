@@ -15,6 +15,7 @@ use jackline_gateway::server::{self, App};
 use serde_json::{json, Value};
 
 const KEY: &str = "gw-key";
+const OTHER_KEY: &str = "gw-key-other";
 const PROVIDER_KEY: &str = "sk-provider";
 const SECRET: &str = "delegation-test-secret";
 const ADMIN_KEY: &str = "admin-key";
@@ -106,7 +107,10 @@ async fn setup_at(policy: &str, journal: std::path::PathBuf) -> Env {
     let app = App::with_scoped_keys_admin_and_delegation(
         Config::parse(&text).unwrap(),
         PROVIDER_KEY,
-        &[(KEY, Some("platform/org:1"), None)],
+        &[
+            (KEY, Some("platform/org:1"), None),
+            (OTHER_KEY, Some("platform/org:2"), None),
+        ],
         ADMIN_KEY,
         SECRET,
     )
@@ -833,4 +837,94 @@ async fn delegation_ledger_is_shared_through_the_journal_and_survives_restart() 
         .await
         .unwrap();
     assert_eq!(again.status(), 409);
+}
+
+#[tokio::test]
+async fn only_the_minting_key_can_complete_a_capability() {
+    let env = setup("complete-owner", "").await;
+    let r = env
+        .mint(
+            json!({
+                "scope": "platform/org:1/team:2",
+                "agent": "researcher",
+                "budget": {"usd": 0.01, "steps": 2}
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let minted: Value = r.json().await.unwrap();
+    let id = minted["id"].as_str().unwrap();
+    let r = env
+        .client
+        .post(format!(
+            "http://{}/jackline/v1/delegation/{id}/complete",
+            env.gateway
+        ))
+        .bearer_auth(OTHER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "capability_forbidden"
+    );
+    let r = env
+        .client
+        .post(format!(
+            "http://{}/jackline/v1/delegation/{id}/complete",
+            env.gateway
+        ))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn a_scoped_key_cannot_endorse_another_scopes_run() {
+    let env = setup("endorse-scope", "").await;
+    let body = json!({"model": "gpt-test", "input": "hi", "max_output_tokens": 100});
+    let r = env
+        .client
+        .post(format!("http://{}/v1/responses", env.gateway))
+        .bearer_auth(KEY)
+        .header("x-jackline-scope", "platform/org:1/team:2")
+        .header("x-jackline-run", "endorse-run")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.bytes().await.unwrap();
+    for _ in 0..100 {
+        let rows = Journal::open_read_only(&env.journal)
+            .unwrap()
+            .rows_since(0)
+            .unwrap();
+        if rows
+            .iter()
+            .any(|row| row.run_id == "endorse-run" && row.finished_ms.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let endorse = |key: &str| {
+        env.client
+            .post(format!("http://{}/jackline/v1/endorse", env.gateway))
+            .bearer_auth(key)
+            .json(&json!({"run_id": "endorse-run", "call_ids": ["call_1"]}))
+            .send()
+    };
+    let r = endorse(OTHER_KEY).await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "endorsement_scope"
+    );
+    let r = endorse(KEY).await.unwrap();
+    assert_eq!(r.status(), 200);
 }

@@ -1039,3 +1039,38 @@ async fn approval_escalation_tiers_fire_once_and_queue_api_exposes_depth() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn an_approval_webhook_without_a_signing_secret_is_refused() {
+    let provider = spawn(Router::new().fallback(fake_provider)).await;
+    let dir = std::env::temp_dir().join(format!("jlgw-approvals-nosecret-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = dir.join("journal.db");
+    let env_name = format!("JLTEST_NO_SUCH_SECRET_{}", std::process::id());
+    std::env::remove_var(&env_name);
+    std::env::remove_var(format!("{env_name}_FILE"));
+    let text = format!(
+        r#"
+        mode = "enforce"
+        journal = "{}"
+        default_max_output_tokens = 100
+        {POLICY}
+        [upstream]
+        base_url = "http://{provider}/v1"
+        [approvals]
+        webhook_url = "http://127.0.0.1:9/approve"
+        webhook_secret_env = "{env_name}"
+        [prices."gpt-test"]
+        input = 1.0
+        output = 10.0
+        "#,
+        journal.display()
+    );
+    let err = App::with_keys(Config::parse(&text).unwrap(), "sk", None, &[KEY])
+        .await
+        .err()
+        .expect("a webhook without a signing secret must fail closed");
+    assert!(err.to_string().contains("signing secret"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

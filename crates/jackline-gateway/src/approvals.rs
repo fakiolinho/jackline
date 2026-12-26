@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::journal::{ApprovalRow, Journal};
+use crate::journal::{ApprovalDecision, ApprovalRow, Journal};
 
 /// A tool call waiting for a human. Every field comes from the gateway's
 /// view of the call; the model's own description is never trusted.
@@ -151,39 +151,84 @@ impl ApprovalService {
         });
         let deadline = row.expires_at_ms;
         loop {
+            let mut decided: Option<ApprovalOutcome> = None;
             if let Some(fut) = webhook.as_mut() {
                 tokio::select! {
                     outcome = fut.as_mut() => {
-                        let persisted = self.journal.set_approval_decision(
-                            row.row_id,
-                            &outcome.status,
-                            outcome.by.as_deref(),
-                            outcome.reason.as_deref(),
-                            outcome.decided_at_ms,
-                        );
-                        let updated = self
-                            .journal
-                            .approval_by_row_id(row.row_id)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_else(|| row.clone());
-                        return match persisted {
-                            Ok(true) if updated.status == "approved" => {
-                                self.consume_decided(&updated, &request)
-                            }
-                            Ok(true) => outcome_from_row(&updated),
-                            // An admin decision may have raced the webhook.
-                            Ok(false) if updated.status != "pending" => {
-                                self.consume_decided(&updated, &request)
-                            }
-                            Ok(false) => error_outcome(&request, "the approval was already decided".into()),
-                            Err(e) => error_outcome(&request, format!("the approval decision couldn't be journaled: {e}")),
-                        };
+                        decided = Some(outcome);
                     }
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                 }
             } else {
                 tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if let Some(outcome) = decided {
+                // A webhook approval is one vote. With a quorum, record it as
+                // the `webhook` voter and keep waiting for the remaining
+                // distinct approvers (admin/Slack) instead of deciding alone.
+                if outcome.status == "approved" && self.required_approvals > 1 {
+                    let voter = "webhook";
+                    let by = outcome.by.as_deref().unwrap_or("webhook");
+                    match self.journal.decide_approval_quorum(
+                        &row.id,
+                        "approved",
+                        voter,
+                        by,
+                        outcome.reason.as_deref(),
+                        outcome.decided_at_ms,
+                        self.required_approvals,
+                    ) {
+                        Ok(ApprovalDecision::Decided(updated)) => {
+                            return self.consume_decided(&updated, &request)
+                        }
+                        Ok(ApprovalDecision::Pending { .. }) => {
+                            webhook = None;
+                        }
+                        Ok(ApprovalDecision::NotFound) => {
+                            return error_outcome(
+                                &request,
+                                "the approval was already decided".into(),
+                            )
+                        }
+                        Err(e) => {
+                            return error_outcome(
+                                &request,
+                                format!("the approval vote couldn't be journaled: {e}"),
+                            )
+                        }
+                    }
+                } else {
+                    let persisted = self.journal.set_approval_decision(
+                        row.row_id,
+                        &outcome.status,
+                        outcome.by.as_deref(),
+                        outcome.reason.as_deref(),
+                        outcome.decided_at_ms,
+                    );
+                    let updated = self
+                        .journal
+                        .approval_by_row_id(row.row_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| row.clone());
+                    return match persisted {
+                        Ok(true) if updated.status == "approved" => {
+                            self.consume_decided(&updated, &request)
+                        }
+                        Ok(true) => outcome_from_row(&updated),
+                        // An admin decision may have raced the webhook.
+                        Ok(false) if updated.status != "pending" => {
+                            self.consume_decided(&updated, &request)
+                        }
+                        Ok(false) => {
+                            error_outcome(&request, "the approval was already decided".into())
+                        }
+                        Err(e) => error_outcome(
+                            &request,
+                            format!("the approval decision couldn't be journaled: {e}"),
+                        ),
+                    };
+                }
             }
             if let Ok(Some(updated)) = self.journal.approval_by_row_id(row.row_id) {
                 if updated.status != "pending" {
@@ -266,6 +311,8 @@ pub struct ApprovalService {
     pub broker: Option<Arc<ApprovalBroker>>,
     pub journal: Arc<Journal>,
     pub timeout: Duration,
+    /// Distinct approvers required for an approval (from `[approvals]`).
+    pub required_approvals: u32,
     /// Optional outbound alert webhook (approval_requested event).
     pub alerts: Option<Arc<crate::alerts::AlertService>>,
 }
@@ -314,6 +361,12 @@ impl ApprovalBroker {
             digest: Some(request.digest.clone()),
             decided_at_ms: now,
         };
+        if self.secret.is_none() {
+            return deny(
+                "error",
+                "the approval webhook has no signing secret configured".into(),
+            );
+        }
         let response = match tokio::time::timeout(self.timeout, req.send()).await {
             Err(_) => {
                 return deny(
@@ -440,7 +493,14 @@ pub fn service_from_config(
     if config.timeout_seconds == 0 {
         anyhow::bail!("approvals.timeout_seconds must be at least 1");
     }
-    let secret = crate::secrets::value(&config.webhook_secret_env)?;
+    let secret = crate::secrets::optional(&config.webhook_secret_env, "the approval webhook")?;
+    if url.is_some() && secret.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        anyhow::bail!(
+            "approvals.webhook_url requires a signing secret: set {} or {}_FILE",
+            config.webhook_secret_env,
+            config.webhook_secret_env
+        );
+    }
     let timeout = Duration::from_secs(config.timeout_seconds);
     let broker = url.map(|url| {
         Arc::new(ApprovalBroker::new(
@@ -454,6 +514,7 @@ pub fn service_from_config(
         broker,
         journal,
         timeout,
+        required_approvals: config.required_approvals.max(1),
         alerts,
     })))
 }
