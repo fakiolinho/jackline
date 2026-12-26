@@ -135,10 +135,7 @@ judge = jl.evals.llm_judge(
 report = jl.evals.run_eval(cases, journal="runs.db", judge=judge)
 ```
 
-The model should reply with JSON `{"pass": true|false, "reason": "..."}`; plain
-`PASS`/`FAIL` verdicts are also accepted. Malformed output, judge errors or a
-budget refusal fail the judge check with a clear reason. With `journal=None`
-judge runs stay in memory; pass a path to record them for inspection.
+The judgment payload is wrapped in `<untrusted_case_json>` and the judge model is asked to reply with only JSON `{"pass": true|false, "reason": "..."}` (the response schema is passed through where the provider supports structured output). Verdicts are parsed strictly: `pass` must be a JSON boolean, and prose verdicts (`PASS`/`FAIL`), truthy strings (`"yes"`), missing fields or extra fields are rejected as unparseable. Malformed output, judge errors or a budget refusal fail the judge check with a clear reason. Strict output validation does not make a judge immune to prompt injection; pair it with deterministic checks, rubrics and calibration against SME labels. With `journal=None` judge runs stay in memory; pass a path to record them for inspection.
 
 From the CLI, use a `jl.Model` module attribute or zero-argument factory:
 

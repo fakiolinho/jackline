@@ -136,8 +136,25 @@ pub(crate) fn seconds_left(
 /// A reservation to settle later: the counters it touched.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Reservation {
+    /// Stable id used to make settlement idempotent in shared stores.
+    #[serde(default)]
+    pub(crate) id: String,
     pub(crate) money: Vec<(String, Window)>,
     pub amount_micros: u64,
+}
+
+/// A fresh reservation id: process id, timestamp and random bits.
+pub(crate) fn new_reservation_id(now_ms: u64) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut random = [0u8; 8];
+    let bits = if getrandom::getrandom(&mut random).is_ok() {
+        u64::from_le_bytes(random)
+    } else {
+        n
+    };
+    format!("r-{now_ms:x}-{}-{n}-{bits:016x}", std::process::id())
 }
 
 /// What gateways sharing a store know about a run's context.
@@ -309,6 +326,7 @@ impl Budgets {
         }
         (
             Reservation {
+                id: new_reservation_id(now_ms),
                 money,
                 amount_micros,
             },
@@ -376,6 +394,7 @@ impl Budgets {
         scope: &Scope,
         started_ms: u64,
         amount: u64,
+        id: String,
     ) -> Reservation {
         let mut money: Vec<(String, Window)> = Vec::new();
         for c in self.checks(scope, started_ms) {
@@ -384,6 +403,7 @@ impl Budgets {
             }
         }
         Reservation {
+            id,
             money,
             amount_micros: amount,
         }
@@ -529,15 +549,26 @@ impl BudgetStore {
         scope: &Scope,
         started_ms: u64,
         reserved_micros: u64,
+        reservation_id: &str,
     ) -> anyhow::Result<()> {
         match self {
             BudgetStore::Memory(_) => Ok(()),
             BudgetStore::Redis(r) => {
-                let reservation = r.reservation_for(scope, started_ms, reserved_micros);
+                let reservation = r.reservation_for(
+                    scope,
+                    started_ms,
+                    reserved_micros,
+                    reservation_id.to_string(),
+                );
                 r.settle(&reservation, reserved_micros).await
             }
             BudgetStore::Postgres(r) => {
-                let reservation = r.reservation_for(scope, started_ms, reserved_micros);
+                let reservation = r.reservation_for(
+                    scope,
+                    started_ms,
+                    reserved_micros,
+                    reservation_id.to_string(),
+                );
                 r.settle(&reservation, reserved_micros).await
             }
         }

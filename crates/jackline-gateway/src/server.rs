@@ -492,7 +492,12 @@ impl App {
         for call in &closed {
             if let Ok(scope) = Scope::parse(&call.scope) {
                 budgets
-                    .settle_crashed(&scope, call.started_ms, call.reserved_micros)
+                    .settle_crashed(
+                        &scope,
+                        call.started_ms,
+                        call.reserved_micros,
+                        &format!("call-{}", call.id),
+                    )
                     .await?;
             }
         }
@@ -5132,151 +5137,150 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             }
         }
     }
-    let (mut verdict, reservation, refusal): (String, Reservation, Option<Response>) = if let Some(
-        (v, refusal),
-    ) =
-        hard_refusal
-    {
-        (v, Reservation::default(), Some(refusal))
-    } else if !metered {
-        let (r, _) = match app.reserve(endpoint, &scope, 0, started_ms, true).await {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-        ("unmetered".into(), r, None)
-    } else if let Some(amount) = bound {
-        let shadow = mode == Mode::Shadow;
-        let (mut r, mut exceeded) = match app
-            .reserve(endpoint, &scope, amount, started_ms, false)
-            .await
-        {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-        // The byte bound is fast but loose. Before refusing on money, count
-        // the input with the model's tokenizer, where it's known.
-        if exceeded
-            .as_ref()
-            .is_some_and(|e| e.limit.starts_with("usd"))
-        {
-            let counted = match (&json_body, &model) {
-                (Some(b), Some(m)) => estimate::input_token_count(m, b),
-                _ => None,
+    let (mut verdict, mut reservation, refusal): (String, Reservation, Option<Response>) =
+        if let Some((v, refusal)) = hard_refusal {
+            (v, Reservation::default(), Some(refusal))
+        } else if !metered {
+            let (r, _) = match app.reserve(endpoint, &scope, 0, started_ms, true).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
             };
-            if let Some(request_tokens) =
-                counted.filter(|t| t.saturating_add(stored_input_bound) < input_bound)
-            {
-                let tokens = request_tokens.saturating_add(stored_input_bound);
-                let key = price_key.as_deref().unwrap_or_default();
-                if let Some(tight) = app.config.prices.book.bound(key, tokens, output_cap, false) {
-                    input_bound = tokens;
-                    detail.insert("input_tokens_counted".into(), json!(request_tokens));
-                    if stored_input_bound > 0 {
-                        detail.insert("reserved_input_bound".into(), json!(tokens));
-                    }
-                    (r, exceeded) = match app
-                        .reserve(endpoint, &scope, tight, started_ms, false)
-                        .await
-                    {
-                        Ok(v) => v,
-                        Err(resp) => return resp,
-                    };
-                }
-            }
-        }
-        if exceeded.is_some() && shadow {
-            // Shadow forwards the call anyway, so its cost is reserved anyway.
-            let amount = r.amount_micros.max(amount_for(
-                &app,
-                price_key.as_deref(),
-                input_bound,
-                output_cap,
-            ));
-            (r, _) = match app
-                .reserve(endpoint, &scope, amount, started_ms, true)
+            ("unmetered".into(), r, None)
+        } else if let Some(amount) = bound {
+            let shadow = mode == Mode::Shadow;
+            let (mut r, mut exceeded) = match app
+                .reserve(endpoint, &scope, amount, started_ms, false)
                 .await
             {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-        }
-        match exceeded.or(late) {
-            None => ("ok".into(), r, None),
-            Some(e) => {
-                detail.insert("exceeded".into(), exceeded_json(&e));
-                // What this call could have cost: how much a refusal kept from
-                // being spent, at most (for `report`'s saves).
-                let bound = amount_for(&app, price_key.as_deref(), input_bound, output_cap);
-                detail.insert("call_bound_micros".into(), json!(bound));
-                if !e.is_rate() {
-                    app.metrics.add_refused_spend(bound, shadow);
-                }
-                let kind = if e.is_rate() { "rate" } else { "budget" };
-                if shadow {
-                    (format!("would_refuse_{kind}"), r, None)
-                } else {
-                    (
-                        format!("refused_{kind}"),
-                        r,
-                        Some(
-                            if !e.is_rate()
-                                && app.config.refusals.budget
-                                    == crate::config::BudgetRefusal::Message
-                            {
-                                let mut resp = crate::refusal::as_message(
-                                    endpoint,
-                                    model.as_deref().unwrap_or(""),
-                                    &crate::refusal::budget_text(&e),
-                                    stream,
-                                    &format!(
-                                        "jackline_{}",
-                                        &blake3::hash(run_id.as_bytes()).to_hex()[..16]
-                                    ),
-                                );
-                                let h = resp.headers_mut();
-                                h.insert(
-                                    HeaderName::from_static("x-jackline-run"),
-                                    header_value(&run_id),
-                                );
-                                h.insert(
-                                    HeaderName::from_static("x-jackline-verdict"),
-                                    header_value("refused_budget"),
-                                );
-                                resp
-                            } else {
-                                budget_refusal(endpoint, &e, &run_id)
-                            },
-                        ),
-                    )
+            // The byte bound is fast but loose. Before refusing on money, count
+            // the input with the model's tokenizer, where it's known.
+            if exceeded
+                .as_ref()
+                .is_some_and(|e| e.limit.starts_with("usd"))
+            {
+                let counted = match (&json_body, &model) {
+                    (Some(b), Some(m)) => estimate::input_token_count(m, b),
+                    _ => None,
+                };
+                if let Some(request_tokens) =
+                    counted.filter(|t| t.saturating_add(stored_input_bound) < input_bound)
+                {
+                    let tokens = request_tokens.saturating_add(stored_input_bound);
+                    let key = price_key.as_deref().unwrap_or_default();
+                    if let Some(tight) =
+                        app.config.prices.book.bound(key, tokens, output_cap, false)
+                    {
+                        input_bound = tokens;
+                        detail.insert("input_tokens_counted".into(), json!(request_tokens));
+                        if stored_input_bound > 0 {
+                            detail.insert("reserved_input_bound".into(), json!(tokens));
+                        }
+                        (r, exceeded) = match app
+                            .reserve(endpoint, &scope, tight, started_ms, false)
+                            .await
+                        {
+                            Ok(v) => v,
+                            Err(resp) => return resp,
+                        };
+                    }
                 }
             }
-        }
-    } else if mode == Mode::Shadow {
-        detail.insert("model".into(), json!(model));
-        let (r, _) = match app.reserve(endpoint, &scope, 0, started_ms, true).await {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-        ("would_refuse_unknown_price".into(), r, None)
-    } else {
-        let (r, _) = match app.reserve(endpoint, &scope, 0, started_ms, true).await {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-        let msg = format!(
+            if exceeded.is_some() && shadow {
+                // Shadow forwards the call anyway, so its cost is reserved anyway.
+                let amount = r.amount_micros.max(amount_for(
+                    &app,
+                    price_key.as_deref(),
+                    input_bound,
+                    output_cap,
+                ));
+                (r, _) = match app
+                    .reserve(endpoint, &scope, amount, started_ms, true)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                };
+            }
+            match exceeded.or(late) {
+                None => ("ok".into(), r, None),
+                Some(e) => {
+                    detail.insert("exceeded".into(), exceeded_json(&e));
+                    // What this call could have cost: how much a refusal kept from
+                    // being spent, at most (for `report`'s saves).
+                    let bound = amount_for(&app, price_key.as_deref(), input_bound, output_cap);
+                    detail.insert("call_bound_micros".into(), json!(bound));
+                    if !e.is_rate() {
+                        app.metrics.add_refused_spend(bound, shadow);
+                    }
+                    let kind = if e.is_rate() { "rate" } else { "budget" };
+                    if shadow {
+                        (format!("would_refuse_{kind}"), r, None)
+                    } else {
+                        (
+                            format!("refused_{kind}"),
+                            r,
+                            Some(
+                                if !e.is_rate()
+                                    && app.config.refusals.budget
+                                        == crate::config::BudgetRefusal::Message
+                                {
+                                    let mut resp = crate::refusal::as_message(
+                                        endpoint,
+                                        model.as_deref().unwrap_or(""),
+                                        &crate::refusal::budget_text(&e),
+                                        stream,
+                                        &format!(
+                                            "jackline_{}",
+                                            &blake3::hash(run_id.as_bytes()).to_hex()[..16]
+                                        ),
+                                    );
+                                    let h = resp.headers_mut();
+                                    h.insert(
+                                        HeaderName::from_static("x-jackline-run"),
+                                        header_value(&run_id),
+                                    );
+                                    h.insert(
+                                        HeaderName::from_static("x-jackline-verdict"),
+                                        header_value("refused_budget"),
+                                    );
+                                    resp
+                                } else {
+                                    budget_refusal(endpoint, &e, &run_id)
+                                },
+                            ),
+                        )
+                    }
+                }
+            }
+        } else if mode == Mode::Shadow {
+            detail.insert("model".into(), json!(model));
+            let (r, _) = match app.reserve(endpoint, &scope, 0, started_ms, true).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            ("would_refuse_unknown_price".into(), r, None)
+        } else {
+            let (r, _) = match app.reserve(endpoint, &scope, 0, started_ms, true).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let msg = format!(
             "Jackline gateway: no price for model {:?}; add it under [prices] so its cost can be bounded.",
             model.as_deref().unwrap_or("")
         );
-        let refusal = api_error(
-            endpoint,
-            StatusCode::BAD_REQUEST,
-            "jackline_unknown_price",
-            "unknown_price",
-            &msg,
-            json!({"run_id": run_id, "model": model}),
-        );
-        ("refused_unknown_price".into(), r, Some(refusal))
-    };
+            let refusal = api_error(
+                endpoint,
+                StatusCode::BAD_REQUEST,
+                "jackline_unknown_price",
+                "unknown_price",
+                &msg,
+                json!({"run_id": run_id, "model": model}),
+            );
+            ("refused_unknown_price".into(), r, Some(refusal))
+        };
     if let Some(v) = shadow_tripwire {
         if verdict == "ok" {
             verdict = v;
@@ -5493,6 +5497,11 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             None
         }
     };
+    if let Some(id) = row_id {
+        // Crash recovery rebuilds the same id from the journal row, so a
+        // retried settlement is recognized as the same reservation.
+        reservation.id = format!("call-{id}");
+    }
 
     // In full mode the request is stored as the provider sees it, redacted
     // before it reaches disk.
