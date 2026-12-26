@@ -196,6 +196,8 @@ The DevTools server only accepts loopback `Host` headers (`127.0.0.1`, `localhos
 The devtools UI and API include local human feedback for runs and spans,
 separate from safety approvals and endorsements:
 
+Trace summaries include **annotation labels** and **eval pass/fail counts** from `--annotations`/`--eval-report`, shown as badges in the sidebar and trace header. `GET /api/traces` accepts server-side filters: `status=ok|error`, `kind=LLM|TOOL|...`, `tool=NAME`, `run_id=...`, `annotation=LABEL`, `annotated=1|0`, `eval=pass|fail` and `q=TERM` (matches trace/span names, run/trace ids, tools, models and errors). The header trace filter switches between all/error/annotated/eval-failed/eval-passed views.
+
 The **Traces** view also has **Add run to dataset** when `--dataset` files are configured: it appends the shown run to that configured dataset with optional `expect` JSON, bumps the dataset content-hash version (preserving its name/metadata) and rejects duplicates, unknown paths or unknown runs. `POST /api/datasets/promote` exposes the same operation and enforces the same-origin and configured-path checks; use it to turn a failed production trace into a regression case without leaving DevTools.
 
 ```bash

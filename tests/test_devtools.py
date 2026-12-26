@@ -820,3 +820,121 @@ async def test_devtools_promotes_a_trace_run_into_a_versioned_dataset(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_devtools_trace_filters_and_annotation_eval_overlay(tmp_path):
+    trace_file = tmp_path / "traces.jsonl"
+    journal = tmp_path / "runs.db"
+    annotations = tmp_path / "ann.jsonl"
+    report = tmp_path / "eval.json"
+    jl.telemetry.configure(trace_file)
+    spans = [
+        {
+            "trace_id": "t-good",
+            "span_id": "s1",
+            "parent_span_id": None,
+            "name": "agent good",
+            "kind": "AGENT",
+            "start_ms": 1000,
+            "end_ms": 1200,
+            "duration_ms": 200,
+            "status": "OK",
+            "run_id": "run-good",
+            "input": {},
+            "output": {},
+            "attributes": {},
+        },
+        {
+            "trace_id": "t-good",
+            "span_id": "s2",
+            "parent_span_id": "s1",
+            "name": "tool good",
+            "kind": "TOOL",
+            "start_ms": 1050,
+            "end_ms": 1100,
+            "duration_ms": 50,
+            "status": "OK",
+            "run_id": "run-good",
+            "input": {},
+            "output": {},
+            "attributes": {"tool.name": "lookup"},
+        },
+        {
+            "trace_id": "t-bad",
+            "span_id": "s3",
+            "parent_span_id": None,
+            "name": "agent bad",
+            "kind": "AGENT",
+            "start_ms": 2000,
+            "end_ms": 2300,
+            "duration_ms": 300,
+            "status": "ERROR",
+            "error": "tool refused",
+            "run_id": "run-bad",
+            "input": {},
+            "output": {},
+            "attributes": {"llm.model_name": "gpt-test"},
+        },
+        {
+            "trace_id": "t-bad",
+            "span_id": "s4",
+            "parent_span_id": "s3",
+            "name": "refund",
+            "kind": "TOOL",
+            "start_ms": 2100,
+            "end_ms": 2200,
+            "duration_ms": 100,
+            "status": "ERROR",
+            "error": "blocked",
+            "run_id": "run-bad",
+            "input": {},
+            "output": {},
+            "attributes": {"tool.name": "refund_order", "jackline.tool_blocked": True},
+        },
+    ]
+    trace_file.write_text("\n".join(json.dumps(s) for s in spans) + "\n")
+    jl.annotations.add(
+        str(annotations), target="run", target_id="run-bad", label="bad", note="injection", run_id="run-bad"
+    )
+    report.write_text(
+        json.dumps(
+            {
+                "name": "smoke",
+                "passed": 0,
+                "failed": 1,
+                "cases": [{"id": "bad-case", "run_id": "run-bad", "passed": False}],
+            }
+        )
+    )
+    server = create_server(journal=journal, traces=trace_file, annotations=annotations, evals=[report], port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        html = urlopen(f"{base}/").read().decode()
+        assert "traceFilter" in html and "eval-fail" in html and "annotation_labels" in html
+        all_data = json.loads(urlopen(f"{base}/api/traces").read())
+        assert all_data["total"] == 2 and all_data["matching"] == 2
+        bad = next(t for t in all_data["traces"] if t["trace_id"] == "t-bad")
+        assert bad["annotation_labels"] == ["bad"] and bad["annotation_count"] == 1
+        assert bad["eval_failed"] == 1 and bad["eval_reports"] == ["smoke"]
+        good = next(t for t in all_data["traces"] if t["trace_id"] == "t-good")
+        assert good["annotation_labels"] == [] and good["eval_failed"] == 0
+
+        def traces(query):
+            return json.loads(urlopen(f"{base}/api/traces?{query}").read())
+
+        assert [t["trace_id"] for t in traces("status=error")["traces"]] == ["t-bad"]
+        assert [t["trace_id"] for t in traces("status=ok")["traces"]] == ["t-good"]
+        assert [t["trace_id"] for t in traces("tool=refund_order")["traces"]] == ["t-bad"]
+        assert [t["trace_id"] for t in traces("annotation=bad")["traces"]] == ["t-bad"]
+        assert [t["trace_id"] for t in traces("annotated=1")["traces"]] == ["t-bad"]
+        assert [t["trace_id"] for t in traces("eval=fail")["traces"]] == ["t-bad"]
+        assert [t["trace_id"] for t in traces("eval=pass")["traces"]] == []
+        assert [t["trace_id"] for t in traces("q=gpt-test")["traces"]] == ["t-bad"]
+        detail = json.loads(urlopen(f"{base}/api/traces/t-bad").read())
+        assert detail["annotation_labels"] == ["bad"] and detail["eval_failed"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        jl.telemetry.reset()
