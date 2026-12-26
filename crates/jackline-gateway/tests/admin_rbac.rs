@@ -74,7 +74,7 @@ async fn named_admin_roles_actor_attribution_and_audit_log() {
         input = 1.0
         output = 10.0
         "#,
-        journal.display(),
+        journal.toml_path(),
     );
     let app = App::new(Config::parse(&text).unwrap()).await.unwrap();
     let addr = spawn(server::router(app)).await;
@@ -321,4 +321,14 @@ async fn named_admin_roles_actor_attribution_and_audit_log() {
         std::env::remove_var(name);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

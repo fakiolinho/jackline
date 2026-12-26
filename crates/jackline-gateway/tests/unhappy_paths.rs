@@ -211,7 +211,7 @@ fn config(journal: &std::path::Path, upstream: SocketAddr, mode: &str, extra: &s
         input = 1.0
         output = 10.0
         "#,
-        journal.display()
+        journal.toml_path()
     ))
     .unwrap()
 }
@@ -706,4 +706,14 @@ async fn shell_commands_are_read_in_every_api() {
     );
     assert!(jackline_gateway::report::render_saves(&report)
         .contains("shell commands by kind: network ×6"));
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

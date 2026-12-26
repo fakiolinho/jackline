@@ -58,7 +58,7 @@ async fn simulate_replays_recorded_calls_and_reports_candidate_changes() {
         [policy.shop.tool.search_documents]
         output_label = "untrusted"
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_keys(Config::parse(&base).unwrap(), "sk", None, &[KEY])
         .await
@@ -167,10 +167,7 @@ async fn simulate_replays_recorded_calls_and_reports_candidate_changes() {
     // than guessed, so argument-only rules cannot pretend to refuse.
     let hashed_journal = dir.join("hashed.db");
     let hashed = base
-        .replace(
-            &journal.display().to_string(),
-            &hashed_journal.display().to_string(),
-        )
+        .replace(&journal.toml_path(), &hashed_journal.toml_path())
         .replace("payload_mode = \"full\"", "payload_mode = \"hashed\"");
     let app = App::with_keys(Config::parse(&hashed).unwrap(), "sk", None, &[KEY])
         .await
@@ -301,4 +298,14 @@ async fn simulate_replays_recorded_calls_and_reports_candidate_changes() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("policy simulation"));
     assert!(text.contains("calls: 0"), "{text}");
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

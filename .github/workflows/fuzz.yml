@@ -1,15 +1,10 @@
-# Fuzzes the code that reads untrusted input (see fuzz/). A minute per target
-# on pull requests that touch the crates; twenty minutes per target nightly,
-# keeping the corpus between nightly runs. Not part of "All checks passed":
-# a finding fails this workflow and uploads the input that triggered it.
+# Fuzzes the code that reads untrusted input (see fuzz/). One minute per
+# target is called by the Checks workflow (and is part of "All checks passed");
+# twenty minutes per target runs nightly, keeping the corpus between runs.
 name: Fuzz
 
 on:
-  pull_request:
-    paths:
-      - crates/**
-      - fuzz/**
-      - .github/workflows/fuzz.yml
+  workflow_call:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -26,17 +21,17 @@ jobs:
       matrix:
         target: [canonical, stream_watcher, tool_gate, redaction, config, policy, shell]
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: fuzz
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-fuzz
       - name: Restore the corpus
         if: github.event_name != 'pull_request'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
@@ -55,7 +50,7 @@ jobs:
             -max_total_time="$SECONDS_TO_RUN" -rss_limit_mb=2048 -timeout=10
       - name: Upload the failing input
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fuzz-finding-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}

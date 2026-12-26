@@ -84,7 +84,7 @@ async fn setup(name: &str, mode: &str, proxy: &str, hosts: &str) -> Env {
         [policy.agent]
         allow_hosts = [{hosts}]
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_keys(Config::parse(&text).unwrap(), "sk", None, &[KEY])
         .await
@@ -374,7 +374,7 @@ async fn a_keyed_scope_holds_in_the_proxy_too() {
     let journal = dir.join("journal.db");
     let text = format!(
         "mode = \"enforce\"\njournal = \"{}\"\ndefault_policy = \"agent\"\n[upstream]\nbase_url = \"http://127.0.0.1:9/v1\"\n[proxy]\nallow_private = true\n[policy.agent]\nallow_hosts = [\"127.0.0.1:*\"]",
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_scoped_keys(
         Config::parse(&text).unwrap(),
@@ -436,4 +436,14 @@ async fn the_kill_switch_and_suspended_keys_stop_egress_too() {
         .unwrap();
     let (status, _) = connect(&env, &target.to_string(), auth).await;
     assert!(status.contains("403"), "suspended key: {status}");
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

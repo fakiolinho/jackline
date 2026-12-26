@@ -288,7 +288,7 @@ async fn start_app(
         output = 10.0
         {budgets}
         "#,
-        journal.display(),
+        journal.toml_path(),
         top = TOP.with(|t| std::mem::take(&mut *t.borrow_mut())),
     );
     App::with_keys(
@@ -870,7 +870,7 @@ async fn messages_without_an_anthropic_upstream_are_refused() {
     let journal = temp_journal("no-anthropic");
     let text = format!(
         "journal = \"{}\"\n[upstream]\nbase_url = \"http://127.0.0.1:9/v1\"\n",
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_keys(
         Config::parse(&text).unwrap(),
@@ -947,7 +947,7 @@ async fn two_gateways_share_a_budget_through_redis() {
             output = 10.0
             {STORE_BUDGET}
             "#,
-            journal.display()
+            journal.toml_path()
         );
         let app = App::with_keys(
             Config::parse(&text).unwrap(),
@@ -1549,7 +1549,7 @@ async fn run_clocks_are_shared_through_redis() {
             output = 10.0
             {TIMED}
             "#,
-            journal.display()
+            journal.toml_path()
         );
         let app = App::with_keys(
             Config::parse(&text).unwrap(),
@@ -1805,7 +1805,7 @@ async fn setup_with_provider(name: &str, top: &str, router: Router) -> Env {
         cached_input = 0.1
         output = 10.0
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_keys(
         Config::parse(&text).unwrap(),
@@ -2027,7 +2027,7 @@ async fn a_key_can_stand_for_a_scope_and_headers_only_narrow_it() {
         input = 1.0
         output = 10.0
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_scoped_keys(
         Config::parse(&text).unwrap(),
@@ -2137,7 +2137,7 @@ async fn gateways_sharing_redis_share_a_runs_labels() {
             input = 1.0
             output = 10.0
             "#,
-            journal.display()
+            journal.toml_path()
         );
         let app = App::with_keys(
             Config::parse(&text).unwrap(),
@@ -2199,4 +2199,14 @@ async fn gateways_sharing_redis_share_a_runs_labels() {
         !blocked(gw[1], sent_by_a, "shared-2").await,
         "b knows a sent call_new"
     );
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

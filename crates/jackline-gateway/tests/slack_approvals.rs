@@ -136,7 +136,7 @@ async fn slack_buttons_approve_exact_calls_with_quorum_and_audit() {
         input = 1.0
         output = 10.0
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::new(Config::parse(&text).unwrap()).await.unwrap();
     let gateway = spawn(server::router(app)).await;
@@ -244,4 +244,14 @@ async fn slack_buttons_approve_exact_calls_with_quorum_and_audit() {
         &json!({"event": "approval_requested", "approval_id": id, "tool": "refund_order"}),
     );
     assert_eq!(alert["blocks"][1]["elements"][0]["value"], id);
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

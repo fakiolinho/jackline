@@ -121,7 +121,7 @@ async fn oidc_tokens_authenticate_admin_roles_and_record_actors() {
         input = 1.0
         output = 10.0
         "#,
-        journal.display(),
+        journal.toml_path(),
     );
     let app = App::new(Config::parse(&text).unwrap()).await.unwrap();
     let gateway = spawn(server::router(app)).await;
@@ -409,4 +409,14 @@ async fn oidc_tokens_authenticate_admin_roles_and_record_actors() {
         .await
         .unwrap();
     assert_eq!(service_freeze.status(), 403);
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

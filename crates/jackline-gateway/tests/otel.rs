@@ -87,7 +87,7 @@ async fn a_call_exports_a_span_events_and_logs_to_otlp() {
         [policy.shop.tool.add_to_cart]
         requires_trusted = true
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_keys(Config::parse(&config).unwrap(), "sk", None, &[KEY])
         .await
@@ -311,7 +311,7 @@ async fn protobuf_export_with_openinference_attributes_is_phoenix_compatible() {
         [policy.shop.tool.add_to_cart]
         requires_trusted = true
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_keys(Config::parse(&config).unwrap(), "sk", None, &[KEY])
         .await
@@ -428,7 +428,7 @@ async fn langfuse_preset_resolves_endpoint_headers_project_and_span_attributes()
         [policy.shop.tool.add_to_cart]
         requires_trusted = true
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_keys(Config::parse(&config).unwrap(), "sk", None, &[KEY])
         .await
@@ -527,7 +527,7 @@ async fn audit_and_policy_load_events_export_to_otel_logs() {
         audit = true
         timeout_seconds = 2
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_scoped_keys_and_admin(
         Config::parse(&config).unwrap(),
@@ -619,4 +619,14 @@ async fn audit_and_policy_load_events_export_to_otel_logs() {
         .contains("gateway.freeze"));
     // No traces are exported when only an audit event happens.
     assert!(seen.lock().unwrap().iter().all(|(p, _)| p == "/v1/logs"));
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

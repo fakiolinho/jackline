@@ -94,7 +94,7 @@ async fn setup(name: &str, extract: bool, mode: &str) -> Env {
         output = 10.0
         {extract_table}
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_keys(Config::parse(&text).unwrap(), UPSTREAM_KEY, None, &[KEY])
         .await
@@ -358,4 +358,14 @@ async fn freeze_and_key_suspension_stop_extraction() {
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], "key_suspended");
     assert!(env.fake.seen.lock().unwrap().is_empty());
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

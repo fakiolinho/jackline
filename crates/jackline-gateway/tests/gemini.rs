@@ -108,7 +108,7 @@ async fn setup(name: &str, mode: &str, extra: &str) -> Env {
         cached_input = 0.1
         output = 10.0
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_keys(Config::parse(&text).unwrap(), "sk", None, &[KEY])
         .await
@@ -315,7 +315,7 @@ async fn without_a_gemini_upstream_gemini_paths_are_refused() {
     std::fs::create_dir_all(&dir).unwrap();
     let text = format!(
         "journal = \"{}\"\n[upstream]\nbase_url = \"http://127.0.0.1:9/v1\"",
-        dir.join("j.db").display()
+        dir.join("j.db").toml_path()
     );
     let app = App::with_keys(Config::parse(&text).unwrap(), "sk", None, &[KEY])
         .await
@@ -344,7 +344,7 @@ async fn a_gemini_key_can_stand_for_a_scope() {
     std::env::set_var("JLTEST_GEMINI_KEY_KEYED", GEMINI_KEY);
     let text = format!(
         "mode = \"enforce\"\njournal = \"{}\"\n[upstream]\nbase_url = \"http://127.0.0.1:9/v1\"\n[gemini]\nbase_url = \"http://{upstream}\"\napi_key_env = \"JLTEST_GEMINI_KEY_KEYED\"\n[prices.\"gemini-test\"]\ninput = 1.0\noutput = 10.0",
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_scoped_keys(
         Config::parse(&text).unwrap(),
@@ -395,4 +395,14 @@ async fn a_gemini_key_can_stand_for_a_scope() {
     assert!(rows
         .iter()
         .all(|r| r.scope == "agents/task:a" && r.run_id == "run-a"));
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

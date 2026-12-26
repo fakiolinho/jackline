@@ -75,7 +75,7 @@ async fn refused_call_and_tripwire_post_signed_alert_webhooks() {
         input = 1.0
         output = 10.0
         "#,
-        journal.display(),
+        journal.toml_path(),
     );
     let app = App::with_scoped_keys(
         Config::parse(&text).unwrap(),
@@ -194,4 +194,14 @@ fn alerts_config_validates_url_timeout_and_events() {
         "mode = \"enforce\"\njournal = \"x.db\"\n[alerts]\nwebhook_url = \"https://hooks.example.test/x\"\nformat = \"pager\"\n[upstream]\nbase_url = \"https://api.openai.com/v1\"\n"
     )
     .is_err());
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }

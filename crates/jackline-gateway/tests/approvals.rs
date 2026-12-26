@@ -178,7 +178,7 @@ async fn setup(name: &str, timeout_seconds: u64, decision: WebhookDecision) -> E
         input = 1.0
         output = 10.0
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let app = App::with_keys(Config::parse(&text).unwrap(), "sk", None, &[KEY])
         .await
@@ -390,7 +390,7 @@ fn durable_config(journal: &std::path::Path, provider: SocketAddr) -> String {
         input = 1.0
         output = 10.0
         "#,
-        journal.display()
+        journal.toml_path()
     )
 }
 
@@ -567,7 +567,7 @@ async fn pending_approval_posts_approval_requested_alert_metadata_only() {
         input = 1.0
         output = 10.0
         "#,
-        journal.display(),
+        journal.toml_path(),
     );
     let app =
         App::with_keys_and_admin(Config::parse(&text).unwrap(), "sk", None, &[KEY], ADMIN_KEY)
@@ -664,7 +664,7 @@ async fn quorum_approval_requires_distinct_authenticated_approvers() {
         input = 1.0
         output = 10.0
         "#,
-        journal.display(),
+        journal.toml_path(),
     );
     let app = App::new(Config::parse(&text).unwrap()).await.unwrap();
     let gateway = spawn(server::router(app)).await;
@@ -848,7 +848,7 @@ async fn approval_escalation_tiers_fire_once_and_queue_api_exposes_depth() {
         input = 1.0
         output = 10.0
         "#,
-        journal.display(),
+        journal.toml_path(),
     );
     let app = App::new(Config::parse(&text).unwrap()).await.unwrap();
     let gateway = spawn(server::router(app)).await;
@@ -1065,7 +1065,7 @@ async fn an_approval_webhook_without_a_signing_secret_is_refused() {
         input = 1.0
         output = 10.0
         "#,
-        journal.display()
+        journal.toml_path()
     );
     let err = App::with_keys(Config::parse(&text).unwrap(), "sk", None, &[KEY])
         .await
@@ -1073,4 +1073,14 @@ async fn an_approval_webhook_without_a_signing_secret_is_refused() {
         .expect("a webhook without a signing secret must fail closed");
     assert!(err.to_string().contains("signing secret"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+trait TomlPath {
+    fn toml_path(&self) -> String;
+}
+
+impl TomlPath for std::path::Path {
+    fn toml_path(&self) -> String {
+        self.display().to_string().replace('\\', "\\\\")
+    }
 }
