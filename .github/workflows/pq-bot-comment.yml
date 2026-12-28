@@ -27,6 +27,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: fakiolinho/pq-doctor/pq-bot@v0.63.0
+      - uses: fakiolinho/pq-bot@v0.63.0
         with:
           mode: comment
