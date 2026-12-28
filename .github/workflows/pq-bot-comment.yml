@@ -1,0 +1,32 @@
+name: PQ Doctor Bot
+
+on:
+  pull_request:
+    paths:
+      - "**/Dockerfile*"
+      - "**/compose*.yml"
+      - "**/compose*.yaml"
+      - "**/package.json"
+      - "**/package-lock.json"
+      - "**/requirements*.txt"
+      - "**/pyproject.toml"
+      - "**/go.mod"
+      - "**/Cargo.lock"
+      - "**/composer.json"
+      - "**/composer.lock"
+      - "**/Gemfile"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  pq-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: fakiolinho/pq-doctor/pq-bot@v0.63.0
+        with:
+          mode: comment

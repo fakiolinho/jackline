@@ -1,0 +1,22 @@
+name: PQ Doctor Bot upgrades
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  pq-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: fakiolinho/pq-doctor/pq-bot@v0.63.0
+        with:
+          mode: upgrade

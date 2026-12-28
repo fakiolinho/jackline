@@ -1,0 +1,14 @@
+version: 1
+
+comment:
+  enabled: true
+  fail-on: never
+  update-sticky: true
+
+upgrade:
+  enabled: true
+  labels: [pq-upgrade]
+  one-pr-per: product
+  ignore: []
+  max-prs: 3
+  paths: []
