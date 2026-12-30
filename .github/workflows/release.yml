@@ -271,14 +271,14 @@ jobs:
           path: dist
       # Software bills of materials for the release: every Rust, npm and
       # Python dependency in the lock files, in SPDX and CycloneDX.
-      - uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
           format: spdx-json
           output-file: dist/jackline-${{ needs.version.outputs.version }}.spdx.json
           upload-artifact: false
           upload-release-assets: false
-      - uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
           format: cyclonedx-json
